@@ -265,8 +265,12 @@ the identity is missing. A local CA for browser testing is still open work (#007
 ### Let's Encrypt
 
 See [A real certificate (Let's Encrypt)](running-on-a-mac.md#a-real-certificate-lets-encrypt):
-any ACME client that writes PEM files, HTTP-01 through `/.well-known/` on your site's root,
-then the conversion below and a SIGHUP on renewal (write the new `.p12` over the old path).
+any ACME client that writes PEM files (certbot, lego, acme.sh), HTTP-01 through
+`/.well-known/` on your site's root or DNS-01. `scripts/acme-deploy-hook.sh` is the renewal
+step for all of them: it does the conversion below with the right flags, checks the bundle,
+writes it atomically over the old path and runs `photon reload` (a certbot `--deploy-hook`,
+lego `--run-hook`/`--renew-hook` or acme.sh `--reloadcmd`). The guide has a certbot
+walkthrough without `sudo` and a LaunchAgent that runs `certbot renew` twice a day.
 
 ### Tailscale
 

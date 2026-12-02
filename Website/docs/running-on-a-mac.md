@@ -251,27 +251,175 @@ trust settings; do that by hand only if you want to, or test with curl.
 
 ### A real certificate (Let's Encrypt)
 
-Any ACME client that writes PEM files works, for example [lego](https://go-acme.github.io/lego/),
-[acme.sh](https://github.com/acmesh-official/acme.sh) or certbot (all installable with
-Homebrew). The HTTP-01 challenge needs the domain to reach this Mac on port 80, and
-StaticFiles serves `/.well-known/` even with `blockDotfiles` on, so you can use webroot mode
-with your site's `root`:
+Any ACME client that writes PEM files works, for example [certbot](https://certbot.eff.org/),
+[lego](https://go-acme.github.io/lego/) or [acme.sh](https://github.com/acmesh-official/acme.sh)
+(all installable with Homebrew). The HTTP-01 challenge needs the domain to reach this Mac on
+port 80, and StaticFiles serves `/.well-known/` even with `blockDotfiles` on, so you can use
+webroot mode with your site's `root`.
+
+The server wants a PKCS#12 file, so every renewal ends with the same step: convert the PEM
+chain and key, put the new `.p12` over the old one, reload. `scripts/acme-deploy-hook.sh` does
+that step and works unchanged as a certbot deploy hook, a lego run/renew hook, an acme.sh
+`--reloadcmd`, or by hand. Copy it somewhere stable, outside `~/Desktop`, `~/Documents` and
+`~/Downloads`:
 
 ```bash
-# Example with lego, webroot mode, while PhotonHTTP serves the site on port 80
-lego --email you@example.com --domains example.com --domains www.example.com \
-     --http --http.webroot /Users/me/Sites/example run
-# certificates land in ./.lego/certificates/example.com.crt (full chain) and .key
+mkdir -p ~/letsencrypt
+curl -fsSL -o ~/letsencrypt/acme-deploy-hook.sh \
+  https://raw.githubusercontent.com/brennanMKE/PhotonHTTP/main/scripts/acme-deploy-hook.sh
+chmod 755 ~/letsencrypt/acme-deploy-hook.sh
 ```
 
-Convert to PKCS#12. Use the legacy-compatible algorithms: `SecPKCS12Import` does not reliably
-accept OpenSSL 3's default AES/PBKDF2 encryption (this is what `scripts/make-test-identity.sh`
-does too):
+What it does, in order (the exit status names the step that failed):
+
+1. Reads the PEM full chain and key: `--cert`/`--key`, else certbot's `RENEWED_LINEAGE`
+   (`fullchain.pem`, `privkey.pem`), else lego's `LEGO_CERT_PATH`/`LEGO_CERT_KEY_PATH`, else
+   acme.sh's `CERT_FULLCHAIN_PATH`/`CERT_KEY_PATH` (exit 2 when there are none, 3 when a file
+   is missing).
+2. Takes the password from the environment only: `--password-env NAME`, else the config's
+   `tls.passwordEnv`, else `SWS_P12_PASSWORD` (exit 4 when it is not set).
+3. Converts with `-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1`, using Homebrew's
+   OpenSSL when installed (exit 5 no openssl, 6 conversion failed, e.g. the key does not match).
+4. Writes a temporary file in the destination folder, checks that it decrypts and holds the
+   input's leaf certificate (exit 7), `chmod 600`, then `mv`s it over `--out` (default: the
+   config's `tls.identity`; exit 8). A bad bundle never replaces a good one.
+5. Runs `photon reload --config FILE` (exit 9 if it fails). With the file watcher on
+   (`reload.watch`, the default) it skips this: the server sees the new file within
+   `reload.interval`. `--reload always` reloads anyway, `--reload never` never; without
+   `--config` it only installs the file.
+
+It only runs openssl on files and signals the server: no keychain, no `sudo`.
+`acme-deploy-hook.sh --help` lists every option.
+
+#### certbot
+
+Homebrew's certbot defaults to `/etc/letsencrypt`, which needs root. Give it three folders of
+your own instead and nothing needs `sudo`; pass the same three options to every certbot
+command, including `renew`:
+
+```bash
+brew install certbot
+export SWS_P12_PASSWORD='a long random password'   # the server reads it too (tls.passwordEnv)
+certbot certonly --webroot -w /Users/me/Sites/example \
+  -d example.com -d www.example.com -m you@example.com --agree-tos --non-interactive \
+  --config-dir ~/letsencrypt/config --work-dir ~/letsencrypt/work --logs-dir ~/letsencrypt/logs \
+  --deploy-hook "$HOME/letsencrypt/acme-deploy-hook.sh --config /Users/me/Sites/example/http-config.json"
+# PEMs: ~/letsencrypt/config/live/example.com/{fullchain,privkey}.pem
+# the hook wrote the config's tls.identity (certs/example.p12) and reloaded the server
+```
+
+`-w` is the folder the server serves (its `root`), so the challenge file certbot writes under
+`.well-known/acme-challenge/` is reachable on port 80. certbot runs the deploy hook after the
+first certificate and stores it in `~/letsencrypt/config/renewal/example.com.conf`, so every
+later `certbot renew` runs it again.
+
+macOS has no certbot timer. A LaunchAgent runs `certbot renew` twice a day (it renews only
+certificates within 30 days of expiry, so most runs do nothing). Save as
+`~/Library/LaunchAgents/com.example.certbot-renew.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.certbot-renew</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/certbot</string>
+    <string>renew</string>
+    <string>--quiet</string>
+    <string>--config-dir</string>
+    <string>/Users/me/letsencrypt/config</string>
+    <string>--work-dir</string>
+    <string>/Users/me/letsencrypt/work</string>
+    <string>--logs-dir</string>
+    <string>/Users/me/letsencrypt/logs</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- the hook needs photon and openssl on PATH, and the .p12 password -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>SWS_P12_PASSWORD</key>
+    <string>…</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>15</integer><key>Minute</key><integer>17</integer></dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/Users/me/letsencrypt/logs/renew.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/me/letsencrypt/logs/renew.err.log</string>
+</dict>
+</plist>
+```
+
+```bash
+chmod 600 ~/Library/LaunchAgents/com.example.certbot-renew.plist   # it holds the password
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.certbot-renew.plist
+launchctl kickstart gui/$(id -u)/com.example.certbot-renew          # one run now, to check
+certbot renew --dry-run --config-dir ~/letsencrypt/config \
+  --work-dir ~/letsencrypt/work --logs-dir ~/letsencrypt/logs        # against staging
+```
+
+A Mac that was asleep at a scheduled time runs the job when it wakes. Use the same password
+variable as the server's LaunchAgent: the hook writes the `.p12` with it, and `photon reload`
+checks that the server can open it.
+
+**No public port 80 (DNS-01).** When the Mac is not reachable on port 80 (behind NAT, a
+tunnel, or serving only HTTPS), prove control of the domain through DNS instead. For a domain
+on Amazon Route 53, install the plugin into Homebrew's certbot and replace `--webroot -w …`
+with `--dns-route53`:
+
+```bash
+"$(brew --prefix certbot)/libexec/bin/pip" install certbot-dns-route53
+certbot certonly --dns-route53 -d example.com -d '*.example.com' …   # same dirs and --deploy-hook
+```
+
+It reads AWS credentials the usual way (`~/.aws/credentials`, `AWS_PROFILE`, or
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, which then go in the renew LaunchAgent's
+`EnvironmentVariables` too); the IAM policy needs `route53:ListHostedZones`,
+`route53:GetChange` and `route53:ChangeResourceRecordSets` on the zone. DNS-01 is also the only
+way to get a wildcard certificate. Other DNS providers have their own `certbot-dns-*` plugins,
+and lego and acme.sh support most providers out of the box.
+
+#### lego
+
+```bash
+# Webroot mode, while PhotonHTTP serves the site on port 80
+lego --email you@example.com --domains example.com --domains www.example.com \
+     --http --http.webroot /Users/me/Sites/example run \
+     --run-hook "$HOME/letsencrypt/acme-deploy-hook.sh --config /Users/me/Sites/example/http-config.json"
+# certificates land in ./.lego/certificates/example.com.crt (full chain) and .key
+# renewals: the same command with `renew --renew-hook "…"` in place of `run --run-hook "…"`
+```
+
+#### acme.sh
+
+```bash
+acme.sh --issue -d example.com -w /Users/me/Sites/example
+acme.sh --install-cert -d example.com \
+  --fullchain-file ~/letsencrypt/example.com.fullchain.pem --key-file ~/letsencrypt/example.com.key \
+  --reloadcmd "$HOME/letsencrypt/acme-deploy-hook.sh --cert $HOME/letsencrypt/example.com.fullchain.pem --key $HOME/letsencrypt/example.com.key --config /Users/me/Sites/example/http-config.json"
+```
+
+#### By hand
 
 ```bash
 export SWS_P12_PASSWORD='a long random password'
+scripts/acme-deploy-hook.sh --cert fullchain.pem --key privkey.pem --out certs/example.p12
+```
+
+That is this `openssl` command plus the checks and the atomic move. The legacy algorithms
+matter: `SecPKCS12Import` does not reliably accept OpenSSL 3's default AES/PBKDF2 encryption
+(`scripts/make-test-identity.sh` uses the same flags):
+
+```bash
 openssl pkcs12 -export \
-  -inkey example.com.key -in example.com.crt \
+  -inkey privkey.pem -in fullchain.pem \
   -out certs/example.p12 -passout env:SWS_P12_PASSWORD \
   -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 chmod 600 certs/example.p12
@@ -280,15 +428,16 @@ chmod 600 certs/example.p12
 `-in` must be the full chain (leaf first, then intermediates). Use Homebrew's
 `/opt/homebrew/bin/openssl` if `/usr/bin/openssl` (LibreSSL) rejects an option.
 
-After a renewal, write the new `.p12` over the old path (make it in a temporary file, then
-`mv` it into place, so the server never reads half a file) and send **SIGHUP**: the server
-rereads the identity, and new HTTPS and HTTP/3 connections get the new certificate without a
-restart or dropped connections (see [reload](#shutdown-restart-and-reload)). With the file
-watcher on (the default, `reload.watch`), the signal is optional: the server sees the new file
-within `reload.interval` and reloads by itself. ACME clients have a renew hook for that, e.g. `kill -HUP "$(pgrep -f 'photon --config /path/to/http-config.json')"`.
-stderr confirms it with `reload: TLS identity PATH reloaded`; if the new file does not load
-(wrong password, not PKCS#12) it prints `warning: reload: cannot load TLS identity …; keeping
-the current TLS certificate` and keeps serving the old one.
+#### What the server does with a renewed file
+
+A new `.p12` written over the old path (made in a temporary file, then `mv`ed into place, so
+the server never reads half a file) is picked up by a reload: **SIGHUP**, `photon reload`, or
+the file watcher (on by default, `reload.watch`, within `reload.interval`). New HTTPS and
+HTTP/3 connections get the new certificate without a restart or dropped connections (see
+[reload](#shutdown-restart-and-reload)). stderr confirms it with `reload: TLS identity PATH
+reloaded`; if the new file does not load (wrong password, not PKCS#12) it prints `warning:
+reload: cannot load TLS identity …; keeping the current TLS certificate` and keeps serving the
+old one.
 
 ## Binding to all interfaces and the firewall prompt
 
