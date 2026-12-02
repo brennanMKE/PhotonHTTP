@@ -201,7 +201,7 @@ public final class BSDSocketTransport: ByteStreamTransport {
         }
         if endOfStream {
             guard let fd = core.acquire() else { throw TransportError.closed }
-            let result = shutdown(fd, SHUT_WR)
+            let result = shutdown(fd, Int32(SHUT_WR))
             let code = errno
             core.release()
             if result != 0 && code != ENOTCONN { throw TransportError(errno: code) }
@@ -284,7 +284,7 @@ public final class BSDSocketTransport: ByteStreamTransport {
         guard open, let fd = core.acquire() else { return false }
         defer { core.release() }
         var byte: UInt8 = 0
-        let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        let n = recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
         return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
     }
 

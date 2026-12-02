@@ -185,7 +185,7 @@ final class BSDEventLoop: Sendable {
             let writeMask = Epoll.out | Epoll.hup | Epoll.err
             while true {
                 let count = events.withUnsafeMutableBufferPointer { buffer in
-                    epoll_wait(epfd, buffer.baseAddress, Int32(buffer.count), -1)
+                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), -1)
                 }
                 if count < 0 {
                     if errno == EINTR { continue }
