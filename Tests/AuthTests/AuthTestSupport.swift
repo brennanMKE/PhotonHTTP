@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import HTTPCore
 import Synchronization
@@ -81,7 +80,8 @@ func makeToken(header: String = #"{"alg":"HS256","typ":"JWT"}"#, claims: String,
                secret: [UInt8] = jwtSecret, signature: String? = nil) -> String {
     let signingInput = base64url(Array(header.utf8)) + "." + base64url(Array(claims.utf8))
     if let signature { return signingInput + "." + signature }
-    let mac = HMAC<SHA256>.authenticationCode(for: Array(signingInput.utf8), using: SymmetricKey(data: secret))
+    var mac = [UInt8](repeating: 0, count: 32)
+    secret.withUnsafeBytes { key in Array(signingInput.utf8).withUnsafeBytes { data in mac.withUnsafeMutableBytes { Digest.hmacSHA256(key: key, data: data, into: $0) } } }
     return signingInput + "." + base64url(Array(mac))
 }
 
