@@ -21,6 +21,7 @@ Swift 6, macOS 15+, Network.framework, zero package dependencies. This document 
 | `DispatchQueue` | Allowed only where `NWListener`/`NWConnection.start(queue:)` require it (NetworkTransport target) and for signal sources in the executable | Accepted |
 | Cleartext TCP transport | BSD sockets + kqueue (`BSDSocketTransport`) by default; Network.framework `TCPListener` stays selectable. TLS and QUIC stay on Network.framework | Decided 2026-11-11 (#0113): NW accept cost is about 665 µs and 409 allocations per connection, serialized on one queue; BSD gets about 22k new connections/s, on par with nginx |
 | Actors | None on the request path. Shared HTTP/2 connection state uses `Mutex` (Synchronization) with non-suspending critical sections | Accepted |
+| Linux | Supported (Track F, M19): `epoll` transport; TLS via system OpenSSL and QUIC via a system library chosen by spike (#0161), each in Linux-only `.systemLibrary` targets, so still no package dependencies. Network.framework stays the macOS TLS/QUIC path | Owner request, 2026-12-02 |
 
 ## 3. Critical review of the legacy code
 
@@ -244,6 +245,12 @@ The goal is to replace an Apache `mod_proxy` front end: this server terminates T
 The goal is Caddy-style automatic HTTPS without the keychain: the server gets, stores and renews its own certificates over ACME (RFC 8555), and external clients (certbot, lego, acme.sh) get a supported renewal hook.
 
 - **M18** 18.1 renewal hook script and certbot docs for external ACME clients (#0146); 18.2 spike: build a PKCS#12 identity in memory without openssl, CSR, JWS (#0147, go/no-go); 18.3 Pebble test harness (#0148); 18.4 `ACME` client target (#0149); 18.5 HTTP-01 responder and HTTP→HTTPS redirect (#0150); 18.6 certificate manager: storage, ARI renewal, identity swap (#0151); 18.7 `tls.acme` config, `photon cert`, guide (#0152); 18.8 end-to-end against Let's Encrypt staging from the home lab via a DigitalOcean TCP relay (#0153). Exit: a Mac mini behind the droplet relay gets and renews a staging certificate unattended; a NO-GO on 18.2 ships 18.1 only.
+
+### Track F: Linux (after M5; phases in order)
+
+Photon runs on Linux next to macOS. The home-lab target is `yoyo`, a Raspberry Pi (aarch64) with Swift from swiftly; binaries are cross-compiled on the Mac with the Swift Static Linux SDK or built natively on the Pi. Protocol targets are already portable; the work is the system layer. Zero package dependencies still holds: TLS and QUIC use system libraries through Linux-only `.systemLibrary` targets.
+
+- **M19** Phase 1, HTTP/1.1: 19.1 portable build, Glibc/Musl shims, crypto and logging fallbacks, Network.framework compiled out (#0154); 19.2 `epoll` backend for the BSD socket transport (#0155); 19.3 `photon` and `sws-bench serve` on Linux, Unix-socket control channel (#0156); 19.4 cross-compile, deploy and remote-test scripts for yoyo (#0157); 19.5 proof of concept on yoyo: tests, curl, load vs nginx, soak (#0158). Phase 2, HTTP/2: 19.6 TLS over system OpenSSL with ALPN (#0159); 19.7 h2c and h2 validated on yoyo with h2spec and h2load (#0160). Phase 3, HTTP/3: 19.8 spike: choose a Linux QUIC library, ngtcp2 + OpenSSL 3.5 the lead candidate (#0161, go/no-go); 19.9 QUIC `MultiplexedTransport` over UDP/epoll (#0162); 19.10 HTTP/3 validated on yoyo (#0163). Exit: `photon` on yoyo serves HTTP/1.1, HTTP/2 and HTTP/3 with the test suite passing there; a NO-GO on 19.8 ships Linux with HTTP/1.1 and HTTP/2 only.
 
 ## 9. Legacy issue mapping (0001–0068)
 
