@@ -27,6 +27,7 @@ Scripts live in `../scripts/` and can be run from any directory:
 | `run.sh` | Run the server in debug with `Root/http-config.json` (127.0.0.1:8080); extra arguments are passed on |
 | `bg.sh` | Run the release server in the background with `Root/http-config.json`, logging to `server.log` |
 | `sigint.sh` / `sigterm.sh` | Send SIGINT / SIGTERM to whatever listens on `PORT` (default 8080) |
+| `acme-deploy-hook.sh` | Install a renewed Let's Encrypt certificate: PEM to PKCS#12, atomic replace, `photon reload`; a certbot, lego or acme.sh hook (see guide/running-on-a-mac.md) |
 | `list-ports.sh` | List ports used by running PhotonHTTP processes |
 | `run-autobahn-*.sh` | Autobahn WebSocket test suite (needs Docker / `wstest`) |
 | `commands.txt` | Handy manual curl checks |

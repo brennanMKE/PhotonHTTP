@@ -265,8 +265,12 @@ the identity is missing. A local CA for browser testing is still open work (#007
 #0105); until then browsers reject this certificate unless you trust it by hand.</p>
 <h3 id="lets-encrypt"><a class="anchor" href="#lets-encrypt" aria-hidden="true">#</a>Let's Encrypt</h3>
 <p>See <a href="running-on-a-mac.html#a-real-certificate-lets-encrypt">A real certificate (Let's Encrypt)</a>:
-any ACME client that writes PEM files, HTTP-01 through <code>/.well-known/</code> on your site's root,
-then the conversion below and a SIGHUP on renewal (write the new <code>.p12</code> over the old path).</p>
+any ACME client that writes PEM files (certbot, lego, acme.sh), HTTP-01 through
+<code>/.well-known/</code> on your site's root or DNS-01. <code>scripts/acme-deploy-hook.sh</code> is the renewal
+step for all of them: it does the conversion below with the right flags, checks the bundle,
+writes it atomically over the old path and runs <code>photon reload</code> (a certbot <code>--deploy-hook</code>,
+lego <code>--run-hook</code>/<code>--renew-hook</code> or acme.sh <code>--reloadcmd</code>). The guide has a certbot
+walkthrough without <code>sudo</code> and a LaunchAgent that runs <code>certbot renew</code> twice a day.</p>
 <h3 id="tailscale"><a class="anchor" href="#tailscale" aria-hidden="true">#</a>Tailscale</h3>
 <p>On a tailnet with HTTPS certificates enabled, <code>tailscale cert</code> fetches a Let's Encrypt
 certificate for the machine's <code>*.ts.net</code> name and writes PEM files:</p>
