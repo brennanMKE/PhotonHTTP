@@ -1,0 +1,5 @@
+// Linux system headers that the Glibc Swift module does not export (#0155).
+module CLinuxSystem [system] {
+    header "shim.h"
+    export *
+}

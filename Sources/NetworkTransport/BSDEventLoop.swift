@@ -5,6 +5,9 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if canImport(CLinuxSystem)
+import CLinuxSystem
+#endif
 import Foundation
 import HTTPCore
 import Synchronization

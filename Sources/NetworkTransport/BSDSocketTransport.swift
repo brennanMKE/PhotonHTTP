@@ -6,6 +6,9 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if canImport(CLinuxSystem)
+import CLinuxSystem
+#endif
 import Synchronization
 
 /// A ``ByteStreamTransport`` over a non-blocking POSIX TCP socket and kqueue (#0113).

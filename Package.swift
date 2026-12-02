@@ -34,7 +34,7 @@ let libraries: [Library] = [
     Library("HTTPCore"),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),
-    Library("NetworkTransport", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
+    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem"], testDependencies: ["HTTPTestSupport"]),
     // Header compression shared by HPACK and QPACK
     Library("HeaderCompression"),
     Library("HPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
@@ -65,7 +65,7 @@ func dependencies(_ names: [String]) -> [Target.Dependency] {
 }
 
 /// Targets wrapping Linux system libraries; Apple platforms use the SDK's own modules.
-let linuxOnlyTargets: Set<String> = ["CZlib"]
+let linuxOnlyTargets: Set<String> = ["CZlib", "CLinuxSystem"]
 
 var products: [Product] = libraries.map { .library(name: $0.name, targets: [$0.name]) }
 products += [
@@ -88,6 +88,8 @@ for library in libraries {
 targets += [
     // zlib on Linux (Apple SDKs ship a `zlib` module); apt zlib1g-dev, bundled in the static SDK.
     .systemLibrary(name: "CZlib", path: "Sources/CZlib"),
+    // epoll, eventfd and sendfile headers on Linux (the Glibc module does not export them).
+    .systemLibrary(name: "CLinuxSystem", path: "Sources/CLinuxSystem"),
     .executableTarget(
         name: "Photon",
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport",
