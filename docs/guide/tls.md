@@ -295,10 +295,12 @@ chmod 600 certs/example.p12
 ```
 
 - `-in` must be the full chain, leaf first. If the intermediates are in a separate file, add
-  `-certfile chain.pem`.
-- The legacy algorithms matter: `SecPKCS12Import` does not reliably accept OpenSSL 3's default
-  AES-256/PBKDF2 encryption, and fails with an import error (see
-  [Troubleshooting](#troubleshooting)). The test-identity script uses the same flags.
+  `-certfile chain.pem`. The server sends the bundle's intermediates after the leaf; a
+  self-signed root in the bundle is left out, since clients already have the roots they trust.
+- The legacy algorithms are the safe choice: every macOS release imports them. OpenSSL 3's
+  default AES-256/PBKDF2 encryption imports on macOS 27 (docs/spikes/acme-spike.md) but is
+  untested on older releases, where an unsupported bundle fails with an import error (see
+  [Troubleshooting](#troubleshooting)). The test-identity script uses the legacy flags.
 - This only writes a file. Do not double-click the `.p12` or import it with Keychain Access:
   the server does not need it in a keychain, and importing it is exactly what the server avoids.
 

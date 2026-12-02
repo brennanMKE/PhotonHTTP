@@ -1,6 +1,6 @@
 import Dispatch
 import Foundation
-import Security
+public import Security
 import Synchronization
 
 /// A TLS server identity (certificate and private key) loaded from PKCS#12 **in memory only**
@@ -12,7 +12,7 @@ import Synchronization
 /// AGENTS.md). Nothing here reads, adds or changes keychain items or trust settings.
 public struct TLSIdentity: @unchecked Sendable {
     // @unchecked: SecIdentity and sec_identity_t are immutable objects and safe to share.
-    let secIdentity: SecIdentity
+    public let secIdentity: SecIdentity
     /// The identity as Network.framework's `sec_identity_t`, created once at import (#0141).
     let networkIdentity: sec_identity_t
     /// The leaf certificate in DER form.
@@ -33,6 +33,33 @@ public struct TLSIdentity: @unchecked Sendable {
               CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID()
         else { throw .noIdentity }
         let identity = value as! SecIdentity   // checked by the type ID above
+        // Send the bundle's intermediates after the leaf (#0147): `sec_identity_create` alone
+        // presents only the leaf, which clients without the intermediate cannot verify (a
+        // Let's Encrypt fullchain exported to PKCS#12, for example). The leaf and self-signed
+        // roots are left out of the list; clients have the roots they trust.
+        var intermediates: [[UInt8]] = []
+        var leaf: SecCertificate?
+        if SecIdentityCopyCertificate(identity, &leaf) == errSecSuccess, let leaf,
+           let chain = array.first?[kSecImportItemCertChain as String] as? [SecCertificate] {
+            let leafDER = SecCertificateCopyData(leaf) as Data
+            for certificate in chain where !Self.isSelfIssued(certificate) {
+                let der = SecCertificateCopyData(certificate) as Data
+                if der != leafDER { intermediates.append([UInt8](der)) }
+            }
+        }
+        try self.init(secIdentity: identity, intermediates: intermediates)
+    }
+
+    private static func isSelfIssued(_ certificate: SecCertificate) -> Bool {
+        guard let issuer = SecCertificateCopyNormalizedIssuerSequence(certificate),
+              let subject = SecCertificateCopyNormalizedSubjectSequence(certificate) else { return false }
+        return (issuer as Data) == (subject as Data)
+    }
+
+    /// Wraps an identity built in memory (for example by the ACME target, #0147) after the
+    /// same checks as ``init(pkcs12:password:)``. `intermediates` (DER, issuer order) are sent
+    /// after the leaf in the handshake; empty sends the leaf alone.
+    public init(secIdentity identity: SecIdentity, intermediates: [[UInt8]] = []) throws(TLSIdentityError) {
         var certificate: SecCertificate?
         let copyStatus = SecIdentityCopyCertificate(identity, &certificate)
         guard copyStatus == errSecSuccess, let certificate else { throw .importFailed(status: copyStatus) }
@@ -44,7 +71,18 @@ public struct TLSIdentity: @unchecked Sendable {
         guard keyType == (kSecAttrKeyTypeRSA as String) || keyType == (kSecAttrKeyTypeECSECPrimeRandom as String) else {
             throw .unsupportedKeyType(keyType ?? "unknown")
         }
-        guard let networkIdentity = sec_identity_create(identity) else { throw .notUsableForTLS }
+        let networkIdentity: sec_identity_t?
+        if intermediates.isEmpty {
+            networkIdentity = sec_identity_create(identity)
+        } else {
+            var chain: [SecCertificate] = []
+            for der in intermediates {
+                guard let intermediate = SecCertificateCreateWithData(nil, Data(der) as CFData) else { throw .notUsableForTLS }
+                chain.append(intermediate)
+            }
+            networkIdentity = sec_identity_create_with_certificates(identity, chain as CFArray)
+        }
+        guard let networkIdentity else { throw .notUsableForTLS }
         self.secIdentity = identity
         self.networkIdentity = networkIdentity
         self.certificateDER = [UInt8](SecCertificateCopyData(certificate) as Data)
