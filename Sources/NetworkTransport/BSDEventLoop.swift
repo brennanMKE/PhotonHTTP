@@ -1,16 +1,42 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 import HTTPCore
 import Synchronization
 
-/// Something a kqueue event wakes (a ``BSDSocketTransport`` or ``BSDSocketListener`` core).
+/// The two readiness directions a ``BSDEventLoop`` waits for. On Apple platforms these are
+/// the kqueue filters; on Linux they are only labels (#0155).
+enum EventFilter {
+    #if canImport(Darwin)
+    static let read = Int16(EVFILT_READ)
+    static let write = Int16(EVFILT_WRITE)
+    #else
+    static let read: Int16 = 1
+    static let write: Int16 = 2
+    #endif
+}
+
+/// Something a readiness event wakes (a ``BSDSocketTransport`` or ``BSDSocketListener`` core).
 ///
 /// `@unchecked Sendable`: subclasses keep all mutable state in a `Mutex`.
 class KQueueTarget: @unchecked Sendable {
-    /// Called on the event loop's thread when an armed one-shot wait fires. Must not block.
+    #if !canImport(Darwin)
+    /// Registered with the epoll instance (Linux registers each descriptor once, on its first
+    /// wait).
+    let epollRegistered = Atomic<Bool>(false)
+    #endif
+
+    /// Called on the event loop's thread when a wait fires. Must not block. On Linux it can also
+    /// fire when nothing waits (edge-triggered readiness); the target remembers it.
     func eventFired(filter: Int16) {}
 }
 
+#if canImport(Darwin)
 /// A kqueue and the thread that waits on it (#0113).
 ///
 /// Waits are **one-shot** (`EV_ONESHOT`): a transport arms one when a non-blocking `read`,
@@ -55,9 +81,9 @@ final class BSDEventLoop: Sendable {
         thread.start()
     }
 
-    /// Arms a one-shot wait for `filter` (`EVFILT_READ` or `EVFILT_WRITE`) on `fd`, retaining
-    /// `target` until it fires or is disarmed. Returns 0, or the `errno` when arming failed (the
-    /// target is then not retained).
+    /// Arms a one-shot wait for `filter` (``EventFilter/read`` or ``EventFilter/write``) on
+    /// `fd`, retaining `target` until it fires or is disarmed. Returns 0, or the `errno` when
+    /// arming failed (the target is then not retained).
     func arm(fd: Int32, filter: Int16, target: KQueueTarget) -> Int32 {
         let udata = Unmanaged.passRetained(target).toOpaque()
         var change = kevent(
@@ -85,6 +111,9 @@ final class BSDEventLoop: Sendable {
         return true
     }
 
+    /// Called just before `fd` is closed. kqueue drops a closed descriptor's events itself.
+    func unregister(fd: Int32, target: KQueueTarget) {}
+
     // MARK: Group
 
     /// The process-wide loops. Two are plenty: a loop only resumes continuations, and the
@@ -103,6 +132,139 @@ final class BSDEventLoop: Sendable {
 private func waitForEvents(_ kq: Int32, _ list: UnsafeMutablePointer<Darwin.kevent>?, _ count: Int32) -> Int32 {
     kevent(kq, nil, 0, list, count, nil)
 }
+#else
+/// epoll flags as `UInt32` (Glibc imports them as an enum, Musl as integers).
+private enum Epoll {
+    #if canImport(Glibc)
+    static let in_ = EPOLLIN.rawValue, out = EPOLLOUT.rawValue, rdhup = EPOLLRDHUP.rawValue
+    static let hup = EPOLLHUP.rawValue, err = EPOLLERR.rawValue, et = EPOLLET.rawValue
+    #else
+    static let in_ = UInt32(truncatingIfNeeded: EPOLLIN), out = UInt32(truncatingIfNeeded: EPOLLOUT)
+    static let rdhup = UInt32(truncatingIfNeeded: EPOLLRDHUP), hup = UInt32(truncatingIfNeeded: EPOLLHUP)
+    static let err = UInt32(truncatingIfNeeded: EPOLLERR), et = UInt32(truncatingIfNeeded: EPOLLET)
+    #endif
+}
+
+/// An epoll instance and the thread that waits on it: the Linux backend of the BSD socket
+/// transport (#0155), with the same contract as the kqueue loop on Apple platforms.
+///
+/// Each descriptor is registered **once**, edge-triggered (`EPOLLET`) for both directions, on
+/// its first wait; later waits make no system call. A readiness edge wakes the waiting task, or,
+/// when none waits, is remembered by the target (``SocketCore``) and consumed by the next wait,
+/// so no edge is lost between `EAGAIN` and parking. Waiters always retry their system call, so
+/// a stale edge costs one extra `EAGAIN`.
+///
+/// Ownership: registering retains the target (`epoll_event.data.ptr`). ``unregister(fd:target:)``
+/// removes the descriptor before it is closed and queues the release for the loop thread, which
+/// performs it after the batch it is processing, so an event fetched before the removal can
+/// never reach a freed target. An `eventfd` wakes the loop for queued releases.
+///
+/// `SIGPIPE` is ignored process-wide when the loops start: Linux has no `SO_NOSIGPIPE`, and
+/// `write(2)`/`sendfile(2)` on a reset connection would otherwise kill the server.
+final class BSDEventLoop: Sendable {
+    let epfd: Int32
+    private let wakeFD: Int32
+    private let pendingReleases = Mutex<[Unmanaged<KQueueTarget>]>([])
+
+    private init(index: Int) {
+        epfd = epoll_create1(Int32(EPOLL_CLOEXEC))
+        precondition(epfd >= 0, "epoll_create1() failed: errno \(errno)")
+        wakeFD = eventfd(0, Int32(EFD_CLOEXEC | EFD_NONBLOCK))
+        precondition(wakeFD >= 0, "eventfd() failed: errno \(errno)")
+        var wake = epoll_event()
+        wake.events = Epoll.in_
+        wake.data.ptr = nil
+        precondition(epoll_ctl(epfd, EPOLL_CTL_ADD, wakeFD, &wake) == 0, "epoll_ctl(eventfd) failed: errno \(errno)")
+        let epfd = self.epfd, wakeFD = self.wakeFD
+        let thread = Thread { [self] in   // the loops live as long as the process
+            var events = [epoll_event](repeating: epoll_event(), count: 128)
+            let readMask = Epoll.in_ | Epoll.rdhup | Epoll.hup | Epoll.err
+            let writeMask = Epoll.out | Epoll.hup | Epoll.err
+            while true {
+                let count = events.withUnsafeMutableBufferPointer { buffer in
+                    epoll_wait(epfd, buffer.baseAddress, Int32(buffer.count), -1)
+                }
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    fatalError("epoll_wait() failed: errno \(errno)")
+                }
+                for i in 0..<Int(count) {
+                    guard let ptr = events[i].data.ptr else {
+                        var value: UInt64 = 0
+                        _ = read(wakeFD, &value, 8)
+                        continue
+                    }
+                    let target = Unmanaged<KQueueTarget>.fromOpaque(ptr).takeUnretainedValue()
+                    let fired = events[i].events
+                    if fired & readMask != 0 { target.eventFired(filter: EventFilter.read) }
+                    if fired & writeMask != 0 { target.eventFired(filter: EventFilter.write) }
+                }
+                // Releases queued before this point belong to descriptors removed before the
+                // next `epoll_wait`, so no later batch can name them.
+                let releases = self.pendingReleases.withLock { list -> [Unmanaged<KQueueTarget>] in
+                    if list.isEmpty { return [] }
+                    defer { list.removeAll(keepingCapacity: true) }
+                    return list
+                }
+                for target in releases { target.release() }
+            }
+        }
+        thread.name = "sws.epoll.loop.\(index)"
+        thread.stackSize = 256 * 1024
+        thread.start()
+    }
+
+    /// Makes sure `fd` is registered, so a readiness edge in `filter`'s direction will call
+    /// `target.eventFired(filter:)`. Returns 0, or the `errno` when registering failed.
+    func arm(fd: Int32, filter: Int16, target: KQueueTarget) -> Int32 {
+        guard target.epollRegistered.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else {
+            return 0
+        }
+        var event = epoll_event()
+        event.events = Epoll.in_ | Epoll.out | Epoll.rdhup | Epoll.et
+        event.data.ptr = Unmanaged.passRetained(target).toOpaque()
+        while epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            Unmanaged.passUnretained(target).release()
+            target.epollRegistered.store(false, ordering: .releasing)
+            return code
+        }
+        return 0
+    }
+
+    /// Nothing to remove: registrations are per descriptor and end in ``unregister(fd:target:)``.
+    /// Returns true (the caller has nothing more to release).
+    @discardableResult
+    func disarm(fd: Int32, filter: Int16, target: KQueueTarget) -> Bool { true }
+
+    /// Removes `fd` from the epoll instance before it is closed and releases the registration's
+    /// retain on the loop thread.
+    func unregister(fd: Int32, target: KQueueTarget) {
+        guard target.epollRegistered.exchange(false, ordering: .acquiringAndReleasing) else { return }
+        _ = epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nil)
+        pendingReleases.withLock { $0.append(Unmanaged.passUnretained(target)) }
+        var one: UInt64 = 1
+        _ = write(wakeFD, &one, 8)
+    }
+
+    // MARK: Group
+
+    /// The process-wide loops. Two are plenty: a loop only resumes continuations, and the
+    /// system calls run on the tasks that wait for them.
+    private static let shared: [BSDEventLoop] = {
+        signal(SIGPIPE, SIG_IGN)
+        return (0..<2).map { BSDEventLoop(index: $0) }
+    }()
+    private static let nextIndex = Atomic<Int>(0)
+
+    /// The next loop, round-robin.
+    static func next() -> BSDEventLoop {
+        let index = nextIndex.add(1, ordering: .relaxed).oldValue
+        return shared[index & 1]
+    }
+}
+#endif
 
 // MARK: - Socket helpers
 
@@ -123,11 +285,17 @@ enum BSDSocket {
 
     /// Per-connection options: no `SIGPIPE`, `TCP_NODELAY` and keep-alive per `configuration`.
     static func configureConnection(_ fd: Int32, _ configuration: TCPConfiguration) {
-        setOption(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)
+        #if canImport(Darwin)
+        setOption(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)   // Linux: SIGPIPE is ignored instead
+        #endif
         if configuration.noDelay { setOption(fd, Int32(IPPROTO_TCP), TCP_NODELAY, 1) }
         if let keepAlive = configuration.keepAlive {
             setOption(fd, SOL_SOCKET, SO_KEEPALIVE, 1)
+            #if canImport(Darwin)
             setOption(fd, Int32(IPPROTO_TCP), TCP_KEEPALIVE, Int32(keepAlive.idle))
+            #else
+            setOption(fd, Int32(IPPROTO_TCP), TCP_KEEPIDLE, Int32(keepAlive.idle))
+            #endif
             setOption(fd, Int32(IPPROTO_TCP), TCP_KEEPINTVL, Int32(keepAlive.interval))
             setOption(fd, Int32(IPPROTO_TCP), TCP_KEEPCNT, Int32(keepAlive.count))
         }
@@ -141,7 +309,9 @@ enum BSDSocket {
         if inet_pton(AF_INET, host, &v4) == 1 {
             withUnsafeMutableBytes(of: &storage) { raw in
                 let sin = raw.baseAddress!.assumingMemoryBound(to: sockaddr_in.self)
+                #if canImport(Darwin)
                 sin.pointee.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                #endif
                 sin.pointee.sin_family = sa_family_t(AF_INET)
                 sin.pointee.sin_port = port.bigEndian
                 sin.pointee.sin_addr = v4
@@ -153,7 +323,9 @@ enum BSDSocket {
         if inet_pton(AF_INET6, bare, &v6) == 1 {
             withUnsafeMutableBytes(of: &storage) { raw in
                 let sin6 = raw.baseAddress!.assumingMemoryBound(to: sockaddr_in6.self)
+                #if canImport(Darwin)
                 sin6.pointee.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                #endif
                 sin6.pointee.sin6_family = sa_family_t(AF_INET6)
                 sin6.pointee.sin6_port = port.bigEndian
                 sin6.pointee.sin6_addr = v6
