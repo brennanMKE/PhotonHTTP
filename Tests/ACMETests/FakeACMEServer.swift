@@ -6,8 +6,9 @@ import Synchronization
 /// An in-memory RFC 8555 server behind ``ACMETransport``. It checks what a real CA checks:
 /// every POST is a flattened JWS whose ES256 signature verifies with the account key (`jwk` for
 /// newAccount, `kid` = a known account URL otherwise), whose `url` matches the request and whose
-/// nonce it issued and has not seen (else `badNonce`). HTTP-01 validation asks `lookup` for what
-/// the responder serves at the token.
+/// nonce it issued and has not seen (else `badNonce`). HTTP-01 validation asks `fetch` for what
+/// the responder serves at the token: a closure over an in-memory responder, or (#0150) a real
+/// HTTP GET against a server on 127.0.0.1, as a CA's validation does.
 final class FakeACMEServer: ACMETransport {
     struct Faults {
         /// newOrder requests to reject with `badNonce` before accepting one.
@@ -58,13 +59,19 @@ final class FakeACMEServer: ACMETransport {
 
     static let base = "https://fake-acme.test"
     let state: Mutex<State>
-    let lookup: @Sendable (String) -> String?
+    let fetch: @Sendable (ACMEIdentifier, String) async -> String?
     let chain: [[UInt8]]
 
     /// - Parameter lookup: what the responder serves for a token (HTTP-01 validation).
-    init(faults: Faults = Faults(), lookup: @escaping @Sendable (String) -> String?) throws {
+    convenience init(faults: Faults = Faults(), lookup: @escaping @Sendable (String) -> String?) throws {
+        try self.init(faults: faults, fetch: { _, token in lookup(token) })
+    }
+
+    /// - Parameter fetch: what the server for an identifier answers at the token's HTTP-01 path,
+    ///   or `nil` when it does not answer `200`.
+    init(faults: Faults = Faults(), fetch: @escaping @Sendable (ACMEIdentifier, String) async -> String?) throws {
         state = Mutex(State(faults: faults))
-        self.lookup = lookup
+        self.fetch = fetch
         chain = try Fixtures.issuedChain().1
     }
 
@@ -81,7 +88,7 @@ final class FakeACMEServer: ACMETransport {
         case (.head, "/nonce"), (.get, "/nonce"):
             return ACMEHTTPResponse(status: request.method == .head ? 200 : 204, headers: ["Replay-Nonce": newNonce(), "Cache-Control": "no-store"])
         case (.post, _):
-            return post(request, path: path)
+            return await post(request, path: path)
         default:
             return problem("malformed", 405, "\(request.method.rawValue) \(path)")
         }
@@ -139,7 +146,7 @@ final class FakeACMEServer: ACMETransport {
         return Verified(payload: payload, accountURL: accountURL, jwk: jwkObject, key: key)
     }
 
-    func post(_ request: ACMEHTTPRequest, path: String) -> ACMEHTTPResponse {
+    func post(_ request: ACMEHTTPRequest, path: String) async -> ACMEHTTPResponse {
         let verified: Verified
         do {
             verified = try verify(request)
@@ -218,27 +225,34 @@ final class FakeACMEServer: ACMETransport {
         case ("authz", let id?):
             guard verified.payload == nil else { return problem("malformed", 400, "POST-as-GET expected") }
             let thumbprint = JWK(verified.key).thumbprint
-            let answer: (String, [String: String])? = state.withLock { state in
-                guard var authorization = state.authorizations[id] else { return nil }
+            // Validation fetches outside the lock (it may be a real HTTP request), then applies.
+            let due: (ACMEIdentifier, String)?? = state.withLock { state in
+                guard var authorization = state.authorizations[id] else { return .none }
+                defer { state.authorizations[id] = authorization }
+                guard authorization.answered, authorization.status == "pending" else { return .some(nil) }
+                authorization.polls += 1
+                return authorization.polls > state.faults.pendingPolls ? (authorization.identifier, authorization.token) : .some(nil)
+            }
+            guard let due else { return problem("malformed", 404, "no authz") }
+            var served: String?
+            if let (identifier, token) = due { served = await fetch(identifier, token) }
+            let (body, headers): (String, [String: String]) = state.withLock { state in
+                var authorization = state.authorizations[id]!
                 var headers: [String: String] = [:]
-                if authorization.answered, authorization.status == "pending" {
-                    authorization.polls += 1
-                    if authorization.polls > state.faults.pendingPolls {
-                        let expected = authorization.token + "." + thumbprint
-                        if lookup(authorization.token) == expected {
-                            authorization.status = "valid"
-                        } else {
-                            authorization.status = "invalid"
-                            authorization.error = Self.problemJSON("incorrectResponse", 403, "key authorization mismatch for \(authorization.identifier.value)")
-                        }
+                if let (_, token) = due, authorization.status == "pending" {
+                    let expected = token + "." + thumbprint
+                    if served == expected {
+                        authorization.status = "valid"
                     } else {
-                        headers["Retry-After"] = "0"
+                        authorization.status = "invalid"
+                        authorization.error = Self.problemJSON("incorrectResponse", 403, "key authorization mismatch for \(authorization.identifier.value)")
                     }
+                } else if authorization.answered, authorization.status == "pending" {
+                    headers["Retry-After"] = "0"
                 }
                 state.authorizations[id] = authorization
                 return (Self.authorizationJSON(id, authorization), headers)
             }
-            guard let (body, headers) = answer else { return problem("malformed", 404, "no authz") }
             return json(body, headers: headers)
 
         case ("chall", let id?):

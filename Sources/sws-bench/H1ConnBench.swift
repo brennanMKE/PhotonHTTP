@@ -1,3 +1,4 @@
+import ACME
 import AccessLog
 import ConfigFile
 import Foundation
@@ -30,6 +31,14 @@ enum H1ConnBench {
           reloadable   the handler inside `ReloadableHandler` (#0127, SIGHUP reload): a check
                        of the context and an unretained atomic load per request (#0142), start
                        time stamped
+          acme-challenge  `ACMEChallengeMiddleware` (#0150) in front of the handler with one
+                       pending token: the pass-through path of every request that is not a
+                       challenge (compare with `empty`, the same chain without it)
+
+        The `dispatch early-return` row is a same-module middleware that only checks the path
+        length and may return a response: the floor for any middleware that can answer by
+        itself, to compare `dispatch acme-challenge` with. `dispatch https-redirect-tls` is
+        `HTTPSRedirect` on a TLS connection, where it passes every request on.
 
         and with the access log (#0090) in front of the handler, its writer running:
 
@@ -86,6 +95,17 @@ enum H1ConnBench {
 
         let reloadable = ReloadableHandler(hello)
 
+        let challenges = HTTP01ChallengeStore()
+        try challenges.add(token: "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0", keyAuthorization: "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0.thumb")
+        let acmeChallenge = MiddlewareBuilder.build {
+            ACMEChallengeMiddleware(store: challenges)
+            hello
+        }
+        let httpsRedirect = MiddlewareBuilder.build {
+            HTTPSRedirect()
+            hello
+        }
+
         let logPath = FileManager.default.temporaryDirectory
             .appending(path: "sws-bench-h1conn-\(ProcessInfo.processInfo.processIdentifier).log").path
         defer { try? FileManager.default.removeItem(atPath: logPath) }
@@ -119,6 +139,7 @@ enum H1ConnBench {
             results.append(await measure(name: "h1conn.\(name) starttime", requests: count, pipeline: pipeline, handler: hello,
                                          recordsStartTime: true))
             results.append(await measure(name: "h1conn.\(name) reloadable", requests: count, pipeline: pipeline, handler: reloadable))
+            results.append(await measure(name: "h1conn.\(name) acme-challenge", requests: count, pipeline: pipeline, handler: acmeChallenge))
             results.append(await measure(name: "h1conn.\(name) log-metrics", requests: count, pipeline: pipeline, handler: withLogMetrics))
             results.append(await measure(name: "h1conn.\(name) log-null", requests: count, pipeline: pipeline, handler: withLogNull))
             results.append(await measure(name: "h1conn.\(name) log-json", requests: count, pipeline: pipeline, handler: withLogJSON))
@@ -145,6 +166,12 @@ enum H1ConnBench {
         results.append(await dispatch(name: "dispatch chain3", calls: calls, handler: chain3))
         results.append(await dispatch(name: "dispatch chain3inline", calls: calls, handler: chain3Inline))
         results.append(await dispatch(name: "dispatch disabledif", calls: calls, handler: disabledIf))
+        // #0150: what a middleware that may answer by itself costs (a length check that can
+        // return early: same module, no state), against which the ACME rows are compared.
+        results.append(await dispatch(name: "dispatch early-return", calls: calls, handler: MiddlewareBuilder.build { EarlyReturnMiddleware(); hello }))
+        results.append(await dispatch(name: "dispatch https-redirect-tls", calls: calls, handler: httpsRedirect,
+                                      context: RequestContext(connection: ConnectionInfo(isSecure: true))))
+        results.append(await dispatch(name: "dispatch acme-challenge", calls: calls, handler: acmeChallenge))
         // On a connection that holds a generation: a context check and one atomic load (#0142).
         var reloadableConnection = ConnectionContext(info: benchConnectionInfo)
         reloadable.connectionWillStart(&reloadableConnection)
@@ -262,6 +289,16 @@ struct InlineNoOpMiddleware: HTTPMiddleware {
 func opaque(_ value: some HTTPHandler) -> any HTTPHandler { value }
 
 /// Passes the request on: a stand-in for a component that has nothing to do for it.
+/// Answers `404` for paths of 27 bytes or more, else calls `next`: the least a middleware that
+/// can short-circuit does (the `early-return` row, #0150).
+struct EarlyReturnMiddleware: HTTPMiddleware {
+    func handle<Next: HTTPHandler>(_ request: HTTPRequest, context: RequestContext,
+                                   next: Next) async throws -> HTTPResponse {
+        if request.path.length >= 27 { return HTTPResponse(status: .notFound) }
+        return try await next.handle(request, context: context)
+    }
+}
+
 struct NoOpMiddleware: HTTPMiddleware {
     func handle<Next: HTTPHandler>(_ request: HTTPRequest, context: RequestContext,
                                    next: Next) async throws -> HTTPResponse {

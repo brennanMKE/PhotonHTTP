@@ -62,6 +62,23 @@ extension ServerSettings {
     /// The `proxy` mounts (#0124) sit after auth and before the files. With `hosts[].proxy`,
     /// each site runs its own mounts first, then the server-level ones, then its files.
     public func makeHandler(environment: [String: String] = [:]) throws(ConfigFileError) -> some HTTPHandler {
+        try makeHandler(environment: environment, front: PassthroughMiddleware())
+    }
+
+    /// ``makeHandler(environment:)`` with `front` running after the access log and metrics
+    /// endpoint and before everything else: compression, error pages, `Authenticator`, the
+    /// reverse proxy and the files or `VirtualHosts` (#0150). The ACME HTTP-01 challenge
+    /// responder (and the HTTP→HTTPS redirect after it) go here, so no site, login or proxy
+    /// mount can block or rewrite a challenge. `PassthroughMiddleware()` (what
+    /// ``makeHandler(environment:)`` passes) inlines away, so the chain costs the same as
+    /// without it; wrap a component chosen at run time in `OptionalMiddleware`.
+    ///
+    /// ```swift
+    /// let handler = try settings.makeHandler(environment: environment, front: ComposedMiddleware(
+    ///     outer: ACMEChallengeMiddleware(store: challenges), inner: HTTPSRedirect(port: tlsPort)))
+    /// ```
+    public func makeHandler<Front: HTTPMiddleware>(environment: [String: String] = [:],
+                                                   front: Front) throws(ConfigFileError) -> some HTTPHandler {
         let authenticator = try makeAuthenticator(environment: environment)
         let (accessLog, metricsEndpoint) = try makeAccessLog()
         let root = resolvedRoot
@@ -114,6 +131,8 @@ extension ServerSettings {
             // #0125: outermost, so it records final statuses (error pages, auth, proxy).
             if let accessLog { accessLog }
             if let metricsEndpoint { metricsEndpoint }
+            // #0150: ACME challenges (and the HTTPS redirect) before anything that could answer them.
+            front
             if let compressor { compressor }
             if let pages { pages }
             if let authenticator { authenticator }
