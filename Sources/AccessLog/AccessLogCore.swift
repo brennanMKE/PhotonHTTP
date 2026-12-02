@@ -4,6 +4,8 @@ import Synchronization
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Complete lines handed from a connection to the writer.

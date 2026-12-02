@@ -1,5 +1,7 @@
 import HTTPCore
+#if canImport(Network)
 import Network
+#endif
 
 /// TCP socket options shared by ``TCPListener`` (applied to every accepted connection) and
 /// ``TCPTransport/connect(host:port:configuration:)``.
@@ -46,6 +48,7 @@ public struct TCPConfiguration: Sendable, Hashable {
         self.allowLocalEndpointReuse = allowLocalEndpointReuse
     }
 
+    #if canImport(Network)
     /// Network.framework parameters for plain TCP with these options. `localEndpoint` becomes
     /// `requiredLocalEndpoint` (the listener's bind address). `tls` layers TLS over TCP (#0087).
     func makeParameters(localEndpoint: NWEndpoint? = nil, tls: NWProtocolTLS.Options? = nil) -> NWParameters {
@@ -68,8 +71,10 @@ public struct TCPConfiguration: Sendable, Hashable {
         }
         return parameters
     }
+    #endif
 }
 
+#if canImport(Network)
 // MARK: - Mapping Network.framework values
 
 extension TransportError {
@@ -117,3 +122,4 @@ extension TransportAddress {
         self.init(host: name, port: port.rawValue)
     }
 }
+#endif

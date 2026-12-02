@@ -45,7 +45,7 @@ let libraries: [Library] = [
     Library("WebSockets", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTPTestSupport", "HTTP1", "HTTPServer", "NetworkTransport"]),
     // Optional components
     Library("StaticFiles", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTP1"]),
-    Library("Compression", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport", "NetworkTransport", "StaticFiles"]),
+    Library("Compression", dependencies: ["HTTPCore", "CZlib"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport", "NetworkTransport", "StaticFiles"]),
     Library("VirtualHosts", dependencies: ["HTTPCore"], testDependencies: ["StaticFiles", "Router", "Auth", "AccessLog", "Compression", "WebSockets", "HTTPServer", "HTTP1", "NetworkTransport"]),
     Library("Auth", dependencies: ["HTTPCore"], testDependencies: ["Router"]),
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
@@ -58,8 +58,14 @@ let libraries: [Library] = [
 ]
 
 func dependencies(_ names: [String]) -> [Target.Dependency] {
-    names.map { .target(name: $0) }
+    names.map { name in
+        // System-library shims that only exist off Apple platforms (M19, #0154).
+        linuxOnlyTargets.contains(name) ? .target(name: name, condition: .when(platforms: [.linux])) : .target(name: name)
+    }
 }
+
+/// Targets wrapping Linux system libraries; Apple platforms use the SDK's own modules.
+let linuxOnlyTargets: Set<String> = ["CZlib"]
 
 var products: [Product] = libraries.map { .library(name: $0.name, targets: [$0.name]) }
 products += [
@@ -80,6 +86,8 @@ for library in libraries {
 }
 
 targets += [
+    // zlib on Linux (Apple SDKs ship a `zlib` module); apt zlib1g-dev, bundled in the static SDK.
+    .systemLibrary(name: "CZlib", path: "Sources/CZlib"),
     .executableTarget(
         name: "Photon",
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport",

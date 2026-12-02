@@ -1,4 +1,6 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 public import HTTPCore
 
 /// The opening handshake of RFC 6455 §4.2 for HTTP/1.1, and its extended CONNECT form for
@@ -107,10 +109,17 @@ public enum WebSocketHandshake {
 
     /// `base64(SHA-1(key + GUID))` (RFC 6455 §4.2.2 step 5.4), for the key bytes as sent.
     public static func acceptValue(forKey key: [UInt8]) -> String {
+        #if canImport(CryptoKit)
         var hasher = Insecure.SHA1()
         key.withUnsafeBytes { hasher.update(bufferPointer: $0) }
         guid.withUTF8Buffer { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
         return Base64.encode(Array(hasher.finalize()))
+        #else
+        let digest = key.withUnsafeBytes { key in
+            guid.withUTF8Buffer { SHA1.hash([key, UnsafeRawBufferPointer($0)]) }
+        }
+        return Base64.encode(digest)
+        #endif
     }
 
     /// `acceptValue(forKey:)` for a key given as a string.

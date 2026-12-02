@@ -1,5 +1,9 @@
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Apple's `libcompression`, loaded at run time for Brotli.

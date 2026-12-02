@@ -521,8 +521,16 @@ struct Parser {
     // MARK: Values
 
     static func isBool(_ value: Any) -> Bool {
+        #if canImport(Darwin)
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()
+        #else
+        // swift-corelibs-foundation's JSONSerialization yields `Bool` for true/false; an
+        // `NSNumber` made from a `Bool` reports objCType "c".
+        if value is Bool, !(value is Int), !(value is Double) { return true }
+        guard let number = value as? NSNumber else { return false }
+        return String(cString: number.objCType) == "c"
+        #endif
     }
 
     func bool(_ value: Any, _ key: String) throws(ConfigFileError) -> Bool {

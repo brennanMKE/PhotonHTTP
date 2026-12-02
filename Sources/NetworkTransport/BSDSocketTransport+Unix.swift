@@ -1,5 +1,11 @@
 public import HTTPCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 extension BSDSocketTransport {
     /// Opens a stream connection to the Unix-domain socket at `path` on the shared kqueue
@@ -16,20 +22,24 @@ extension BSDSocketTransport {
             raw[pathBytes.count] = 0
         }
         let length = socklen_t(MemoryLayout<sockaddr_un>.size)
+        #if canImport(Darwin)
         address.sun_len = UInt8(truncatingIfNeeded: length)
+        #endif
 
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = socket(AF_UNIX, Self.streamType, 0)
         guard fd >= 0 else { throw TransportError(errno: errno) }
         if BSDSocket.setNonBlocking(fd) != 0 {
             let code = errno
-            Darwin.close(fd)
+            Libc.close(fd)
             throw TransportError(errno: code)
         }
+        #if canImport(Darwin)
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #endif
         let core = SocketCore(fd: fd, loop: BSDEventLoop.next(), closesOnCancel: true)
         let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, length) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Libc.connect(fd, $0, length) }
         }
         if result != 0 {
             let code = errno

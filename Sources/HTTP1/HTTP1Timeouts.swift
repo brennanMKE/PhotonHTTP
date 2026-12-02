@@ -3,6 +3,8 @@ import Synchronization
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Time limits for the phases of an HTTP/1.1 connection (#0082, legacy #0012). `nil` turns a

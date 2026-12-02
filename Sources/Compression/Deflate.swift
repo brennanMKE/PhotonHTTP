@@ -1,4 +1,8 @@
+#if canImport(zlib)
 import zlib
+#else
+import CZlib
+#endif
 
 /// The framing around a deflate stream (RFC 1951).
 public enum DeflateFormat: Sendable, Hashable {

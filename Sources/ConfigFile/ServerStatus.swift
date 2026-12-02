@@ -1,4 +1,8 @@
+#if canImport(CommonCrypto)
 import CommonCrypto
+#else
+import Auth
+#endif
 public import Foundation
 
 /// The running server's status file (#0143): written by the server at startup, after every
@@ -128,10 +132,14 @@ public struct ServerStatus: Codable, Sendable, Equatable {
 
     /// Lowercase hex SHA-256 of `data`.
     public static func sha256(_ data: Data) -> String {
+        #if canImport(CommonCrypto)
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
         data.withUnsafeBytes { bytes in
             _ = CC_SHA256(bytes.baseAddress, CC_LONG(bytes.count), &digest)
         }
+        #else
+        let digest = Digest.sha256([UInt8](data))
+        #endif
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }

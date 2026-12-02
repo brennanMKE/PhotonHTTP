@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 import HTTPCore
 import Dispatch
 import Foundation
@@ -197,3 +198,4 @@ extension NWConnectionGroup {
         metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
     }
 }
+#endif
