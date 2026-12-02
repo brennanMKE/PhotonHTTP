@@ -395,10 +395,19 @@ enum ServerMain {
             listeners.append(.byteStream(try BSDSocketListener(configuration: .init(host: host, port: settings.port, tcp: tcp)), name: "http")
                 .restartable(address: at(settings.port), identity: "http"))
         case .nw:
+            #if canImport(Network)
             listeners.append(.byteStream(try TCPListener(configuration: .init(host: host, port: settings.port, tcp: tcp)), name: "http")
                 .restartable(address: at(settings.port), identity: "http nw"))
+            #else
+            throw ConfigFileError(key: "transport", "\"nw\" (Network.framework) is only available on Apple platforms; use \"bsd\"")
+            #endif
         }
         guard let tls = settings.tls, let identity else { return listeners }
+        #if !canImport(Network)
+        // Unreachable today: loadIdentity already failed (TLSIdentityError.unavailable, #0159).
+        _ = (tls, identity)
+        throw ConfigFileError(key: "tls", TLSIdentityError.unavailable.description)
+        #else
         listeners.append(ServerListener.byteStream(name: "https") { bind in
             try TCPListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
                             tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
@@ -425,6 +434,7 @@ enum ServerMain {
             #endif
         }
         return listeners
+        #endif
     }
 
     /// The configured ports, for error messages: `8080`, or `8080, https 8443, h3 8443`.
