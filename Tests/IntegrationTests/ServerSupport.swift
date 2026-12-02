@@ -1,5 +1,6 @@
 import HTTPCore
 import HTTPServer
+import HTTPTestSupport
 import Synchronization
 import Testing
 
@@ -108,5 +109,15 @@ func peerClosed(_ transport: some ByteStreamTransport) async -> Bool {
         return try await transport.receive(into: &buffer, maxLength: 1) == 0
     } catch {
         return true
+    }
+}
+
+extension ChildProcess {
+    /// The port from the child's `listening 127.0.0.1:PORT` line (`photon` and `sws-bench`).
+    func listeningPort(timeout: Duration = .seconds(10)) async throws -> UInt16 {
+        try await waitForLine(timeout: timeout) { line in
+            guard line.hasPrefix("listening "), let colon = line.lastIndex(of: ":") else { return nil }
+            return UInt16(line[line.index(after: colon)...])
+        }
     }
 }

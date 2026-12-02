@@ -1,4 +1,11 @@
+#if canImport(Darwin) // counts allocations through libmalloc's malloc_logger: Apple platforms only
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Synchronization
 import Testing
 import HTTPCore
@@ -108,3 +115,4 @@ private func opaqueAllocate() {
         #endif
     }
 }
+#endif

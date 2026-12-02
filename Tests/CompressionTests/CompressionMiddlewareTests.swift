@@ -6,7 +6,7 @@ import Testing
 @Suite struct CompressionMiddlewareTests {
     let page = sampleText(20_000)
 
-    @Test(arguments: [("gzip", ContentCoding.gzip), ("br", .brotli), ("deflate", .deflate), ("br, gzip", .brotli)])
+    @Test(arguments: [("gzip", ContentCoding.gzip), ("br", .brotli), ("deflate", .deflate), ("br, gzip", .brotli)].filter { $0.1.isAvailable })
     func encodesNegotiatedCoding(_ accept: String, _ coding: ContentCoding) async throws {
         let original = response(page, extra: [("ETag", "\"abc\""), ("Content-Length", "20000"), ("Accept-Ranges", "bytes")])
         let result = try await compress(original, headers: [("Accept-Encoding", accept)])
@@ -118,7 +118,7 @@ import Testing
         #expect(result.header(.etag) == "W/\"w1\"")
     }
 
-    @Test func ifNoneMatchOnTheVariantTagAnswers304() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func ifNoneMatchOnTheVariantTagAnswers304() async throws {
         let original = response(page, extra: [("ETag", "\"v1\""), ("Cache-Control", "max-age=60"),
                                              ("Last-Modified", "Tue, 10 Nov 2026 10:00:00 GMT")])
         let hit = try await compress(original, headers: [("Accept-Encoding", "gzip"), ("If-None-Match", "\"x\", \"v1-gz\"")])
@@ -151,7 +151,7 @@ import Testing
         }
     }
 
-    @Test func concurrentResponsesStayIndependent() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func concurrentResponsesStayIndependent() async throws {
         let compression = Compression()
         try await withThrowingTaskGroup(of: Void.self) { group in
             for task in 0..<16 {

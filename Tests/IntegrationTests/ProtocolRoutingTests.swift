@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTP1
 import HTTPCore
@@ -186,3 +187,4 @@ import Testing
         try await TLSIntegrationTests().runCurl(arguments)
     }
 }
+#endif

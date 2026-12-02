@@ -6,7 +6,11 @@ import HTTPCore
 /// Blocking one-shot Unix-socket upstream on a background thread.
 private func startUnixUpstream(path: String) throws -> Int32 {
     unlink(path)
+    #if canImport(Glibc)
+    let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+    #else
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    #endif
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)

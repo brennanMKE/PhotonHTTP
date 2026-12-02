@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPTestSupport
 import Testing
@@ -41,3 +42,4 @@ import Testing
         #expect(serve.stderr.contains("--websocket-echo"))
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTP3
 import HTTPCore
@@ -175,3 +176,4 @@ func withQUICServer<H: HTTPHandler, R: Sendable>(
 func runCurl(_ arguments: [String]) async throws -> String {
     try await ChildProcess.run(URL(fileURLWithPath: h3CurlPath), arguments, timeout: .seconds(40)).stdout
 }
+#endif

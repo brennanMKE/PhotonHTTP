@@ -45,7 +45,7 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
 @Suite struct StaticVariantTests {
     let page = sampleText(40_000, seed: 11)
 
-    @Test(arguments: [("br", ContentCoding.brotli), ("gzip", .gzip), ("br;q=1, gzip;q=0.5", .brotli), ("x-gzip", .gzip)])
+    @Test(arguments: [("br", ContentCoding.brotli), ("gzip", .gzip), ("br;q=1, gzip;q=0.5", .brotli), ("x-gzip", .gzip)].filter { $0.1.isAvailable })
     func cachedVariantIsServed(_ accept: String, _ coding: ContentCoding) async throws {
         let site = try Site()
         try site.write("index.html", page)
@@ -67,7 +67,7 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
         #expect(ContentCodec.decode(body, coding) == page)
     }
 
-    @Test func equalWeightsGetTheSmallestVariant() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func equalWeightsGetTheSmallestVariant() async throws {
         let site = try Site()
         try site.write("index.html", page)
         // The brotli variant is the same bytes a one-shot encode gives.
@@ -106,7 +106,7 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
         #expect(same)
     }
 
-    @Test func ifNoneMatchIsEvaluatedAgainstTheVariant() throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func ifNoneMatchIsEvaluatedAgainstTheVariant() throws {
         let site = try Site()
         try site.write("style.css", page)
         let files = try site.files()
@@ -187,7 +187,7 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
 
     // MARK: Sidecars
 
-    @Test func sidecarsAreServed() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func sidecarsAreServed() async throws {
         let site = try Site()
         let past = Date(timeIntervalSinceNow: -3600)
         try site.write("app.js", page, modified: past)
@@ -254,7 +254,7 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
 
     // MARK: With the middleware in front
 
-    @Test func middlewareDoesNotEncodeTwice() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func middlewareDoesNotEncodeTwice() async throws {
         let site = try Site()
         try site.write("index.html", page)
         let big = sampleText(300_000)

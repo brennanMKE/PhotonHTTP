@@ -1,3 +1,4 @@
+#if canImport(Network) // uses ListenersProcessTests' TLS helpers: Apple platforms only (#0154)
 import Foundation
 import HTTPTestSupport
 import Testing
@@ -119,3 +120,4 @@ import Testing
         #expect(child.stdout.isEmpty)
     }
 }
+#endif

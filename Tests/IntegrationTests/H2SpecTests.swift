@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPTestSupport
 import Testing
@@ -43,3 +44,4 @@ import Testing
         Self.check(try await Self.run(tls: true))
     }
 }
+#endif

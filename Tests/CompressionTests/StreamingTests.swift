@@ -56,7 +56,7 @@ struct StreamingTests {
         }
     }
 
-    @Test(arguments: ContentCoding.allCases)
+    @Test(arguments: ContentCoding.allCases.filter(\.isAvailable))
     func largeStreamIsCompressedIncrementallyWithBoundedPieces(_ coding: ContentCoding) async throws {
         var configuration = CompressionConfiguration()
         configuration.chunkSize = 8 * 1024
@@ -121,7 +121,7 @@ struct StreamingTests {
         await #expect(throws: Boom.self) { try await run(CollectingWriter()) }
     }
 
-    @Test(arguments: [ContentCoding.gzip, .brotli])
+    @Test(arguments: [ContentCoding.gzip, .brotli].filter(\.isAvailable))
     func largeFileIsStreamed(_ coding: ContentCoding) async throws {
         let text = sampleText(3 * 1024 * 1024 + 17, seed: 9)
         let url = FileManager.default.temporaryDirectory.appending(path: "sws-compression-\(UInt64.random(in: 0...UInt64.max)).txt")

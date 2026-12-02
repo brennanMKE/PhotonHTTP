@@ -83,8 +83,10 @@ let linuxOnlyTargets: Set<String> = ["CZlib", "CLinuxSystem"]
 var products: [Product] = libraries.map { .library(name: $0.name, targets: [$0.name]) }
 products += [
     .executable(name: "photon", targets: ["Photon"]),
-    .executable(name: "sws-bench", targets: ["SWSBench"]),
 ]
+#if !os(Linux)
+products.append(.executable(name: "sws-bench", targets: ["SWSBench"]))
+#endif
 
 var targets: [Target] = []
 for library in libraries {
@@ -108,6 +110,16 @@ targets += [
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport",
                        .target(name: "HTTP2", condition: .when(traits: ["HTTP2"])), .target(name: "HTTP3", condition: .when(traits: ["HTTP3"]))],
         swiftSettings: modernSwiftSettings),
+    .testTarget(
+        name: "IntegrationTests",
+        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPTestSupport", "HTTP3"],
+        swiftSettings: modernSwiftSettings),
+]
+
+// sws-bench still uses Network.framework for its load client and NW/QUIC benchmarks; on a
+// native Linux build it is left out until it is ported (M19 #0156).
+#if !os(Linux)
+targets += [
     .executableTarget(
         name: "SWSBench",
         dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HeaderCompression", "HTTP2", "HTTP3", "QPACK", "HPACK", "StaticFiles", "ConfigFile", "AccessLog", "WebSockets", "Router", "Compression", "VirtualHosts", "Auth", "Proxy"] + acmeDependency,
@@ -117,11 +129,8 @@ targets += [
         name: "SWSBenchTests",
         dependencies: ["SWSBench"],
         swiftSettings: modernSwiftSettings),
-    .testTarget(
-        name: "IntegrationTests",
-        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPTestSupport", "HTTP3"],
-        swiftSettings: modernSwiftSettings),
 ]
+#endif
 
 let package = Package(
     name: "PhotonHTTP",

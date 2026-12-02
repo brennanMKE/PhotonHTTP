@@ -5,6 +5,10 @@ import Testing
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// #0065 benchmark (docs/benchmarks/M10-priorities.md): two concurrent downloads on one

@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTP1
 import HTTPCore
@@ -384,3 +385,4 @@ struct ProxyWebSocketTests {
         #expect(ProxyWebSocketKey.base64(Array("fo".utf8)) == "Zm8=")
     }
 }
+#endif

@@ -13,7 +13,7 @@ package enum Digest {
 
     /// `output` (32 bytes) = HMAC-SHA256(`key`, `data`).
     @inline(__always)
-    static func hmacSHA256(key: UnsafeRawBufferPointer, data: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer) {
+    package static func hmacSHA256(key: UnsafeRawBufferPointer, data: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer) {
         precondition(output.count >= length)
         #if canImport(CommonCrypto)
         CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA256), key.baseAddress, key.count, data.baseAddress, data.count, output.baseAddress)
@@ -24,7 +24,7 @@ package enum Digest {
 
     /// `output` (32 bytes) = SHA-256(`data`).
     @inline(__always)
-    static func sha256(_ data: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer) {
+    package static func sha256(_ data: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer) {
         precondition(output.count >= length)
         #if canImport(CommonCrypto)
         _ = CC_SHA256(data.baseAddress, CC_LONG(data.count), output.baseAddress!.assumingMemoryBound(to: UInt8.self))

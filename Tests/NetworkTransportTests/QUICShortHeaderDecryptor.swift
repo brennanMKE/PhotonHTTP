@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import CommonCrypto
 import CryptoKit
 import Foundation
@@ -173,3 +174,4 @@ struct QUICShortHeaderDecryptor {
         return Array(out.prefix(5))
     }
 }
+#endif

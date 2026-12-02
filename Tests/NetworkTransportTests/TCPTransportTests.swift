@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPCore
 import HTTPTestSupport
@@ -595,3 +596,4 @@ final class Counter: Sendable {
 private func runProcess(_ executable: URL, _ arguments: [String]) async throws -> String {
     try await ChildProcess.run(executable, arguments, timeout: .seconds(30)).stdout
 }
+#endif

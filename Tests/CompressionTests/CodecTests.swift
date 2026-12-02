@@ -5,11 +5,13 @@ import Testing
 /// Round trips through the system libraries: everything encoded is decoded with the same
 /// library (libz for gzip/deflate, libcompression for Brotli).
 @Suite struct CodecTests {
+    #if canImport(Darwin)
     @Test func brotliIsAvailableOnMacOS() {
         #expect(ContentCoding.brotli.isAvailable)
     }
+    #endif
 
-    @Test(arguments: ContentCoding.allCases)
+    @Test(arguments: ContentCoding.allCases.filter(\.isAvailable))
     func oneShotRoundTrip(_ coding: ContentCoding) throws {
         for size in [300, 1500, 50 * 1024, 700 * 1024] {
             let input = sampleText(size, seed: UInt64(size))
@@ -28,13 +30,13 @@ import Testing
         #expect(deflate[0] & 0x0F == 8 && (UInt16(deflate[0]) << 8 | UInt16(deflate[1])) % 31 == 0)  // zlib header
     }
 
-    @Test(arguments: ContentCoding.allCases)
+    @Test(arguments: ContentCoding.allCases.filter(\.isAvailable))
     func incompressibleInputIsRefused(_ coding: ContentCoding) {
         #expect(ContentCodec.encode(ByteBuffer(bytes: randomBytes(8192)), coding) == nil)
         #expect(ContentCodec.encode(ByteBuffer(), coding) == nil)
     }
 
-    @Test(arguments: ContentCoding.allCases)
+    @Test(arguments: ContentCoding.allCases.filter(\.isAvailable))
     func streamingRoundTrip(_ coding: ContentCoding) throws {
         let input = sampleText(300_000)
         let encoder = try #require(ContentEncoder(coding, level: 4))
