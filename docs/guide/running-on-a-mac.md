@@ -91,6 +91,8 @@ photon check   [--config FILE] [--root DIR] [--host HOST] [--port PORT]
 photon reload  [--config FILE] [--root DIR] [--host HOST] [--port PORT] [--timeout SECONDS]
 photon status  [--config FILE] [--json]
 photon restart [--config FILE] [--root DIR] [--host HOST] [--port PORT] [--timeout SECONDS]
+photon cert status [--config FILE] [--json]
+photon cert renew  [--force] [--config FILE] [--timeout SECONDS]
 ```
 
 | Command | What it does |
@@ -98,6 +100,7 @@ photon restart [--config FILE] [--root DIR] [--host HOST] [--port PORT] [--timeo
 | `check` | Loads and builds the config as a reload would (root, error pages, credential files, the TLS identity in memory only) and prints `PATH: valid` or `PATH: invalid: …`. When a server runs with this config, it also prints which keys would change: `can hot-reload: root changed`, `no setting changes` (a reload still rereads the identity and credential files), or `needs a restart: port changed and needs a restart; run `photon restart` to apply them` |
 | `reload` | Runs `check`; when the config is valid and needs no restart, sends SIGHUP and waits (up to `--timeout`, default 10 s) for the server to record the outcome, then prints `reloaded: …`, `reload failed, …` or `reload rejected, …`. It does not signal when the config is invalid or needs a restart |
 | `status` | Prints the status file: state and pid, listening addresses, config path and SHA-256, the last reload (time, `signal` or `watch`, result, message), the reload count and any restart-required keys. `--json` prints the file itself |
+| `cert status`, `cert renew` | The `tls.acme` certificate: show it, or ask the server to renew it (SIGUSR1). See [Let's Encrypt certificates](acme.md#commands) |
 | `restart` | Runs `check`; when the config is valid (whether or not it needs a restart), sends SIGUSR2 and waits (up to `--timeout`, default 10 s) for the outcome: `restarted (changed: port); listening …` or `restart failed, the running server keeps serving: …`. The [graceful restart](#graceful-restart) happens in the same process, so launchd sees one pid. It does not signal when the config is invalid |
 
 Without `--root`/`--host`/`--port`, `check`, `reload` and `restart` apply the overrides the
@@ -112,7 +115,9 @@ last loaded), `arguments`, `listening`, `reloads` (reloads and restarts), `lastR
 (`time`, `trigger`: `signal` / `watch` / `restart`, `result`: `reloaded` / `failed` /
 `rejected` / `restarted`, `message`, `changed`, `restartRequired`), `restarted` (time of the
 last graceful restart), `restartRequired` (keys changed in the file but not applied; empty
-after a successful reload or restart) and `settings`: a digest per key of the running values, never the values themselves,
+after a successful reload or restart), with `tls.acme` also `certificate` (names, issuer,
+serial, validity, next renewal, last error), `certificateRequests` and
+`lastCertificateRequest` (#0152), and `settings`: a digest per key of the running values, never the values themselves,
 so `check` can compare without the file holding passwords. It is written only when the server
 runs with a config file.
 
@@ -196,6 +201,7 @@ server-sent events.
 | `tls.passwordEnv` | string | – | Name of an environment variable holding the password (exactly one of the two) |
 | `tls.port` | integer | `8443` | TCP port; must differ from `port`; `0` picks one |
 | `tls.enabled` | bool | `true` | `false` turns it off |
+| `tls.acme` | object | – | Instead of `identity`: the server gets and renews a Let's Encrypt certificate itself. Keys `email`, `domains`, `directory`, `agreeToTerms`, `stateDirectory`, `profile`, `redirectHTTP`, `startup`, `externalAccountBinding`, `caCertificates`: [reference](acme.md#reference) |
 | `http2` | bool or object | on | HTTP/2. On by default (offered on HTTPS via ALPN); `false` or `"enabled": false` serves HTTP/1.1 only |
 | `http2.cleartext` | bool | `false` | Also accept h2c with prior knowledge on the cleartext port (every cleartext connection is then sniffed) |
 | `http2.maxConcurrentStreams` | integer 0–65536 | `100` | `SETTINGS_MAX_CONCURRENT_STREAMS` |
@@ -221,6 +227,9 @@ These have their own sections:
 | `accessLog` | off | [Logs](#logs) below |
 
 ## HTTPS with a PKCS#12 identity
+
+For a certificate the server obtains and renews by itself, use `tls.acme` instead: see
+[Let's Encrypt certificates](acme.md). This section is about a `.p12` file you provide.
 
 The server loads a PKCS#12 (`.p12`) file holding the certificate chain and private key, in
 memory only (`SecPKCS12Import` with `kSecImportToMemoryOnly`). It never touches the keychain,
@@ -250,6 +259,11 @@ Browsers reject a self-signed certificate unless you trust it, which changes the
 trust settings; do that by hand only if you want to, or test with curl.
 
 ### A real certificate (Let's Encrypt)
+
+The simplest way is the built-in client: a `tls.acme` block, no files to convert
+([Let's Encrypt certificates](acme.md)). Use an external client as below when you need
+DNS-01 or wildcards, when port 80 isn't reachable, or when the certificate is shared
+([When to use certbot instead](acme.md#when-to-use-certbot-instead)).
 
 Any ACME client that writes PEM files works, for example [certbot](https://certbot.eff.org/),
 [lego](https://go-acme.github.io/lego/) or [acme.sh](https://github.com/acmesh-official/acme.sh)
@@ -608,7 +622,7 @@ wrapper write a pid file).
 
   | Reloaded (SIGHUP or the watcher) | Needs a restart (a reload that changes one is rejected whole) |
   |---|---|
-  | `root`, `index`, `mimeTypes`, `defaultMimeType`, `blockList`, `blockDotfiles`, `caching`, `errorPages`, `compression`, `hosts`, `auth` (and its credential files), `proxy` and `hosts[].proxy`, `accessLog` (path, format, metrics, flush interval), `reload`, `statusFile`, `tls.identity` and `tls.password` / `tls.passwordEnv` (the identity file is reread on every SIGHUP, so a renewal at the same path is picked up) | `host`, `port`, `transport`, adding or removing `tls`, `tls.port`, `http2`, `http3`, `maxConnections`, `drainTimeout`, `timeouts`, `maxBodySize` |
+  | `root`, `index`, `mimeTypes`, `defaultMimeType`, `blockList`, `blockDotfiles`, `caching`, `errorPages`, `compression`, `hosts`, `auth` (and its credential files), `proxy` and `hosts[].proxy`, `accessLog` (path, format, metrics, flush interval), `reload`, `statusFile`, `tls.identity` and `tls.password` / `tls.passwordEnv` (the identity file is reread on every SIGHUP, so a renewal at the same path is picked up), `tls.acme` (new names or CA start a new order; [details](acme.md#reload-and-restart)) | `host`, `port`, `transport`, adding or removing `tls`, switching between `tls.identity` and `tls.acme`, `tls.port`, `http2`, `http3`, `maxConnections`, `drainTimeout`, `timeouts`, `maxBodySize` |
 
   The identity reload prints one line: `reload: TLS identity PATH reloaded; new HTTPS and HTTP/3
   handshakes use the new certificate`, `reload: TLS identity PATH unchanged`, or `warning:
@@ -677,7 +691,8 @@ connection.
 
 - Release build, installed at a stable path; firewall decision made for that path.
 - `"host": "0.0.0.0"`, `port` 80, `tls.port` 443, `http3` on (UDP 443 open).
-- `passwordEnv` rather than an inline `password`; `.p12` mode `0600`.
+- `passwordEnv` rather than an inline `password`; `.p12` mode `0600`. Or `tls.acme`, tried on
+  `letsencrypt-staging` first, with port 80 reachable ([Let's Encrypt certificates](acme.md)).
 - `accessLog` to a file, rotated (move it, then SIGHUP); `metrics` behind `auth` or off.
 - `maxConnections`, `maxBodySize` and `timeouts` sized for your traffic; the defaults are
   conservative.

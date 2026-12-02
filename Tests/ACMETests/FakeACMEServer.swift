@@ -82,6 +82,8 @@ final class FakeACMEServer: ACMETransport {
     }
 
     static let base = "https://fake-acme.test"
+    /// The URLs it hands out start with this (#0152: a real loopback URL when served over HTTPS).
+    let baseURL: String
     let state: Mutex<State>
     let fetch: @Sendable (ACMEIdentifier, String) async -> String?
     let chain: [[UInt8]]
@@ -102,9 +104,10 @@ final class FakeACMEServer: ACMETransport {
 
     /// - Parameter fetch: what the server for an identifier answers at the token's HTTP-01 path,
     ///   or `nil` when it does not answer `200`.
-    init(faults: Faults = Faults(), now: @escaping @Sendable () -> Date = { Date() },
+    init(faults: Faults = Faults(), base: String = FakeACMEServer.base, now: @escaping @Sendable () -> Date = { Date() },
          fetch: @escaping @Sendable (ACMEIdentifier, String) async -> String?) throws {
         state = Mutex(State(faults: faults))
+        baseURL = base
         self.fetch = fetch
         self.now = now
         chain = try Fixtures.issuedChain().1
@@ -151,15 +154,15 @@ final class FakeACMEServer: ACMETransport {
     var log: [String] { state.withLock { $0.log } }
 
     func send(_ request: ACMEHTTPRequest) async throws -> ACMEHTTPResponse {
-        state.withLock { $0.log.append("\(request.method.rawValue) \(request.url.replacingOccurrences(of: Self.base, with: ""))") }
+        state.withLock { $0.log.append("\(request.method.rawValue) \(request.url.replacingOccurrences(of: baseURL, with: ""))") }
         guard request.headers["User-Agent"]?.isEmpty == false else { return problem("malformed", 400, "no User-Agent") }
-        let path = String(request.url.dropFirst(Self.base.count))
+        let path = String(request.url.dropFirst(baseURL.count))
         switch (request.method, path) {
         case (.get, "/directory"):
             let (eab, ari) = state.withLock { ($0.faults.externalAccount != nil, $0.faults.renewalWindow != nil) }
             var meta = eab ? #","meta":{"externalAccountRequired":true}"# : ""
-            if ari { meta += #","renewalInfo":"\#(Self.base)/renewal-info""# }
-            return json(#"{"newNonce":"\#(Self.base)/nonce","newAccount":"\#(Self.base)/account","newOrder":"\#(Self.base)/order","revokeCert":"\#(Self.base)/revoke"\#(meta)}"#, nonce: false)
+            if ari { meta += #","renewalInfo":"\#(baseURL)/renewal-info""# }
+            return json(#"{"newNonce":"\#(baseURL)/nonce","newAccount":"\#(baseURL)/account","newOrder":"\#(baseURL)/order","revokeCert":"\#(baseURL)/revoke"\#(meta)}"#, nonce: false)
         case (.get, let path) where path.hasPrefix("/renewal-info/"):
             return renewalInfo(String(path.dropFirst("/renewal-info/".count)))
         case (.head, "/nonce"), (.get, "/nonce"):
@@ -257,7 +260,7 @@ final class FakeACMEServer: ACMETransport {
             }
             let url = state.withLock { state in
                 state.counter += 1
-                let url = "\(Self.base)/acct/\(state.counter)"
+                let url = "\(baseURL)/acct/\(state.counter)"
                 state.accounts[url] = Account(key: verified.key, contact: payload["contact"] as? [String] ?? [])
                 return url
             }
@@ -304,7 +307,7 @@ final class FakeACMEServer: ACMETransport {
                 state.orders[state.counter] = Order(identifiers: identifiers, authorizations: authorizations, account: account)
                 return state.counter
             }
-            return json(orderJSON(orderID), status: 201, headers: ["Location": "\(Self.base)/order/\(orderID)"])
+            return json(orderJSON(orderID), status: 201, headers: ["Location": "\(baseURL)/order/\(orderID)"])
 
         case ("authz", let id?):
             guard verified.payload == nil else { return problem("malformed", 400, "POST-as-GET expected") }
@@ -335,7 +338,7 @@ final class FakeACMEServer: ACMETransport {
                     headers["Retry-After"] = "0"
                 }
                 state.authorizations[id] = authorization
-                return (Self.authorizationJSON(id, authorization), headers)
+                return (self.authorizationJSON(id, authorization), headers)
             }
             return json(body, headers: headers)
 
@@ -346,7 +349,7 @@ final class FakeACMEServer: ACMETransport {
                 return state.authorizations[id]?.token
             }
             guard let token else { return problem("malformed", 404, "no challenge") }
-            return json(#"{"type":"http-01","url":"\#(Self.base)/chall/\#(id)","status":"processing","token":"\#(token)"}"#)
+            return json(#"{"type":"http-01","url":"\#(baseURL)/chall/\#(id)","status":"processing","token":"\#(token)"}"#)
 
         case ("finalize", let id?):
             guard let csr = (payload?["csr"] as? String).flatMap(Base64URL.decode), csr.first == 0x30 else { return problem("badCSR", 400, "csr") }
@@ -407,17 +410,17 @@ final class FakeACMEServer: ACMETransport {
             else if order.polls < state.faults.processingPolls { status = "processing" }
             else { status = "valid" }
             let identifiers = order.identifiers.map { #"{"type":"\#($0.type)","value":"\#($0.value)"}"# }.joined(separator: ",")
-            let authorizations = order.authorizations.map { #""\#(Self.base)/authz/\#($0)""# }.joined(separator: ",")
-            let certificate = status == "valid" ? #","certificate":"\#(Self.base)/cert/\#(id)""# : ""
+            let authorizations = order.authorizations.map { #""\#(baseURL)/authz/\#($0)""# }.joined(separator: ",")
+            let certificate = status == "valid" ? #","certificate":"\#(baseURL)/cert/\#(id)""# : ""
             let error = status == "invalid" ? #","error":\#(Self.problemJSON("unauthorized", 403, "an authorization failed"))"# : ""
-            return #"{"status":"\#(status)","identifiers":[\#(identifiers)],"authorizations":[\#(authorizations)],"finalize":"\#(Self.base)/finalize/\#(id)"\#(certificate)\#(error)}"#
+            return #"{"status":"\#(status)","identifiers":[\#(identifiers)],"authorizations":[\#(authorizations)],"finalize":"\#(baseURL)/finalize/\#(id)"\#(certificate)\#(error)}"#
         }
     }
 
-    static func authorizationJSON(_ id: Int, _ authorization: Authorization) -> String {
+    func authorizationJSON(_ id: Int, _ authorization: Authorization) -> String {
         let challengeStatus = authorization.status == "pending" ? (authorization.answered ? "processing" : "pending") : authorization.status
         let error = authorization.error.map { #","error":\#($0)"# } ?? ""
-        return #"{"identifier":{"type":"\#(authorization.identifier.type)","value":"\#(authorization.identifier.value)"},"status":"\#(authorization.status)","challenges":[{"type":"dns-01","url":"\#(base)/chall-dns/\#(id)","status":"pending","token":"dns_\#(id)"},{"type":"http-01","url":"\#(base)/chall/\#(id)","status":"\#(challengeStatus)","token":"\#(authorization.token)"\#(error)}]}"#
+        return #"{"identifier":{"type":"\#(authorization.identifier.type)","value":"\#(authorization.identifier.value)"},"status":"\#(authorization.status)","challenges":[{"type":"dns-01","url":"\#(baseURL)/chall-dns/\#(id)","status":"pending","token":"dns_\#(id)"},{"type":"http-01","url":"\#(baseURL)/chall/\#(id)","status":"\#(challengeStatus)","token":"\#(authorization.token)"\#(error)}]}"#
     }
 
     static func problemJSON(_ type: String, _ status: Int, _ detail: String, extra: String = "") -> String {

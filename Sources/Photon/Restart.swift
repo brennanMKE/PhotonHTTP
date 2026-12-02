@@ -52,6 +52,32 @@ final class AltSvcSlot: Sendable {
 }
 #endif
 
+/// `tls.acme` with `startup: "wait"` (#0152): set while the HTTPS and HTTP/3 listeners are held
+/// back for the first certificate. The restart that adds them clears it.
+final class DeferredTLS: Sendable {
+    private let deferred: Mutex<Bool>
+
+    init(_ deferred: Bool) {
+        self.deferred = Mutex(deferred)
+    }
+
+    var isDeferred: Bool { deferred.withLock { $0 } }
+
+    func clear() {
+        deferred.withLock { $0 = false }
+    }
+}
+
+extension ServerSettings {
+    /// The settings without the TLS and HTTP/3 listeners (the cleartext port alone).
+    var withoutTLSListeners: ServerSettings {
+        var settings = self
+        settings.tls = nil
+        settings.http3 = nil
+        return settings
+    }
+}
+
 /// The restart the reloader runs, set once the server exists.
 final class RestartSlot: Sendable {
     private let body = Mutex<(@Sendable () async -> ConfigReloader.Plan?)?>(nil)
@@ -74,6 +100,9 @@ struct Launch: Sendable {
     let configPath: String?
     let status: StatusRecorder
     let running: RunningState
+    /// `tls.acme` (#0152), when the server started with it.
+    let acme: ACMEService?
+    let deferredTLS: DeferredTLS
 
     static var name: String { ServerMain.name }
 
@@ -96,14 +125,27 @@ struct Launch: Sendable {
         let reloader = ConfigReloader(plan: settings.watchPlan(configPath: configPath)) { trigger in
             let current = running.snapshot
             return ServerMain.reload(handler, identity: current.identity, startup: current.settings, options: options,
-                                     environment: environment, trigger: trigger, status: status) { next throws(ConfigFileError) in
+                                     environment: environment, trigger: trigger, status: status,
+                                     acme: acme) { next throws(ConfigFileError) in
                 try build(next, false)
             }.map { $0.watchPlan(configPath: configPath) }
         } restart: {
             await restartSlot.run()
         }
+        var components: [any ServerComponent] = [reloader]
+        if let acme {
+            components.append(acme)
+            // #0152: certificate state and `cert renew` outcomes go to the status file; with
+            // `startup: "wait"`, the first certificate starts HTTPS through a restart.
+            let recorder = status
+            var ready: (@Sendable () -> Void)?
+            if deferredTLS.isDeferred { ready = { reloader.requestRestart() } }
+            acme.connect(certificate: { certificate in recorder.certificate(certificate) },
+                         request: { request in recorder.certificateRequest(request) },
+                         ready: ready)
+        }
         let server = Server(configuration: settings.serverConfiguration, listeners: listeners,
-                            protocols: protocols, components: [reloader], handler: handler)
+                            protocols: protocols, components: components, handler: handler)
         restartSlot.set {
             await restart(server, handler: handler, advertisesHTTP3: advertisesHTTP3, build: build, bound: bound)
         }
@@ -124,13 +166,28 @@ struct Launch: Sendable {
         }
         // SIGHUP (#0127): asks the reloader, which runs reloads one at a time with the file
         // watcher's (#0142). SIGUSR2 (#0144): a graceful restart, on the reloader's task too.
+        // SIGUSR1 (#0152): `photon cert renew`, answered by the ACME component.
         // Ignored first, so the default action (terminate) never runs.
-        let control = [(SIGHUP, false), (SIGUSR2, true)].map { number, restarts -> any DispatchSourceSignal in
+        let control = [SIGHUP, SIGUSR2, SIGUSR1].map { number -> any DispatchSourceSignal in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
-            source.setEventHandler {
+            source.setEventHandler { [acme, status] in
                 guard case .running = server.lifecycleState else { return }
-                if restarts { reloader.requestRestart() } else { reloader.requestReload() }
+                switch number {
+                case SIGUSR2:
+                    reloader.requestRestart()
+                case SIGUSR1:
+                    let force = status.takeRenewalRequest()
+                    if let acme {
+                        acme.requestRenewal(force: force)
+                    } else {
+                        let message = "the server does not manage a certificate (no \"tls.acme\" when it started)"
+                        printError("\(name): cert renew: \(message)")
+                        status.certificateRequest(.init(time: Date(), force: force, result: .failed, message: message))
+                    }
+                default:
+                    reloader.requestReload()
+                }
             }
             source.resume()
             return source
@@ -181,7 +238,9 @@ struct Launch: Sendable {
         bound: ([TransportAddress], [String], Bool) -> Void
     ) async -> ConfigReloader.Plan? {
         let name = Self.name
-        printError("\(name): signal \(SIGUSR2), restarting")
+        let startingTLS = deferredTLS.isDeferred && acme?.status?.isPlaceholder == false
+        printError(startingTLS ? "\(name): acme: certificate ready, starting the HTTPS listeners"
+                               : "\(name): signal \(SIGUSR2), restarting")
         let current = running.snapshot
         do {
             let (next, sha256) = try ServerMain.loadSettings(options, environment: environment)
@@ -200,8 +259,16 @@ struct Launch: Sendable {
             if next.tls != nil, let loaded = try ServerMain.loadIdentity(next, environment: environment) {
                 if store == nil { store = TLSIdentityStore(loaded) } else { identity = loaded }
             }
+            if next.tls?.acme != nil, acme == nil {
+                throw ConfigFileError(key: "tls.acme", "\"tls.acme\" needs the challenge responder, which is set up when the server starts: stop and start photon to use it")
+            }
             let chain = try build(next, true)
-            let listening = Self.keepingBoundPorts(next, baseline: current.settings, bound: server.listenerStatistics)
+            // #0152: a new certificate manager when tls.acme changed (none when it is removed).
+            let acmeChange = try acme?.prepare(next) ?? nil
+            var listening = Self.keepingBoundPorts(next, baseline: current.settings, bound: server.listenerStatistics)
+            // `startup: "wait"` and still no certificate: HTTPS stays off.
+            let stillDeferred = deferredTLS.isDeferred && next.tls?.acme != nil && acme?.status?.isPlaceholder != false
+            if stillDeferred { listening = listening.withoutTLSListeners }
             let listeners = try ServerMain.makeListeners(listening, identity: store)
 
             let addresses = try await server.restart(configuration: configuration, listeners: listeners,
@@ -210,9 +277,11 @@ struct Launch: Sendable {
             // The new listeners accept; the old ones drain. Now the chain and the identity.
             handler.reopenAccessLogs()
             handler.replace(with: chain)
+            acme?.commit(acmeChange)
             if let identity, let store, identity.certificateDER != store.identity.certificateDER {
                 store.replace(with: identity)
             }
+            if !stillDeferred { deferredTLS.clear() }
             running.value.withLock { $0 = RunningState.Value(settings: next, identity: store) }
             let names = server.listenerStatistics.map(\.name)
             bound(addresses, names, true)
@@ -223,6 +292,10 @@ struct Launch: Sendable {
                 index == 0 || index >= names.count ? "\(address)" : "\(address) (\(names[index]))"
             }
             printError("\(name): restarted; listening \(lines.joined(separator: ", ")); the previous listeners drain for up to \(configuration.drainTimeout.map { "\($0)" } ?? "ever")")
+            if startingTLS {
+                // Like the startup lines, for scripts that wait for "(https)".
+                for line in lines.dropFirst() { FileHandle.standardOutput.write(Data("listening \(line)\n".utf8)) }
+            }
             status.restarted(next: next, sha256: sha256, listening: addresses.map { "\($0)" })
             return next.watchPlan(configPath: configPath)
         } catch {

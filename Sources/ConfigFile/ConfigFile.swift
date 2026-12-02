@@ -83,6 +83,7 @@ public struct ConfigFile: Sendable {
         if parser.settings.http3 != nil, parser.settings.tls == nil {
             throw parser.fail("http3", "needs \"tls\": HTTP/3 uses the TLS identity")
         }
+        try parser.settings.validateACME()
         return ConfigFile(settings: parser.settings, warnings: parser.warnings,
                           keys: Set(dictionary.keys), reserved: parser.reserved)
     }
@@ -282,13 +283,18 @@ struct Parser {
     mutating func tls(_ value: Any, _ key: String) throws(ConfigFileError) -> ServerSettings.TLSSettings? {
         if value is NSNull { return nil }
         if Self.isBool(value) {
-            guard try !bool(value, key) else { throw fail(key, "must be an object with \"identity\" and \"password\" or \"passwordEnv\"") }
+            guard try !bool(value, key) else { throw fail(key, "must be an object with \"identity\" and \"password\" or \"passwordEnv\", or with \"acme\"") }
             return nil
         }
         let object = try dictionary(value, key)
+        if object["acme"] != nil, let other = ["identity", "password", "passwordEnv"].first(where: { object[$0] != nil }) {
+            // #0152: one source of certificates.
+            throw fail(key, "has both \"acme\" and \"\(other)\": use \"identity\" (with \"password\" or \"passwordEnv\") for a PKCS#12 file you renew yourself, or \"acme\" for a certificate the server obtains and renews (docs/guide/acme.md), not both")
+        }
         var enabled = true
         var identity: String?
         var password: ServerSettings.TLSSettings.Password?
+        var acme: ServerSettings.ACMESettings?
         var port: UInt16 = 8443
         for name in object.keys.sorted() {
             let path = "\(key).\(name)"
@@ -309,12 +315,15 @@ struct Parser {
                 password = .environment(text)
             case "port":
                 port = UInt16(try integer(element, path, in: 0...65535))
+            case "acme":
+                acme = try self.acme(element, path)
             default:
                 warn("unknown key \"\(path)\" ignored")
             }
         }
         guard enabled else { return nil }
-        guard let identity else { throw fail("\(key).identity", "must be set to a PKCS#12 file") }
+        if let acme { return ServerSettings.TLSSettings(acme: acme, port: port) }
+        guard let identity else { throw fail("\(key).identity", "must be set to a PKCS#12 file (or use \"\(key).acme\" for a certificate from Let's Encrypt)") }
         guard let password else { throw fail("\(key).password", "or \"\(key).passwordEnv\" must be set") }
         return ServerSettings.TLSSettings(identity: identity, password: password, port: port)
     }

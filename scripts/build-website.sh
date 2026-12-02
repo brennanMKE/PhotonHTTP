@@ -42,6 +42,7 @@ PAGES = [
     ("static-sites", "Static websites", "StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.", "Run a site", "guide"),
     ("dynamic-sites", "Dynamic websites", "In-process Swift with Router and WebSockets; reverse proxy to local apps; Apache mod_proxy mapping; a production checklist.", "Run a site", "guide"),
     ("tls", "TLS", "PKCS#12 identities loaded in memory (never the keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely.", "Run a site", "guide"),
+    ("acme", "Let's Encrypt certificates", "The built-in ACME client: tls.acme, port 80, staging first, rate limits, the state folder, startup modes, redirect, ARI renewal, photon cert status and renew, troubleshooting.", "Run a site", "guide"),
     ("http1", "HTTP/1.1", "The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.", "Protocols", "guide"),
     ("http3", "HTTP/3", "QUIC from Network.framework, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.", "Protocols", "guide"),
     ("websockets", "WebSockets", "In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.", "Protocols", "guide"),

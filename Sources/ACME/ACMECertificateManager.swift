@@ -210,9 +210,14 @@ public final class ACMECertificateManager: ServerComponent {
     ///     ``ACMEChallengeMiddleware``.
     ///   - transport: defaults to ``URLSessionACMETransport`` with system trust.
     ///   - log: one line per step; defaults to stderr.
+    ///   - identityStore: a store the listeners already read (#0152: a reload that changes the
+    ///     names or the CA makes a new manager for the same listeners). A valid stored
+    ///     certificate replaces what it holds; a placeholder does not, so the previous
+    ///     certificate keeps serving until the new one is issued. `nil` makes a new store.
     public init(configuration: Configuration, responder: any ACMEChallengeResponder,
                 transport: any ACMETransport = URLSessionACMETransport(),
                 clock: any ACMEClock = SystemACMEClock(),
+                identityStore existing: TLSIdentityStore? = nil,
                 log: @escaping @Sendable (String) -> Void = ACMECertificateManager.standardError) throws {
         precondition(!configuration.names.isEmpty, "ACMECertificateManager needs at least one name")
         self.configuration = configuration
@@ -259,11 +264,18 @@ public final class ACMECertificateManager: ServerComponent {
         } catch {
             log("acme: warning: cannot use the stored certificate: \(error); requesting a new one")
         }
-        if identity == nil {
-            identity = try Self.placeholderIdentity(names: configuration.names, now: now)
-            log("acme: no certificate for \(names) yet; serving a self-signed placeholder until one is issued")
+        if let existing {
+            if let identity { existing.replace(with: identity) } else {
+                log("acme: no certificate for \(names) yet; the current certificate keeps serving until one is issued")
+            }
+            identityStore = existing
+        } else {
+            if identity == nil {
+                identity = try Self.placeholderIdentity(names: configuration.names, now: now)
+                log("acme: no certificate for \(names) yet; serving a self-signed placeholder until one is issued")
+            }
+            identityStore = TLSIdentityStore(identity!)
         }
-        identityStore = TLSIdentityStore(identity!)
         state = Mutex(State(current: current, metadata: metadata))
     }
 

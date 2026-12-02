@@ -9,3 +9,4 @@ DerivedData/
 .netrc
 Examples/*/.build/
 /Root/run/
+/Root/acme/

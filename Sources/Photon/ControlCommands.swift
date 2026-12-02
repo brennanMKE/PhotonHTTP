@@ -97,6 +97,35 @@ final class StatusRecorder: Sendable {
         update { $0.status.state = .stopped }
     }
 
+    /// The ACME certificate changed state (#0152). Written only when it differs.
+    func certificate(_ certificate: ServerStatus.Certificate?) {
+        let changed = state.withLock { $0.status.certificate != certificate }
+        if changed { update { $0.status.certificate = certificate } }
+    }
+
+    /// A `photon cert renew` request was answered (#0152).
+    func certificateRequest(_ request: ServerStatus.CertificateRequest) {
+        update { state in
+            state.status.lastCertificateRequest = request
+            state.status.certificateRequests = (state.status.certificateRequests ?? 0) + 1
+        }
+    }
+
+    /// Where `photon cert renew` leaves its request before it sends SIGUSR1: `cert-renew`
+    /// next to the status file.
+    static func renewalRequestPath(statusPath: String) -> String {
+        URL(fileURLWithPath: statusPath).deletingLastPathComponent().appending(path: "cert-renew").path
+    }
+
+    /// The pending `cert renew` request: true for `--force`. Reads and removes the file.
+    func takeRenewalRequest() -> Bool {
+        guard let path = state.withLock({ $0.path }) else { return false }
+        let requestPath = Self.renewalRequestPath(statusPath: path)
+        defer { unlink(requestPath) }
+        guard let data = FileManager.default.contents(atPath: requestPath) else { return false }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "force"
+    }
+
     /// Applies `change` and writes the file, under the lock so writes keep their order. Low
     /// rate (startup, reloads, exit) and off the request path.
     private func update(_ change: (inout State) -> Void) {
@@ -128,12 +157,16 @@ enum ControlCommand: String {
     /// Graceful restart in process (#0144). Named by `check` and `reload` when a restart is
     /// needed.
     case restart
+    /// `cert status` and `cert renew [--force]`: the `tls.acme` certificate (#0152).
+    case cert
 
     static let usage = """
         usage: photon check   [--config FILE] [--root DIR] [--host HOST] [--port PORT]
                photon reload  [--config FILE] [--root DIR] [--host HOST] [--port PORT] [--timeout SECONDS]
                photon status  [--config FILE] [--json]
                photon restart [--config FILE] [--root DIR] [--host HOST] [--port PORT] [--timeout SECONDS]
+               photon cert status [--config FILE] [--json]
+               photon cert renew  [--force] [--config FILE] [--timeout SECONDS]
 
           check    validate the config (it is loaded and built as a reload would, the TLS identity
                    in memory only) and, when a server runs with it, say which keys would change
@@ -145,6 +178,10 @@ enum ControlCommand: String {
                    new listeners beside the old ones (same ports, no gap), starts accepting on
                    them, then drains the old ones for up to drainTimeout. Applies the keys a
                    reload rejects. Prints the outcome; on failure the old listeners keep serving
+          cert status  the "tls.acme" certificate: names, issuer, expiry, next renewal, last error
+          cert renew   ask the running server to renew the certificate if a renewal is due (with
+                       --force: now, unless the CA's rate limit is in effect), wait for the
+                       outcome (default timeout 120 s) and print it. Mind the CA's rate limits
 
         The running server is found through its status file: "statusFile" in the config
         (default run/status.json next to it). Without --root/--host/--port, check and reload use
@@ -171,12 +208,34 @@ enum ControlCommand: String {
         var arguments = arguments
         var json = false
         var timeout = 10.0
+        var subcommand: String?
+        var force = false
         do {
-            if self == .status, let index = arguments.firstIndex(of: "--json") {
+            if self == .cert {
+                guard let first = arguments.first, !first.hasPrefix("-") else {
+                    if arguments.contains("--help") || arguments.contains("-h") {
+                        print(Self.usage)
+                        return 0
+                    }
+                    throw ServerMain.UsageError(description: "cert needs \"status\" or \"renew\"")
+                }
+                guard first == "status" || first == "renew" else {
+                    throw ServerMain.UsageError(description: "unknown cert command '\(first)' (use \"status\" or \"renew\")")
+                }
+                subcommand = first
+                arguments.removeFirst()
+                timeout = 120
+                if first == "renew", let index = arguments.firstIndex(of: "--force") {
+                    force = true
+                    arguments.remove(at: index)
+                }
+            }
+            if self == .status || subcommand == "status", let index = arguments.firstIndex(of: "--json") {
                 json = true
                 arguments.remove(at: index)
             }
-            if self == .reload || self == .restart, let index = arguments.firstIndex(where: { $0 == "--timeout" || $0.hasPrefix("--timeout=") }) {
+            if self == .reload || self == .restart || subcommand == "renew",
+               let index = arguments.firstIndex(where: { $0 == "--timeout" || $0.hasPrefix("--timeout=") }) {
                 let argument = arguments.remove(at: index)
                 let text: String
                 if let equals = argument.firstIndex(of: "=") {
@@ -200,9 +259,15 @@ enum ControlCommand: String {
             case .reload: return await reload(options, environment: environment, timeout: .milliseconds(Int64(timeout * 1000)))
             case .status: return status(options, environment: environment, json: json)
             case .restart: return await restart(options, environment: environment, timeout: .milliseconds(Int64(timeout * 1000)))
+            case .cert:
+                if subcommand == "renew" {
+                    return await renewCertificate(options, environment: environment, force: force,
+                                                  timeout: .milliseconds(Int64(timeout * 1000)))
+                }
+                return certificateStatus(options, environment: environment, json: json)
             }
         } catch {
-            printError("\(ServerMain.name) \(rawValue): \(error)\n\n\(Self.usage)")
+            printError("\(ServerMain.name) \(rawValue)\(subcommand.map { " \($0)" } ?? ""): \(error)\n\n\(Self.usage)")
             return 2
         }
     }
@@ -245,6 +310,7 @@ enum ControlCommand: String {
             try settings.validate()
             _ = try settings.makeHandler(environment: environment)
             _ = try ServerMain.loadIdentity(settings, environment: environment)
+            try Self.checkACME(settings, environment: environment)
             do {
                 try settings.serverConfiguration.validate()
             } catch {
@@ -256,6 +322,10 @@ enum ControlCommand: String {
             return CheckResult(exitStatus: 1, running: running, statusPath: statusPath)
         }
         print("\(absolute): valid")
+        if settings.tls?.acme != nil, let acme = settings.tls?.acme {
+            print("acme: certificate for \(settings.acmeNames.joined(separator: ", ")) from \(acme.directoryURL)"
+                  + (acme.directory == "letsencrypt" ? " (Let's Encrypt production: try \"letsencrypt-staging\" first)" : ""))
+        }
         guard let running else {
             print("no running server for this config (status file \(statusPath ?? "off"))")
             return CheckResult(exitStatus: 0, statusPath: statusPath)
@@ -360,7 +430,132 @@ enum ControlCommand: String {
         if !status.restartRequired.isEmpty {
             print("restart required: \(Self.restartMessage(status.restartRequired))")
         }
+        if let certificate = status.certificate { print("certificate: \(certificate.summary)") }
         return status.isRunning ? 0 : 1
+    }
+
+    // MARK: cert
+
+    /// `tls.acme` as the server would build it, without touching the state directory or the
+    /// network: the names, the EAB key's variable, the CA roots file, and a state directory
+    /// path that is a folder if it exists.
+    static func checkACME(_ settings: ServerSettings, environment: [String: String]) throws(ConfigFileError) {
+        guard let configuration = try settings.acmeConfiguration(environment: environment) else { return }
+        _ = try settings.acmeTrustAnchors()
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: configuration.stateDirectory, isDirectory: &isDirectory), !isDirectory.boolValue {
+            throw ConfigFileError(key: "tls.acme.stateDirectory",
+                                  "\"tls.acme.stateDirectory\": \(configuration.stateDirectory) exists and is not a folder")
+        }
+    }
+
+    /// The running server's status file for `cert status` / `cert renew`, or an exit status.
+    func runningStatus(_ options: ServerMain.Options, environment: [String: String], name: String)
+        -> Result<(status: ServerStatus, path: String), ExitStatus> {
+        guard let path = ServerMain.configPath(options, environment: environment) else {
+            printError("\(name): no config file (use --config FILE, or run where http-config.json is)")
+            return .failure(ExitStatus(code: 1))
+        }
+        guard let statusPath = ServerSettings.statusFilePath(forConfig: path) else {
+            printError("\(name): \"statusFile\" is off in \(path), so the server cannot be found")
+            return .failure(ExitStatus(code: 1))
+        }
+        guard let status = ServerStatus.read(from: statusPath) else {
+            printError("\(name): no status file at \(statusPath); is the server running with this config?")
+            return .failure(ExitStatus(code: 1))
+        }
+        return .success((status, statusPath))
+    }
+
+    struct ExitStatus: Error {
+        var code: Int32
+    }
+
+    /// `photon cert status`: the certificate as the running server last recorded it.
+    func certificateStatus(_ options: ServerMain.Options, environment: [String: String], json: Bool) -> Int32 {
+        let name = "\(ServerMain.name) cert status"
+        let found: (status: ServerStatus, path: String)
+        switch runningStatus(options, environment: environment, name: name) {
+        case .success(let value): found = value
+        case .failure(let exit): return exit.code
+        }
+        let status = found.status
+        guard let certificate = status.certificate else {
+            printError("\(name): the server does not manage a certificate (no \"tls.acme\" in the configuration it runs)")
+            return 1
+        }
+        if json {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(certificate) {
+                FileHandle.standardOutput.write(data + Data("\n".utf8))
+            }
+        } else {
+            for line in certificate.lines { print(line) }
+            if let last = status.lastCertificateRequest {
+                print("last renew request: \(last.time.formatted(Date.ISO8601FormatStyle()))\(last.force ? " (--force)" : "") \(last.result.rawValue): \(last.message)")
+            }
+        }
+        guard status.isRunning else {
+            printError("\(name): the server is not running (pid \(status.pid)); this is its last record")
+            return 1
+        }
+        return 0
+    }
+
+    /// `photon cert renew [--force]`: leaves the request next to the status file, sends
+    /// SIGUSR1, and waits for the outcome the server records.
+    func renewCertificate(_ options: ServerMain.Options, environment: [String: String], force: Bool,
+                          timeout: Duration) async -> Int32 {
+        let name = "\(ServerMain.name) cert renew"
+        let found: (status: ServerStatus, path: String)
+        switch runningStatus(options, environment: environment, name: name) {
+        case .success(let value): found = value
+        case .failure(let exit): return exit.code
+        }
+        let running = found.status
+        guard running.isRunning else {
+            printError("\(name): no running server (the status file \(found.path) names pid \(running.pid))")
+            return 1
+        }
+        guard running.certificate != nil else {
+            printError("\(name): the server does not manage a certificate (no \"tls.acme\" in the configuration it runs)")
+            return 1
+        }
+        let requestPath = StatusRecorder.renewalRequestPath(statusPath: found.path)
+        do {
+            try Data((force ? "force\n" : "due\n").utf8).write(to: URL(fileURLWithPath: requestPath))
+        } catch {
+            printError("\(name): cannot write \(requestPath): \(error)")
+            return 1
+        }
+        let seen = running.certificateRequests ?? 0
+        guard kill(running.pid, SIGUSR1) == 0 else {
+            printError("\(name): cannot signal pid \(running.pid): \(String(cString: strerror(errno)))")
+            return 1
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if let status = ServerStatus.read(from: found.path), (status.certificateRequests ?? 0) > seen,
+               let last = status.lastCertificateRequest {
+                switch last.result {
+                case .renewed:
+                    print("renewed: \(last.message)")
+                    return 0
+                case .notDue:
+                    print(last.message)
+                    return 0
+                case .failed:
+                    print("renewal failed, the current certificate stays: \(last.message)")
+                    return 1
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        printError("\(name): no result in the status file \(found.path) after \(timeout); the server keeps trying in the background (see `photon cert status`)")
+        return 1
     }
 
     // MARK: restart

@@ -264,7 +264,14 @@ the identity is missing. A local CA for browser testing is still open work (#007
 
 ### Let's Encrypt
 
-See [A real certificate (Let's Encrypt)](running-on-a-mac.md#a-real-certificate-lets-encrypt):
+**Built in:** `"tls": {"acme": {"email": "…", "domains": ["example.com"], "agreeToTerms":
+true}}` makes the server get the certificate over HTTP-01 on its cleartext port, store it next
+to the config (never the keychain), renew it (ARI or at one third of the lifetime) and swap it
+into the HTTPS and HTTP/3 listeners without a restart. `photon cert status` and `photon cert
+renew` show and renew it. See [Let's Encrypt certificates](acme.md): requirements, staging,
+rate limits and troubleshooting.
+
+**External client:** see [A real certificate (Let's Encrypt)](running-on-a-mac.md#a-real-certificate-lets-encrypt):
 any ACME client that writes PEM files (certbot, lego, acme.sh), HTTP-01 through
 `/.well-known/` on your site's root or DNS-01. `scripts/acme-deploy-hook.sh` is the renewal
 step for all of them: it does the conversion below with the right flags, checks the bundle,
