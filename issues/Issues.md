@@ -364,7 +364,7 @@ Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` 
 | M14 | WebSockets (Track C) | #0108–#0109 | M3 (and #0083) | `URLSessionWebSocketTask` echo tests; Autobahn when Docker is available |
 | M15 | WebSocket extensions (Track C) | #0110 (optional), #0067 (RFC 8441 over h2), #0111 (RFC 9220 over h3) | M14; M12 for #0067; M9 for #0111 | Extended CONNECT echo on each |
 | M17 | Reverse proxy | #0120–#0124 | M3, M4, #0113 (and M14 for #0123) | Static site at `/` plus `/cgi-bin` proxied to a localhost app over h1/h2/h3; WebSocket passthrough; benchmark vs Apache mod_proxy and nginx |
-| M18 | Let's Encrypt certificates (Track E) | #0146–#0153 | M5, #0140; #0147 GO for #0149–#0152 | Staging certificate issued and renewed unattended on a Mac mini behind the AWS relay (#0153); certbot hook works |
+| M18 | Let's Encrypt certificates (Track E) | #0146–#0153 | M5, #0140; #0147 GO for #0149–#0152 | Staging certificate issued and renewed unattended on a Mac mini behind the DigitalOcean relay (#0153); certbot hook works |
 | — | Per-milestone benchmarks | #0063 | #0070 | Each milestone records a `sws-bench` run; a regression over 10% blocks it |
 | — | Won't fix | #0066 (server push), #0068 (h2c Upgrade) | — | Status `wontfix` by owner decision (ROADMAP §2) |
 

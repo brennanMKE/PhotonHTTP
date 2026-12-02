@@ -243,7 +243,7 @@ The goal is to replace an Apache `mod_proxy` front end: this server terminates T
 
 The goal is Caddy-style automatic HTTPS without the keychain: the server gets, stores and renews its own certificates over ACME (RFC 8555), and external clients (certbot, lego, acme.sh) get a supported renewal hook.
 
-- **M18** 18.1 renewal hook script and certbot docs for external ACME clients (#0146); 18.2 spike: build a PKCS#12 identity in memory without openssl, CSR, JWS (#0147, go/no-go); 18.3 Pebble test harness (#0148); 18.4 `ACME` client target (#0149); 18.5 HTTP-01 responder and HTTP→HTTPS redirect (#0150); 18.6 certificate manager: storage, ARI renewal, identity swap (#0151); 18.7 `tls.acme` config, `photon cert`, guide (#0152); 18.8 end-to-end against Let's Encrypt staging from the home lab via an AWS TCP relay (#0153). Exit: a Mac mini behind the relay gets and renews a staging certificate unattended; a NO-GO on 18.2 ships 18.1 only.
+- **M18** 18.1 renewal hook script and certbot docs for external ACME clients (#0146); 18.2 spike: build a PKCS#12 identity in memory without openssl, CSR, JWS (#0147, go/no-go); 18.3 Pebble test harness (#0148); 18.4 `ACME` client target (#0149); 18.5 HTTP-01 responder and HTTP→HTTPS redirect (#0150); 18.6 certificate manager: storage, ARI renewal, identity swap (#0151); 18.7 `tls.acme` config, `photon cert`, guide (#0152); 18.8 end-to-end against Let's Encrypt staging from the home lab via a DigitalOcean TCP relay (#0153). Exit: a Mac mini behind the droplet relay gets and renews a staging certificate unattended; a NO-GO on 18.2 ships 18.1 only.
 
 ## 9. Legacy issue mapping (0001–0068)
 
