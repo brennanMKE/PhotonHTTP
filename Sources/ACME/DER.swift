@@ -147,6 +147,8 @@ public enum OID {
     public static let rsaEncryption = "1.2.840.113549.1.1.1"
     public static let ecdsaWithSHA256 = "1.2.840.10045.4.3.2"
     public static let commonName = "2.5.4.3"
+    public static let organizationName = "2.5.4.10"
+    public static let authorityKeyIdentifier = "2.5.29.35"
     public static let subjectAltName = "2.5.29.17"
     public static let basicConstraints = "2.5.29.19"
     public static let keyUsage = "2.5.29.15"

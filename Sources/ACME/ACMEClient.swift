@@ -101,8 +101,11 @@ public final class ACMEClient: Sendable {
     /// - Parameters:
     ///   - certificateKey: the certificate's key (not the account key); it signs the CSR.
     ///   - profile: an ACME profile name, when the CA offers profiles.
+    ///   - replaces: the RFC 9773 certificate ID (``ACMERenewalInfo/certificateID(of:)``) of
+    ///     the certificate this one renews, sent as `newOrder.replaces`.
     public func issue(names: [String], certificateKey: P256.Signing.PrivateKey,
-                      responder: any ACMEChallengeResponder, profile: String? = nil) async throws -> ACMECertificateChain {
+                      responder: any ACMEChallengeResponder, profile: String? = nil,
+                      replaces: String? = nil) async throws -> ACMECertificateChain {
         precondition(!names.isEmpty, "an order needs at least one name")
         let csr: [UInt8]
         do {
@@ -111,7 +114,7 @@ public final class ACMEClient: Sendable {
             throw ACMEError.signing("CSR: \(error)")
         }
         let order = ACMEOrderFlow.OrderRequest(identifiers: names.map(ACMEIdentifier.init), challengeType: responder.challengeType,
-                                               csr: csr, profile: profile)
+                                               csr: csr, profile: profile, replaces: replaces)
         let account: ACMEOrderFlow.AccountMode = accountURL.map { .known($0) } ?? .lookup
         guard let chain = try await run(account: account, order: order, responder: responder).certificate else {
             throw ACMEError.malformedResponse("order finished without a certificate")

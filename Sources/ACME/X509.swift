@@ -70,7 +70,8 @@ public enum CertificateBuilder {
         serial: [UInt8]? = nil,
         isCA: Bool = false,
         issuerName: String? = nil,
-        issuerKey: P256.Signing.PrivateKey
+        issuerKey: P256.Signing.PrivateKey,
+        authorityKeyIdentifier: [UInt8]? = nil
     ) throws -> [UInt8] {
         var serialBytes = serial ?? (0..<16).map { _ in UInt8.random(in: 0...255) }
         serialBytes[0] &= 0x7F   // positive, 16 bytes at most (RFC 5280 §4.1.2.2)
@@ -89,6 +90,11 @@ public enum CertificateBuilder {
         }
         if !names.isEmpty {
             extensions.append(X509.extension(OID.subjectAltName, SubjectAlternativeName.extensionValue(names)))
+        }
+        if let authorityKeyIdentifier {
+            // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING, … }
+            extensions.append(X509.extension(OID.authorityKeyIdentifier,
+                                             DER.sequence([DER.implicitPrimitive(0, authorityKeyIdentifier)])))
         }
         let tbs = DER.sequence([
             DER.explicit(0, DER.integer(2)),   // v3
@@ -115,6 +121,11 @@ public struct CertificateInfo: Sendable, Hashable {
     public var subjectAlternativeNames: [SubjectAlternativeName]
     /// The DER `SubjectPublicKeyInfo`, to match a certificate to its key.
     public var subjectPublicKeyInfo: [UInt8]
+    /// The `keyIdentifier` of the authorityKeyIdentifier extension, when present: the first
+    /// half of an RFC 9773 certificate ID (#0151).
+    public var authorityKeyIdentifier: [UInt8]?
+    /// The issuer's common name and organization, for display (`R11, Let's Encrypt`).
+    public var issuer: String
 
     public init(der: [UInt8]) throws(DERError) {
         var top = DERReader(der)
@@ -131,13 +142,23 @@ public struct CertificateInfo: Sendable, Hashable {
         notBefore = try validity[0].time()
         notAfter = try validity[1].time()
         subjectPublicKeyInfo = Array(fields[5].encoded)
+        issuer = try Self.displayName(fields[2])
+        var authorityKeyIdentifier: [UInt8]?
         var names: [SubjectAlternativeName] = []
         if let extensionsWrapper = fields.dropFirst(6).first(where: { $0.tag == 0xA3 }),
            let extensions = try extensionsWrapper.children().first?.children() {
             for ext in extensions {
                 let items = try ext.children()
-                guard let id = items.first, try id.oid() == OID.subjectAltName, let value = items.last,
-                      value.tag == DER.octetStringTag else { continue }
+                guard let id = items.first, let value = items.last, value.tag == DER.octetStringTag else { continue }
+                let oid = try id.oid()
+                if oid == OID.authorityKeyIdentifier {
+                    var reader = DERReader(value.content)
+                    if let keyID = try reader.read().children().first(where: { $0.tag == 0x80 }) {
+                        authorityKeyIdentifier = Array(keyID.content)
+                    }
+                    continue
+                }
+                guard oid == OID.subjectAltName else { continue }
                 var reader = DERReader(value.content)
                 for name in try reader.read().children() {
                     switch name.tag {
@@ -149,5 +170,42 @@ public struct CertificateInfo: Sendable, Hashable {
             }
         }
         subjectAlternativeNames = names
+        self.authorityKeyIdentifier = authorityKeyIdentifier
+    }
+
+    /// `CN, O` of a `Name` (either may be missing); empty when it has neither.
+    static func displayName(_ name: DERNode) throws(DERError) -> String {
+        var commonName: String?
+        var organization: String?
+        guard name.isConstructed else { return "" }
+        for set in try name.children() where set.isConstructed {
+            for attribute in try set.children() where attribute.isConstructed {
+                let parts = try attribute.children()
+                guard parts.count == 2 else { continue }
+                let value = String(decoding: parts[1].content, as: UTF8.self)
+                switch try parts[0].oid() {
+                case OID.commonName: commonName = value
+                case OID.organizationName: organization = value
+                default: continue
+                }
+            }
+        }
+        return [commonName, organization].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    /// The subjectAltName entries as text: DNS names as is, IP addresses in their usual
+    /// notation (the form the configuration uses).
+    public var names: [String] {
+        subjectAlternativeNames.map { name in
+            switch name {
+            case .dns(let dns):
+                return dns
+            case .ip(let bytes):
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                let family = bytes.count == 4 ? AF_INET : AF_INET6
+                let ok = bytes.withUnsafeBytes { inet_ntop(family, $0.baseAddress, &buffer, socklen_t(buffer.count)) } != nil
+                return ok ? String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) : ""
+            }
+        }
     }
 }

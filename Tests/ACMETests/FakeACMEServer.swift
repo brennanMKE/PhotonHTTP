@@ -21,6 +21,23 @@ final class FakeACMEServer: ACMETransport {
         var processingPolls = 1
         /// Required external account binding (key ID, HMAC key).
         var externalAccount: ACMEExternalAccountBinding?
+        /// #0151: issue a real leaf for the CSR's key and the order's names (signed by the
+        /// fake intermediate, with an authorityKeyIdentifier) instead of the fixed chain.
+        var issueForCSR = false
+        /// Lifetime of issued leaves, from `now()` at finalize.
+        var validity: TimeInterval = 9 * 86_400
+        /// When set, the directory offers renewalInfo (RFC 9773): the suggested window is this
+        /// fraction range of each issued certificate's lifetime.
+        var renewalWindow: ClosedRange<Double>?
+        /// `Retry-After` seconds on renewalInfo responses.
+        var renewalInfoRetryAfter: Int?
+        /// newOrder requests to fail with `serverInternal` (500).
+        var failNewOrder = 0
+    }
+
+    struct IssuedCertificate {
+        var notBefore: Date
+        var notAfter: Date
     }
 
     struct Account {
@@ -44,6 +61,7 @@ final class FakeACMEServer: ACMETransport {
         var finalized = false
         var csr: [UInt8]?
         var polls = 0
+        var leaf: [UInt8]?
     }
 
     struct State {
@@ -55,12 +73,27 @@ final class FakeACMEServer: ACMETransport {
         var authorizations: [Int: Authorization] = [:]
         var log: [String] = []
         var rejectedSignatures = 0
+        /// Certificates issued for CSRs, by RFC 9773 certificate ID.
+        var certificates: [String: IssuedCertificate] = [:]
+        /// newOrder payloads as JSON text, in order.
+        var newOrders: [String] = []
+        /// Certificate IDs asked at renewalInfo.
+        var renewalInfoRequests: [String] = []
     }
 
     static let base = "https://fake-acme.test"
     let state: Mutex<State>
     let fetch: @Sendable (ACMEIdentifier, String) async -> String?
     let chain: [[UInt8]]
+    /// The clock certificates are issued by (the tests' manual clock).
+    let now: @Sendable () -> Date
+    let intermediateKey = P256.Signing.PrivateKey()
+    let intermediate: [UInt8]
+    /// SHA-1 of the intermediate's public key: the AKI of issued leaves.
+    let intermediateKeyID: [UInt8]
+
+    /// The newOrder requests so far.
+    var newOrderCount: Int { state.withLock { $0.newOrders.count } }
 
     /// - Parameter lookup: what the responder serves for a token (HTTP-01 validation).
     convenience init(faults: Faults = Faults(), lookup: @escaping @Sendable (String) -> String?) throws {
@@ -69,10 +102,50 @@ final class FakeACMEServer: ACMETransport {
 
     /// - Parameter fetch: what the server for an identifier answers at the token's HTTP-01 path,
     ///   or `nil` when it does not answer `200`.
-    init(faults: Faults = Faults(), fetch: @escaping @Sendable (ACMEIdentifier, String) async -> String?) throws {
+    init(faults: Faults = Faults(), now: @escaping @Sendable () -> Date = { Date() },
+         fetch: @escaping @Sendable (ACMEIdentifier, String) async -> String?) throws {
         state = Mutex(State(faults: faults))
         self.fetch = fetch
+        self.now = now
         chain = try Fixtures.issuedChain().1
+        let start = now()
+        intermediate = try CertificateBuilder.make(
+            subjectKey: intermediateKey.publicKey, names: [], commonName: "Fake ACME Intermediate",
+            notBefore: start.addingTimeInterval(-86_400), notAfter: start.addingTimeInterval(400 * 86_400),
+            isCA: true, issuerName: "Fake ACME Root", issuerKey: P256.Signing.PrivateKey())
+        intermediateKeyID = Array(Insecure.SHA1.hash(data: intermediateKey.publicKey.x963Representation))
+    }
+
+    /// A leaf for the CSR's key and `identifiers`, valid `validity` from now.
+    func issueLeaf(csr: [UInt8], identifiers: [ACMEIdentifier]) throws -> [UInt8] {
+        var reader = DERReader(csr)
+        let info = try reader.read().children()[0].children()
+        let key = try P256.Signing.PublicKey(derRepresentation: info[2].encoded)
+        let start = now()
+        let validity = state.withLock { $0.faults.validity }
+        let leaf = try CertificateBuilder.make(
+            subjectKey: key, names: identifiers.map { SubjectAlternativeName($0.value) },
+            notBefore: start, notAfter: start.addingTimeInterval(validity),
+            issuerName: "Fake ACME Intermediate", issuerKey: intermediateKey, authorityKeyIdentifier: intermediateKeyID)
+        if let id = ACMERenewalInfo.certificateID(of: leaf) {
+            state.withLock { $0.certificates[id] = IssuedCertificate(notBefore: start, notAfter: start.addingTimeInterval(validity)) }
+        }
+        return leaf
+    }
+
+    func renewalInfo(_ id: String) -> ACMEHTTPResponse {
+        let (certificate, window, retryAfter) = state.withLock { state in
+            state.renewalInfoRequests.append(id)
+            return (state.certificates[id], state.faults.renewalWindow, state.faults.renewalInfoRetryAfter)
+        }
+        guard let certificate, let window else { return problem("malformed", 404, "unknown certificate \(id)") }
+        let lifetime = certificate.notAfter.timeIntervalSince(certificate.notBefore)
+        let formatter = ISO8601DateFormatter()
+        let start = formatter.string(from: certificate.notBefore.addingTimeInterval(lifetime * window.lowerBound))
+        let end = formatter.string(from: certificate.notBefore.addingTimeInterval(lifetime * window.upperBound))
+        var headers: [String: String] = [:]
+        if let retryAfter { headers["Retry-After"] = "\(retryAfter)" }
+        return json(#"{"suggestedWindow":{"start":"\#(start)","end":"\#(end)"}}"#, headers: headers, nonce: false)
     }
 
     var log: [String] { state.withLock { $0.log } }
@@ -83,8 +156,12 @@ final class FakeACMEServer: ACMETransport {
         let path = String(request.url.dropFirst(Self.base.count))
         switch (request.method, path) {
         case (.get, "/directory"):
-            let meta = state.withLock { $0.faults.externalAccount != nil } ? #","meta":{"externalAccountRequired":true}"# : ""
+            let (eab, ari) = state.withLock { ($0.faults.externalAccount != nil, $0.faults.renewalWindow != nil) }
+            var meta = eab ? #","meta":{"externalAccountRequired":true}"# : ""
+            if ari { meta += #","renewalInfo":"\#(Self.base)/renewal-info""# }
             return json(#"{"newNonce":"\#(Self.base)/nonce","newAccount":"\#(Self.base)/account","newOrder":"\#(Self.base)/order","revokeCert":"\#(Self.base)/revoke"\#(meta)}"#, nonce: false)
+        case (.get, let path) where path.hasPrefix("/renewal-info/"):
+            return renewalInfo(String(path.dropFirst("/renewal-info/".count)))
         case (.head, "/nonce"), (.get, "/nonce"):
             return ACMEHTTPResponse(status: request.method == .head ? 200 : 204, headers: ["Replay-Nonce": newNonce(), "Cache-Control": "no-store"])
         case (.post, _):
@@ -191,9 +268,14 @@ final class FakeACMEServer: ACMETransport {
                 return problem("malformed", 400, "newOrder")
             }
             let identifiers = raw.compactMap { entry in entry["type"].flatMap { type in entry["value"].map { ACMEIdentifier(type: type, value: $0) } } }
-            enum Fault { case rateLimited(Int), badNonce }
+            enum Fault { case rateLimited(Int), badNonce, serverInternal }
             let fault: Fault? = state.withLock { state in
+                state.newOrders.append(String(decoding: verified.payload ?? [], as: UTF8.self))
                 if let seconds = state.faults.rateLimitNewOrder { return .rateLimited(seconds) }
+                if state.faults.failNewOrder > 0 {
+                    state.faults.failNewOrder -= 1
+                    return .serverInternal
+                }
                 if state.faults.badNonceOnNewOrder > 0 {
                     state.faults.badNonceOnNewOrder -= 1
                     return .badNonce
@@ -206,6 +288,8 @@ final class FakeACMEServer: ACMETransport {
                                extra: #","subproblems":[{"type":"urn:ietf:params:acme:error:rateLimited","identifier":{"type":"dns","value":"\#(identifiers[0].value)"}}]"#)
             case .badNonce:
                 return problem("badNonce", 400, "injected")
+            case .serverInternal:
+                return problem("serverInternal", 500, "injected failure")
             case nil:
                 break
             }
@@ -271,9 +355,16 @@ final class FakeACMEServer: ACMETransport {
                 return order.authorizations.allSatisfy { state.authorizations[$0]?.status == "valid" } && !order.finalized
             }
             guard ready else { return problem("orderNotReady", 403, "order is not ready") }
+            var leaf: [UInt8]?
+            if state.withLock({ $0.faults.issueForCSR }) {
+                let identifiers = state.withLock { $0.orders[id]?.identifiers ?? [] }
+                guard let issued = try? issueLeaf(csr: csr, identifiers: identifiers) else { return problem("badCSR", 400, "unreadable CSR") }
+                leaf = issued
+            }
             state.withLock { state in
                 state.orders[id]?.finalized = true
                 state.orders[id]?.csr = csr
+                state.orders[id]?.leaf = leaf
             }
             return json(orderJSON(id), headers: ["Retry-After": "0"])
 
@@ -287,7 +378,8 @@ final class FakeACMEServer: ACMETransport {
         case ("cert", let id?):
             guard state.withLock({ $0.orders[id]?.finalized }) == true else { return problem("malformed", 404, "no certificate") }
             guard request.headers["Accept"] == "application/pem-certificate-chain" else { return problem("malformed", 406, "accept") }
-            let pem = chain.map { PEM.encode(label: "CERTIFICATE", der: $0) }.joined()
+            let issued = state.withLock { $0.orders[id]?.leaf }.map { [$0, intermediate] } ?? chain
+            let pem = issued.map { PEM.encode(label: "CERTIFICATE", der: $0) }.joined()
             return ACMEHTTPResponse(status: 200, headers: ["Content-Type": "application/pem-certificate-chain", "Replay-Nonce": newNonce()],
                                     body: Array(pem.utf8))
 

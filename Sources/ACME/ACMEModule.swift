@@ -8,8 +8,8 @@ import NetworkTransport
 /// ``InMemoryIdentity`` and ``AnchoredTrustDelegate``. #0149 adds the RFC 8555 client:
 /// ``ACMEClient`` (async runner) over ``ACMEOrderFlow`` (value-type state machine), an
 /// ``ACMETransport`` (``URLSessionACMETransport`` in production) and the
-/// ``ACMEChallengeResponder`` protocol that the HTTP-01 responder (#0150) implements. The
-/// certificate manager (#0151) builds on them.
+/// ``ACMEChallengeResponder`` protocol that the HTTP-01 responder (#0150) implements. #0151
+/// adds ``ACMECertificateManager`` (state directory, RFC 9773 renewal, identity swap).
 public enum ACMEModule {
     /// The module name.
     public static let name = "ACME"

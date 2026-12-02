@@ -35,12 +35,16 @@ public struct ACMEOrderFlow: Sendable {
         public var csr: [UInt8]
         /// An ACME profile name (`newOrder.profile`), when the CA offers profiles.
         public var profile: String?
+        /// The RFC 9773 certificate ID of the certificate this order renews (`newOrder.replaces`).
+        public var replaces: String?
 
-        public init(identifiers: [ACMEIdentifier], challengeType: ACMEChallengeType = .http01, csr: [UInt8], profile: String? = nil) {
+        public init(identifiers: [ACMEIdentifier], challengeType: ACMEChallengeType = .http01, csr: [UInt8], profile: String? = nil,
+                    replaces: String? = nil) {
             self.identifiers = identifiers
             self.challengeType = challengeType
             self.csr = csr
             self.profile = profile
+            self.replaces = replaces
         }
     }
 
@@ -340,6 +344,7 @@ public struct ACMEOrderFlow: Sendable {
         let identifiers = order.identifiers.map { #"{"type":\#(JWS.jsonString($0.type)),"value":\#(JWS.jsonString($0.value))}"# }
         var payload = #"{"identifiers":[\#(identifiers.joined(separator: ","))]"#
         if let profile = order.profile { payload += #","profile":\#(JWS.jsonString(profile))"# }
+        if let replaces = order.replaces { payload += #","replaces":\#(JWS.jsonString(replaces))"# }
         payload += "}"
         return send(Request(purpose: .newOrder, method: .post, url: directory.newOrder, payload: Array(payload.utf8),
                             signer: .kid(account.url)), as: .newOrder)
