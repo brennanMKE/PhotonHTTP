@@ -29,7 +29,7 @@ struct Library {
     }
 }
 
-let libraries: [Library] = [
+var libraries: [Library] = [
     // Mainline
     Library("HTTPCore"),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
@@ -51,11 +51,24 @@ let libraries: [Library] = [
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
     Library("Router", dependencies: ["HTTPCore"]),
     Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),
-    Library("ACME", dependencies: ["HTTPCore", "NetworkTransport"], testDependencies: ["HTTPTestSupport"]),
     Library("ConfigFile", dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "StaticFiles", "Compression", "VirtualHosts", "Auth", "Proxy", "AccessLog"]),
     // Test support
     Library("HTTPTestSupport", dependencies: ["HTTPCore", "HTTP1"]),
 ]
+
+// ACME (M18) needs CryptoKit and Security.framework: Apple platforms only until M19 #0159
+// gives it an OpenSSL path. The manifest is evaluated on the build host, so a native Linux
+// build leaves it out; Linux binaries cross-compiled on a Mac use products that do not need it.
+#if !os(Linux)
+libraries.append(Library("ACME", dependencies: ["HTTPCore", "NetworkTransport"], testDependencies: ["HTTPTestSupport"]))
+#endif
+let acmeDependency: [Target.Dependency] = {
+    #if os(Linux)
+    return []
+    #else
+    return [.target(name: "ACME", condition: .when(platforms: [.macOS]))]
+    #endif
+}()
 
 func dependencies(_ names: [String]) -> [Target.Dependency] {
     names.map { name in
@@ -97,7 +110,7 @@ targets += [
         swiftSettings: modernSwiftSettings),
     .executableTarget(
         name: "SWSBench",
-        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HeaderCompression", "HTTP2", "HTTP3", "QPACK", "HPACK", "StaticFiles", "ConfigFile", "AccessLog", "WebSockets", "Router", "Compression", "VirtualHosts", "Auth", "Proxy", "ACME"],
+        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HeaderCompression", "HTTP2", "HTTP3", "QPACK", "HPACK", "StaticFiles", "ConfigFile", "AccessLog", "WebSockets", "Router", "Compression", "VirtualHosts", "Auth", "Proxy"] + acmeDependency,
         path: "Sources/sws-bench",
         swiftSettings: modernSwiftSettings),
     .testTarget(

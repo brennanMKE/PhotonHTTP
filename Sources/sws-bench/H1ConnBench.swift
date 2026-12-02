@@ -1,4 +1,6 @@
+#if canImport(ACME)
 import ACME
+#endif
 import AccessLog
 import ConfigFile
 import Foundation
@@ -95,6 +97,7 @@ enum H1ConnBench {
 
         let reloadable = ReloadableHandler(hello)
 
+        #if canImport(ACME)
         let challenges = HTTP01ChallengeStore()
         try challenges.add(token: "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0", keyAuthorization: "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0.thumb")
         let acmeChallenge = MiddlewareBuilder.build {
@@ -105,6 +108,7 @@ enum H1ConnBench {
             HTTPSRedirect()
             hello
         }
+        #endif
 
         let logPath = FileManager.default.temporaryDirectory
             .appending(path: "sws-bench-h1conn-\(ProcessInfo.processInfo.processIdentifier).log").path
@@ -139,7 +143,9 @@ enum H1ConnBench {
             results.append(await measure(name: "h1conn.\(name) starttime", requests: count, pipeline: pipeline, handler: hello,
                                          recordsStartTime: true))
             results.append(await measure(name: "h1conn.\(name) reloadable", requests: count, pipeline: pipeline, handler: reloadable))
+            #if canImport(ACME)
             results.append(await measure(name: "h1conn.\(name) acme-challenge", requests: count, pipeline: pipeline, handler: acmeChallenge))
+            #endif
             results.append(await measure(name: "h1conn.\(name) log-metrics", requests: count, pipeline: pipeline, handler: withLogMetrics))
             results.append(await measure(name: "h1conn.\(name) log-null", requests: count, pipeline: pipeline, handler: withLogNull))
             results.append(await measure(name: "h1conn.\(name) log-json", requests: count, pipeline: pipeline, handler: withLogJSON))
@@ -169,9 +175,11 @@ enum H1ConnBench {
         // #0150: what a middleware that may answer by itself costs (a length check that can
         // return early: same module, no state), against which the ACME rows are compared.
         results.append(await dispatch(name: "dispatch early-return", calls: calls, handler: MiddlewareBuilder.build { EarlyReturnMiddleware(); hello }))
+        #if canImport(ACME)
         results.append(await dispatch(name: "dispatch https-redirect-tls", calls: calls, handler: httpsRedirect,
                                       context: RequestContext(connection: ConnectionInfo(isSecure: true))))
         results.append(await dispatch(name: "dispatch acme-challenge", calls: calls, handler: acmeChallenge))
+        #endif
         // On a connection that holds a generation: a context check and one atomic load (#0142).
         var reloadableConnection = ConnectionContext(info: benchConnectionInfo)
         reloadable.connectionWillStart(&reloadableConnection)
