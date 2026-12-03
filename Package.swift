@@ -34,7 +34,7 @@ var libraries: [Library] = [
     Library("HTTPCore"),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),
-    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL"], testDependencies: ["HTTPTestSupport"]),
+    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL", "CNGTCP2"], testDependencies: ["HTTPTestSupport"]),
     // Header compression shared by HPACK and QPACK
     Library("HeaderCompression"),
     Library("HPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
@@ -67,7 +67,8 @@ func dependencies(_ names: [String]) -> [Target.Dependency] {
         // System-library shims that only exist off Apple platforms (M19, #0154).
         // TLS on Linux over the system OpenSSL (#0159); the trait lets static (musl) builds,
         // which have no libssl, leave it out.
-        if name == "COpenSSL" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
+        // QUIC for HTTP/3 on Linux: vendored ngtcp2 over OpenSSL 3.5 (#0162), same condition.
+        if name == "COpenSSL" || name == "CNGTCP2" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
         if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
         return .target(name: name)
     }
@@ -104,6 +105,16 @@ targets += [
     // OpenSSL 3 on Linux (#0159): apt libssl-dev. Not a package dependency.
     .systemLibrary(name: "COpenSSL", path: "Sources/COpenSSL", pkgConfig: "openssl",
                    providers: [.apt(["libssl-dev"])]),
+    // ngtcp2 (MIT), vendored unchanged by scripts/linux/vendor-ngtcp2.sh; its wrappers compile
+    // it only on Linux with OpenSSL 3.5 headers (#0162). Not a package dependency.
+    .target(
+        name: "CNGTCP2",
+        dependencies: [.target(name: "COpenSSL", condition: .when(platforms: [.linux], traits: ["OpenSSL"]))],
+        path: "Sources/CNGTCP2",
+        exclude: ["vendor", "LICENSE", "VERSION"],
+        sources: ["wrappers"],
+        publicHeadersPath: "include",
+        cSettings: [.headerSearchPath("vendor/lib"), .headerSearchPath("vendor/crypto"), .headerSearchPath("wrappers")]),
     .executableTarget(
         name: "Photon",
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport"] + acmeDependency + [
