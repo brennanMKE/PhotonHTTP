@@ -103,7 +103,14 @@ public final class BSDSocketListener: Sendable {
         try state.withLock { state throws(TransportError) -> UInt16 in
             if state.closed { throw .closed }
             if state.core != nil { return state.port }
-            let fd = socket(Int32(address.ss_family), BSDSocketTransport.streamType, 0)
+            var target = self.address
+            if Self.bindsSharable, !state.sharesPort {
+                // Binding with SO_REUSEPORT would let this listener join another process's
+                // socket on the port (same user) instead of failing. Prove the port is free with
+                // a bind that does not share; port 0 also picks the port here.
+                target = try Self.probe(target, reuseAddress: configuration.tcp.allowLocalEndpointReuse)
+            }
+            let fd = socket(Int32(target.ss_family), BSDSocketTransport.streamType, 0)
             guard fd >= 0 else { throw TransportError(errno: errno) }
             func fail(_ code: Int32) -> TransportError {
                 Libc.close(fd)
@@ -116,9 +123,9 @@ public final class BSDSocketListener: Sendable {
                 BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1)
             }
             if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
-            var bindAddress = address
+            var bindAddress = target
             let bound = withUnsafePointer(to: &bindAddress) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: address)) }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: target)) }
             }
             if bound != 0 { throw fail(errno) }
             if Libc.listen(fd, configuration.backlog) != 0 { throw fail(errno) }
@@ -128,6 +135,28 @@ public final class BSDSocketListener: Sendable {
             state.core = SocketCore(fd: fd, loop: BSDEventLoop.next(), closesOnCancel: false)
             return local.port
         }
+    }
+
+    /// Binds a throwaway socket to `address` without `SO_REUSEPORT`: `EADDRINUSE` if any socket
+    /// holds it. Returns the address with the port the kernel chose (for port 0).
+    static func probe(_ address: sockaddr_storage, reuseAddress: Bool) throws(TransportError) -> sockaddr_storage {
+        let fd = socket(Int32(address.ss_family), BSDSocketTransport.streamType, 0)
+        guard fd >= 0 else { throw TransportError(errno: errno) }
+        defer { Libc.close(fd) }
+        if reuseAddress { BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1) }
+        var probeAddress = address
+        let bound = withUnsafePointer(to: &probeAddress) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: address)) }
+        }
+        if bound != 0 { throw TransportError(errno: errno) }
+        var chosen = address
+        let length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        var actual = length
+        let named = withUnsafeMutablePointer(to: &chosen) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &actual) }
+        }
+        if named != 0 { throw TransportError(errno: errno) }
+        return chosen
     }
 
     /// The bound port (0 until started).
