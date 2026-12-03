@@ -541,3 +541,13 @@ import Testing
         }
     }
 }
+
+/// Brotli is Apple-only (libcompression): listing it elsewhere warns (M19 #0154).
+@Suite struct CompressionAvailabilityTests {
+    @Test func unavailableEncodingWarns() throws {
+        let json = #"{"root": ".", "compression": {"encodings": ["br", "gzip"]}}"#
+        let file = try ConfigFile.parse(Data(json.utf8))
+        let warned = file.warnings.contains { $0.contains("\"br\" is not available") }
+        #expect(warned == !ContentCoding.brotli.isAvailable, "\(file.warnings)")
+    }
+}

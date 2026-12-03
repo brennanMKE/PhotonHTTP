@@ -1,0 +1,134 @@
+# Running on Linux
+
+PhotonHTTP builds and runs on Linux with **cleartext HTTP/1.1** (M19 phase 1). TLS, HTTP/2 over
+TLS, HTTP/3 and the built-in ACME client are macOS-only until phases 2 and 3 (#0159–#0163).
+It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
+Mac with the Swift Static Linux SDK.
+
+## What works
+
+| Feature | Linux | Notes |
+|---|---|---|
+| HTTP/1.1 (keep-alive, pipelining, chunked, Range, conditional requests) | yes | `"transport": "bsd"` (the default), an epoll event loop |
+| Static files, `sendfile(2)`, error pages, virtual hosts, router, auth, access log, reverse proxy | yes | Access log `"destination": "oslog"` writes to stderr |
+| Compression | gzip, deflate | Brotli comes from Apple's libcompression; listing `"br"` warns and it is skipped |
+| `photon check`, `status`, `reload` (SIGHUP), `restart` (SIGUSR2), SIGTERM/SIGINT drain | yes | |
+| Config file watching | yes | |
+| TLS, HTTPS, HTTP/2 over TLS, HTTP/3 | no | `tls` and `http3` are rejected at startup and by `photon check` (#0159, #0162) |
+| `tls.acme` | no | Rejected at startup (#0159) |
+| `"transport": "nw"` | no | Network.framework only |
+| `sws-bench` | no | Its load client uses Network.framework (#0156) |
+
+## Two ways to build
+
+### 1. A static binary from the Mac (recommended for deploying)
+
+The Static Linux SDK links everything, the Swift runtime and Foundation included, into one
+musl executable with no runtime dependencies. It needs a swift.org toolchain whose version
+matches the SDK exactly; Xcode's toolchain cannot use it. This is a one-time setup, done as
+your user (no sudo, and no shell-profile edits):
+
+```bash
+# swiftly, without touching ~/.zshrc
+~/.swiftly/bin/swiftly init --no-modify-profile --skip-install
+~/.swiftly/bin/swiftly install 6.4.3
+# The matching SDK: URL and checksum from
+# https://www.swift.org/documentation/articles/static-linux-getting-started.html
+~/Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin/swift sdk install <URL> --checksum <SHA256>
+```
+
+Then build:
+
+```bash
+scripts/linux/build-static.sh aarch64 release photon      # or x86_64
+# → .build/out/Products/Release-staticlinux-aarch64/photon (about 150 MB, static)
+```
+
+Deploy it to a host you reach over ssh (for yoyo: `ssh yoyo`, over Tailscale). From the Mac,
+only use ssh aliases or Tailscale names, never LAN addresses, which trigger the Local Network
+privacy prompt (AGENTS.md):
+
+```bash
+scripts/linux/deploy.sh yoyo                                  # installs ~/photon/bin/photon
+scripts/linux/deploy.sh yoyo --run /srv/site 8080 60          # and serves for 60 s under timeout
+```
+
+Check a deployed binary on the host with the HTTP/1.1 validation script. It covers index, MIME,
+404, 405, HEAD, ETag/304, Range, keep-alive, pipelining, a 256 MiB download with flat memory,
+the slow-header timeout, 2,000 parallel requests, descriptor leaks and a clean SIGTERM:
+
+```bash
+scp scripts/linux/validate-h1.sh yoyo:
+ssh yoyo 'bash validate-h1.sh ~/photon/bin/photon ~/Developer/PhotonHTTP/Root/Public'
+```
+
+### 2. Natively on the Linux host (for tests)
+
+Install Swift with swiftly on the host, then from the Mac:
+
+```bash
+scripts/linux/test-remote.sh yoyo                     # git archive HEAD → build → swift test
+scripts/linux/test-remote.sh yoyo --filter HTTP1Tests
+```
+
+On a Pi, keep `-j` at 2 or 3: a full debug build with tests needs several GB of RAM.
+
+The manifest is evaluated on the build host. On a Linux host it leaves out the `ACME` target
+and `sws-bench`. A cross-compile from the Mac keeps them declared, and the platform conditions
+leave them out of the Linux binary.
+
+## Tests on Linux
+
+The suite builds and runs on Linux: about 1,500 tests in 20 test targets (macOS runs about 2,000). Tests that need
+Network.framework, Security.framework, CryptoKit, URLSession WebSockets, `sws-bench` or
+libmalloc's `malloc_logger` are compiled out with
+`#if canImport(Network)` / `canImport(Darwin)`. Each such file names the reason on its first
+line. Brotli cases are skipped with `.enabled(if: ContentCoding.brotli.isAvailable)`.
+`BSDSocketTransportTests` exercises the epoll loop directly: echo, a 16 MiB transfer under
+back-pressure, half-close, cancellation, `sendfile`, 400 short connections, and a write to a
+reset peer.
+
+## Running as a service
+
+Serve on a non-privileged port and bind `127.0.0.1` behind a reverse proxy, or bind a public
+address on a server you control. Ports below 1024 need `CAP_NET_BIND_SERVICE`. A systemd user
+unit:
+
+```ini
+# ~/.config/systemd/user/photon.service
+[Unit]
+Description=PhotonHTTP
+
+[Service]
+ExecStart=%h/photon/bin/photon --config %h/photon/http-config.json
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now photon
+loginctl enable-linger "$USER"     # keep it running when you are logged out
+```
+
+The status file defaults to `run/status.json` next to the config, as on macOS. `photon status`,
+`reload` and `restart` find the server through it.
+
+## Implementation notes
+
+- **Event loop:** `BSDEventLoop` uses epoll on Linux and kqueue on Apple platforms, chosen at
+  compile time. Each descriptor is registered once, edge-triggered
+  (`EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET`). An edge that arrives while no task is waiting
+  is remembered in `SocketCore`, so the next wait returns at once. A descriptor is removed from
+  epoll before it is closed. Its retain is released on the loop thread, which an `eventfd`
+  wakes, so a late event can never reach a freed object.
+- **SIGPIPE** is ignored process-wide when the loops start (Linux has no `SO_NOSIGPIPE`).
+- **Crypto:** SHA-1 (WebSocket handshake), SHA-256, HMAC and PBKDF2 (Auth, status file) use
+  small dependency-free implementations on Linux. They are checked against FIPS, RFC 4231 and
+  RFC 6070 vectors and against CommonCrypto on macOS.
+- **zlib** comes from the system (`zlib1g-dev` for native builds; bundled in the static SDK).
+- `Sources/CLinuxSystem` exposes `epoll`, `eventfd` and `sendfile`, which the Glibc module does
+  not export.
