@@ -182,11 +182,22 @@ public struct ServerSettings: Sendable, Equatable {
         public var password: Password
         /// TCP port of the TLS listener. Default 8443; 0 picks a free one.
         public var port: UInt16 = 8443
+        /// A certificate from an ACME CA instead of ``identity`` (#0152); ``identity`` and
+        /// ``password`` are unused (empty) when set.
+        public var acme: ACMESettings?
 
         public init(identity: String, password: Password, port: UInt16 = 8443) {
             self.identity = identity
             self.password = password
             self.port = port
+        }
+
+        /// TLS with a certificate the server obtains over ACME (`tls.acme`).
+        public init(acme: ACMESettings, port: UInt16 = 8443) {
+            self.identity = ""
+            self.password = .literal("")
+            self.port = port
+            self.acme = acme
         }
     }
 
@@ -266,13 +277,14 @@ public struct ServerSettings: Sendable, Equatable {
 
     /// The TLS identity path resolved against ``baseDirectory``.
     public var resolvedIdentityPath: String? {
-        tls.map { Self.resolve($0.identity, against: baseDirectory) }
+        guard let tls, tls.acme == nil else { return nil }
+        return Self.resolve(tls.identity, against: baseDirectory)
     }
 
     /// The TLS identity's password, reading `environment` for `passwordEnv`. Throws when the
     /// variable is not set.
     public func tlsPassword(environment: [String: String]) throws(ConfigFileError) -> String? {
-        guard let tls else { return nil }
+        guard let tls, tls.acme == nil else { return nil }
         switch tls.password {
         case .literal(let password):
             return password
@@ -293,6 +305,7 @@ public struct ServerSettings: Sendable, Equatable {
         if let tls, tls.port != 0, tls.port == port {
             throw ConfigFileError(key: "tls.port", "\"tls.port\" \(tls.port) is the cleartext port too; both are TCP")
         }
+        try validateACME()
     }
 
     /// The files other than the config file that building the chain or reloading reads, so a

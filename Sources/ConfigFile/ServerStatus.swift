@@ -77,6 +77,11 @@ public struct ServerStatus: Codable, Sendable, Equatable {
     public var updated: Date
     /// When the last graceful restart (#0144) applied a configuration; `nil` before one.
     public var restarted: Date?
+    /// The ACME certificate (#0152), with `tls.acme`; updated at every step of its manager.
+    public var certificate: Certificate?
+    /// `photon cert renew` requests answered so far (#0152); `nil` before the first.
+    public var certificateRequests: Int?
+    public var lastCertificateRequest: CertificateRequest?
 
     public init(state: State = .running, pid: Int32, started: Date, config: String?, configSHA256: String?,
                 arguments: [String], listening: [String] = [], settings: [String: String], reloads: Int = 0,
@@ -153,11 +158,16 @@ extension ServerSettings {
             ("host", host),
             ("port", "\(port)"),
             ("transport", transport.rawValue),
-            ("tls", tls == nil ? "off" : "on"),
+            // #0152: switching between `identity` and `acme` changes `tls`, so it needs a restart.
+            ("tls", tls == nil ? "off" : tls?.acme == nil ? "on" : "acme"),
         ]
         if let tls {
             values.append(("tls.port", "\(tls.port)"))
-            values.append(("tls.identity", "\(resolvedIdentityPath ?? "") \(tls.password)"))
+            if let acme = tls.acme {
+                values.append(("tls.acme", "\(acmeNames) \(acme)"))
+            } else {
+                values.append(("tls.identity", "\(resolvedIdentityPath ?? "") \(tls.password)"))
+            }
         }
         values += [
             ("http3", String(describing: http3)),
@@ -193,9 +203,10 @@ extension ServerSettings {
         }
     }
 
-    /// The keys of ``comparisonValues``, in order (`tls.port` and `tls.identity` only with TLS).
+    /// The keys of ``comparisonValues``, in order (`tls.port` and `tls.identity` or `tls.acme`
+    /// only with TLS).
     public static let comparisonKeys = [
-        "host", "port", "transport", "tls", "tls.port", "tls.identity", "http3", "http2", "maxConnections",
+        "host", "port", "transport", "tls", "tls.port", "tls.identity", "tls.acme", "http3", "http2", "maxConnections",
         "drainTimeout", "timeouts", "maxBodySize", "root", "index", "mimeTypes", "defaultMimeType", "blockList",
         "blockDotfiles", "caching", "compression", "errorPages", "hosts", "auth", "proxy", "accessLog", "reload",
         "statusFile",
@@ -228,7 +239,7 @@ extension ServerSettings {
         var restart = keys.filter(restartOnlyKeys.contains)
         if restart.contains("tls") {
             restart.removeAll { $0 == "tls.port" }
-            keys.removeAll { $0 == "tls.port" || $0 == "tls.identity" }
+            keys.removeAll { $0 == "tls.port" || $0 == "tls.identity" || $0 == "tls.acme" }
         }
         return (keys, restart)
     }

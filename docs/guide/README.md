@@ -11,6 +11,7 @@ for static and dynamic websites, and how each protocol (HTTP/1.1, HTTP/3, WebSoc
 | [HTTP/1.1](http1.md) | The request lifecycle on a connection, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences |
 | [HTTP/3](http3.md) | QUIC from Network.framework, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl |
 | [WebSockets](websockets.md) | In-process endpoints, the message API, handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits and close codes, proxying |
+| [Let's Encrypt certificates](acme.md) | The built-in ACME client (`tls.acme`): requirements, port 80, staging, rate limits, the state folder, startup, redirect, renewal, `photon cert`, troubleshooting, and when to use certbot |
 | [TLS](tls.md) | Identities in memory (no keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely, troubleshooting |
 | [Static websites](static-sites.md) | StaticFiles, error pages, compression, caching and conditional requests, Range, virtual hosts, authentication |
 | [Dynamic websites](dynamic-sites.md) | In-process Swift with Router and WebSockets; reverse proxy to local apps (Go example, Laya decision server); Apache `mod_proxy` mapping; production checklist |

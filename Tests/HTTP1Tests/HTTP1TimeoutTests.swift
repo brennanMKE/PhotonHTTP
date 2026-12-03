@@ -183,13 +183,15 @@ func readToEnd(_ client: InMemoryTransport) async -> ByteBuffer {
 
     @Test(.timeLimit(.minutes(1)))
     func slowButSteadyDownloadIsNotAborted() async throws {
-        // The whole 8 MiB takes longer than the send limit; each 1 MiB slice does not.
+        // The whole 8 MiB takes longer than the send limit (512 pauses of 4 ms, at least 2 s);
+        // each 1 MiB slice does not (64 pauses, plus the copying, which a debug build on a
+        // Raspberry Pi does several times slower than a Mac: M19 #0157).
         let (client, server) = InMemoryTransport.makePair(client: .init(bufferCapacity: 16 * 1024))
         let transport = ClosingTransport(server)
         let start = ContinuousClock.now
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                await HTTP1(configuration: fastTimeouts(send: .milliseconds(400)))
+                await HTTP1(configuration: fastTimeouts(send: .milliseconds(1500)))
                     .run(transport, handler: TimeoutHandler(), context: ConnectionContext(info: server.info))
             }
             try await client.send(buffer(get("/huge", "Connection: close\r\n")), endOfStream: false)
@@ -201,7 +203,7 @@ func readToEnd(_ client: InMemoryTransport) async -> ByteBuffer {
                 sincePause += count
                 if sincePause >= 16 * 1024 {
                     sincePause = 0
-                    try await Task.sleep(for: .milliseconds(2))
+                    try await Task.sleep(for: .milliseconds(4))
                 }
             }
             try await group.waitForAll()
@@ -210,7 +212,7 @@ func readToEnd(_ client: InMemoryTransport) async -> ByteBuffer {
             #expect(responses.first?.body.count == 8 << 20)
         }
         #expect(transport.closeReason == .normal)
-        #expect(ContinuousClock.now - start > .milliseconds(400), "the download was not slower than the limit")
+        #expect(ContinuousClock.now - start > .milliseconds(1500), "the download was not slower than the limit")
     }
 
     @Test func limitsAreConvertedOnce() {

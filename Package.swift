@@ -51,7 +51,7 @@ var libraries: [Library] = [
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
     Library("Router", dependencies: ["HTTPCore"]),
     Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),
-    Library("ConfigFile", dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "StaticFiles", "Compression", "VirtualHosts", "Auth", "Proxy", "AccessLog"]),
+    Library("ConfigFile", dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "StaticFiles", "Compression", "VirtualHosts", "Auth", "Proxy", "AccessLog", "ACME"]),
     // Test support
     Library("HTTPTestSupport", dependencies: ["HTTPCore", "HTTP1"]),
 ]
@@ -71,9 +71,15 @@ let acmeDependency: [Target.Dependency] = {
 }()
 
 func dependencies(_ names: [String]) -> [Target.Dependency] {
-    names.map { name in
+    #if os(Linux)
+    let names = names.filter { $0 != "ACME" }   // not declared on a Linux host
+    #endif
+    return names.map { name -> Target.Dependency in
         // System-library shims that only exist off Apple platforms (M19, #0154).
-        linuxOnlyTargets.contains(name) ? .target(name: name, condition: .when(platforms: [.linux])) : .target(name: name)
+        if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
+        // Apple-only features (ACME, M18): sources check `canImport(ACME)`.
+        if name == "ACME" { return .target(name: name, condition: .when(platforms: [.macOS])) }
+        return .target(name: name)
     }
 }
 
@@ -107,7 +113,7 @@ targets += [
     .systemLibrary(name: "CLinuxSystem", path: "Sources/CLinuxSystem"),
     .executableTarget(
         name: "Photon",
-        dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport",
+        dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport"] + acmeDependency + [
                        .target(name: "HTTP2", condition: .when(traits: ["HTTP2"])), .target(name: "HTTP3", condition: .when(traits: ["HTTP3"]))],
         swiftSettings: modernSwiftSettings),
     .testTarget(

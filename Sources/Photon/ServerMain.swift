@@ -46,7 +46,9 @@ enum ServerMain {
         true, "interval": 2}). A reload that changes listener, protocol or limit keys is
         rejected whole; they need a restart. SIGUSR2 restarts gracefully in the same process:
         new listeners on the same ports start accepting, then the old ones drain. The server
-        writes its status to run/status.json next to the config ("statusFile").
+        writes its status to run/status.json next to the config ("statusFile"). With
+        "tls": {"acme": {...}} the server obtains and renews its certificate from Let's
+        Encrypt itself (docs/guide/acme.md); SIGUSR1 is `photon cert renew`.
 
                photon serve [DIR] [--port PORT] [--host HOST]
 
@@ -54,9 +56,10 @@ enum ServerMain {
         directory serve their index.html. Ignores http-config.json (see `photon serve --help`).
 
                photon check | reload | status | restart [--config FILE] ...
+               photon cert status | renew [--force] [--config FILE]
 
-        check a config, reload or restart the running server, show its status (see
-        `photon check --help`).
+        check a config, reload or restart the running server, show its status, show or renew
+        its ACME certificate (see `photon check --help`).
         """
 
     static func main() async {
@@ -229,7 +232,9 @@ enum ServerMain {
             try settings.validate()
             // #0140: the HTTPS and HTTP/3 listeners take the identity from this store on every
             // handshake, so SIGHUP can swap in a renewed certificate without a restart.
-            let identityStore = try loadIdentity(settings, environment: environment).map(TLSIdentityStore.init)
+            // #0152: with `tls.acme` the store is the certificate manager's.
+            let acme = try ACMEService.make(settings, environment: environment)
+            let identityStore = try acme?.identityStore ?? loadIdentity(settings, environment: environment).map(TLSIdentityStore.init)
             // #0144: what a graceful restart replaces.
             let running = RunningState(settings: settings, identity: identityStore)
             let configPath = configPath(options, environment: environment)
@@ -243,7 +248,10 @@ enum ServerMain {
                 throw ConfigFileError("\(error)")
             }
             let protocols = try ServerProtocols.make(settings)
-            let listeners = try makeListeners(settings, identity: identityStore)
+            // #0152 `startup: "wait"`: cleartext only until the certificate is issued; then a
+            // graceful restart (#0144) adds the HTTPS and HTTP/3 listeners.
+            let listeners = try makeListeners(acme?.defersTLS == true ? settings.withoutTLSListeners : settings,
+                                              identity: identityStore)
             if settings.hosts.isEmpty {
                 printError("\(name): serving \(settings.resolvedRoot)")
             } else {
@@ -253,43 +261,65 @@ enum ServerMain {
                 }
             }
             let launch = Launch(options: options, environment: environment, arguments: arguments,
-                                configPath: configPath, status: status, running: running)
-            #if HTTP3
-            if let http3 = settings.http3 {
-                // #0103: HTTPS responses advertise HTTP/3. Registered only with HTTP/3, so the
-                // chain has no Alt-Svc step otherwise; rendered once the UDP port is bound.
-                // Inside the reloadable chain (#0144), so a restart that moves the UDP port
-                // swaps in a new advertisement.
-                let altSvc = AltSvcSlot(AltSvc(maxAge: http3.altSvcMaxAge))
-                let inner = try settings.makeHandler(environment: environment)
-                let first = altSvc.current
-                let handler = ReloadableHandler(MiddlewareBuilder.build {
-                    first
-                    inner
-                })
-                return await launch.serve(settings, listeners: listeners, protocols: protocols, handler: handler,
-                                          advertisesHTTP3: true) { next, restart throws(ConfigFileError) in
-                    let inner = try next.makeHandler(environment: environment)
-                    let advertisement = restart ? AltSvc(maxAge: next.http3?.altSvcMaxAge ?? 0) : altSvc.current
-                    if restart { altSvc.prepare(advertisement) }
-                    return MiddlewareBuilder.build {
-                        advertisement
-                        inner
-                    }
-                } bound: { addresses, names, restart in
-                    if restart { altSvc.commit() }
-                    if let index = names.firstIndex(of: "h3") { altSvc.current.advertise(port: addresses[index].port) }
+                                configPath: configPath, status: status, running: running, acme: acme,
+                                deferredTLS: DeferredTLS(acme?.defersTLS ?? false))
+            #if canImport(ACME)
+            if let acme {
+                // #0152: challenge answers (and the HTTPS redirect) in front of everything.
+                return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { next in
+                    next.acmeFront(challenges: acme.challenges)
                 }
             }
             #endif
-            let handler = ReloadableHandler(try settings.makeHandler(environment: environment))
-            return await launch.serve(settings, listeners: listeners, protocols: protocols, handler: handler,
-                                      advertisesHTTP3: false) { next, _ throws(ConfigFileError) in
-                try next.makeHandler(environment: environment)
+            // Without `tls.acme` the chain is the one `makeHandler(environment:)` builds.
+            return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { _ in
+                PassthroughMiddleware()
             }
         } catch {
             printError("\(name): \(error)")
             return 1
+        }
+    }
+
+    /// Builds the reloadable chain with `front(settings)` after the access log (#0150) and
+    /// runs the server.
+    static func serve<Front: HTTPMiddleware>(
+        _ launch: Launch, settings: ServerSettings, listeners: [ServerListener], protocols: [any ConnectionProtocol],
+        front: @escaping @Sendable (ServerSettings) -> Front
+    ) async throws(ConfigFileError) -> Int32 {
+        let environment = launch.environment
+        #if HTTP3
+        if let http3 = settings.http3 {
+            // #0103: HTTPS responses advertise HTTP/3. Registered only with HTTP/3, so the
+            // chain has no Alt-Svc step otherwise; rendered once the UDP port is bound.
+            // Inside the reloadable chain (#0144), so a restart that moves the UDP port
+            // swaps in a new advertisement.
+            let altSvc = AltSvcSlot(AltSvc(maxAge: http3.altSvcMaxAge))
+            let inner = try settings.makeHandler(environment: environment, front: front(settings))
+            let first = altSvc.current
+            let handler = ReloadableHandler(MiddlewareBuilder.build {
+                first
+                inner
+            })
+            return await launch.serve(settings, listeners: listeners, protocols: protocols, handler: handler,
+                                      advertisesHTTP3: true) { next, restart throws(ConfigFileError) in
+                let inner = try next.makeHandler(environment: environment, front: front(next))
+                let advertisement = restart ? AltSvc(maxAge: next.http3?.altSvcMaxAge ?? 0) : altSvc.current
+                if restart { altSvc.prepare(advertisement) }
+                return MiddlewareBuilder.build {
+                    advertisement
+                    inner
+                }
+            } bound: { addresses, names, restart in
+                if restart { altSvc.commit() }
+                if let index = names.firstIndex(of: "h3") { altSvc.current.advertise(port: addresses[index].port) }
+            }
+        }
+        #endif
+        let handler = ReloadableHandler(try settings.makeHandler(environment: environment, front: front(settings)))
+        return await launch.serve(settings, listeners: listeners, protocols: protocols, handler: handler,
+                                  advertisesHTTP3: false) { next, _ throws(ConfigFileError) in
+            try next.makeHandler(environment: environment, front: front(next))
         }
     }
 
@@ -307,7 +337,7 @@ enum ServerMain {
     /// Returns the settings now running, or `nil` when the running configuration stays.
     static func reload<H: HTTPHandler>(
         _ handler: ReloadableHandler<H>, identity: TLSIdentityStore?, startup: ServerSettings, options: Options,
-        environment: [String: String], trigger: ConfigReloader.Trigger, status: StatusRecorder,
+        environment: [String: String], trigger: ConfigReloader.Trigger, status: StatusRecorder, acme: ACMEService? = nil,
         build: (ServerSettings) throws(ConfigFileError) -> H
     ) -> ServerSettings? {
         switch trigger {
@@ -329,9 +359,12 @@ enum ServerMain {
                 return nil
             }
             let chain = try build(next)
+            // #0152: changed names or CA make a new certificate manager (and a new order).
+            let acmeChange = try acme?.prepare(next) ?? nil
             // The old chains' remaining lines go to the reopened file too.
             handler.reopenAccessLogs()
             handler.replace(with: chain)
+            acme?.commit(acmeChange)
             if let identity { reloadIdentity(identity, settings: next, environment: environment) }
             printError("\(name): reloaded the configuration")
             status.reloaded(trigger: trigger, next: next, sha256: sha256)

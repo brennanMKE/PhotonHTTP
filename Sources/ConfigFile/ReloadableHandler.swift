@@ -21,7 +21,9 @@ extension ServerSettings {
     ///
     /// `tls.identity` and `tls.password` / `tls.passwordEnv` are not listed: SIGHUP rereads the
     /// identity file and running listeners present it to new handshakes (#0140). Adding or
-    /// removing `tls`, or changing `tls.port`, needs a restart.
+    /// removing `tls`, switching between `tls.identity` and `tls.acme` (#0152), or changing
+    /// `tls.port`, needs a restart. `tls.acme` itself reloads: changed names or CA start a new
+    /// order (the executable replaces the certificate manager).
     public func restartOnlyChanges(comparedTo other: ServerSettings) -> [String] {
         var keys: [String] = []
         if host != other.host { keys.append("host") }
@@ -29,7 +31,13 @@ extension ServerSettings {
         if transport != other.transport { keys.append("transport") }
         switch (tls, other.tls) {
         case (nil, nil): break
-        case (let new?, let old?): if new.port != old.port { keys.append("tls.port") }
+        case (let new?, let old?):
+            // #0152: `identity` ↔ `acme` swaps the certificate source, like adding `tls`.
+            if (new.acme == nil) != (old.acme == nil) {
+                keys.append("tls")
+            } else if new.port != old.port {
+                keys.append("tls.port")
+            }
         default: keys.append("tls")
         }
         if http3 != other.http3 { keys.append("http3") }
