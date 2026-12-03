@@ -1,9 +1,10 @@
-#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 import HTTPCore
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux: ngtcp2, #0162)
 import Dispatch
 import Foundation
 import Network
 import Security
+#endif
 
 /// QUIC transport settings shared by ``QUICListener`` (every accepted connection) and
 /// ``QUICConnection/connect(host:port:configuration:)`` (issue #0098).
@@ -87,6 +88,10 @@ public struct QUICConfiguration: Sendable, Hashable {
         pendingStreamLimit ?? (maxStreamsBidirectional + maxStreamsUnidirectional + 2)
     }
 
+}
+
+#if canImport(Network)
+extension QUICConfiguration {
     /// QUIC options with these transport parameters (bidirectional, the group default).
     func makeOptions() -> NWProtocolQUIC.Options {
         let quic = NWProtocolQUIC.Options(alpn: alpn)

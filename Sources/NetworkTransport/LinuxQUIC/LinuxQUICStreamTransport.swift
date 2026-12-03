@@ -1,0 +1,371 @@
+#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+public import HTTPCore
+import CNGTCP2
+import Synchronization
+
+/// One QUIC stream of a Linux ``QUICConnection`` (M19 #0162).
+///
+/// ## Buffers and flow control
+///
+/// Received bytes wait in this stream until ``receive(into:maxLength:)`` takes them; only then
+/// is the peer's stream and connection credit extended, so a slow reader stops the peer
+/// instead of growing a buffer (at most the stream window is ever held). Sent bytes are
+/// copied once into chunks that ngtcp2 reads from until the peer acknowledges them;
+/// ``send(_:endOfStream:)`` returns once ngtcp2 has taken all of its bytes into packets, so a
+/// sender waits on congestion and flow control.
+///
+/// ## FIN, reset and STOP_SENDING
+///
+/// The peer's RESET_STREAM makes `receive` throw ``TransportError/connectionReset`` (the code is
+/// ``peerResetCode``); its STOP_SENDING makes `send` throw the same (code in
+/// ``peerStopSendingCode``). Both also end ``waitForPeerAbort()``.
+public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortObserving,
+    @unchecked Sendable {
+    // @unchecked: all mutable state is in `state`; `chunks` memory is freed on the engine thread.
+
+    let connection: QUICConnection
+    let id: Int64
+    public var streamID: UInt64 { UInt64(id) }
+
+    /// Bytes ngtcp2 sends from, kept until acknowledged.
+    final class Chunk: @unchecked Sendable {
+        let bytes: UnsafeMutableRawBufferPointer
+        let start: UInt64
+        init(copying source: UnsafeRawBufferPointer, start: UInt64) {
+            bytes = .allocate(byteCount: max(source.count, 1), alignment: 1)
+            bytes.copyMemory(from: source)
+            self.start = start
+        }
+        var end: UInt64 { start + UInt64(bytes.count) }
+        deinit { bytes.deallocate() }
+    }
+
+    struct State {
+        // Receive side.
+        var received: [UInt8] = []
+        var readIndex = 0
+        var receivedFin = false
+        var peerResetCode: UInt64?
+        var receiveWaiter: CheckedContinuation<Void, Never>?
+        // Send side.
+        var chunks: [Chunk] = []
+        var queuedEnd: UInt64 = 0
+        var written: UInt64 = 0
+        var finQueued = false
+        var finWritten = false
+        var blocked = false
+        var writeEnded = false
+        var peerStopSendingCode: UInt64?
+        var sendWaiters: [(target: UInt64, fin: Bool, continuation: CheckedContinuation<Void, Never>)] = []
+        // Both.
+        var failure: TransportError?
+        var abortWaiters: [CheckedContinuation<Void, Never>] = []
+        var closedLocally = false
+        var resetSent = false
+    }
+    let state = Mutex(State())
+
+    init(connection: QUICConnection, id: Int64) {
+        self.connection = connection
+        self.id = id
+    }
+
+    /// The code of the peer's RESET_STREAM, if it sent one.
+    public var peerResetCode: UInt64? { state.withLock { $0.peerResetCode } }
+    /// The code of the peer's STOP_SENDING, if it sent one.
+    public var peerStopSendingCode: UInt64? { state.withLock { $0.peerStopSendingCode } }
+
+    public var info: ConnectionInfo { connection.info }
+
+    public var isIdleAndOpen: Bool {
+        state.withLock { $0.failure == nil && !$0.closedLocally && $0.readIndex == $0.received.count && !$0.receivedFin }
+    }
+
+    // MARK: Receive
+
+    public func receive(into buffer: inout ByteBuffer, maxLength: Int) async throws -> Int {
+        precondition(maxLength > 0, "maxLength must be positive")
+        while true {
+            enum Step { case data(Int), end, wait, fail(TransportError) }
+            let step: Step = state.withLock { state in
+                if state.readIndex < state.received.count {
+                    let count = min(maxLength, state.received.count - state.readIndex)
+                    buffer.append(contentsOf: state.received[state.readIndex ..< state.readIndex + count])
+                    state.readIndex += count
+                    if state.readIndex == state.received.count {
+                        state.received.removeAll(keepingCapacity: true)
+                        state.readIndex = 0
+                    }
+                    return .data(count)
+                }
+                if state.peerResetCode != nil { return .fail(.connectionReset) }
+                if state.receivedFin { return .end }
+                if let failure = state.failure { return .fail(failure) }
+                return .wait
+            }
+            switch step {
+            case .data(let count):
+                grantCredit(count)
+                return count
+            case .end:
+                return 0
+            case .fail(let error):
+                throw error
+            case .wait:
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        let resumeNow = state.withLock { state -> Bool in
+                            if state.readIndex < state.received.count || state.receivedFin || state.peerResetCode != nil
+                                || state.failure != nil || Task.isCancelled { return true }
+                            state.receiveWaiter = continuation
+                            return false
+                        }
+                        if resumeNow { continuation.resume() }
+                    }
+                } onCancel: {
+                    state.withLock { $0.receiveWaiter.take() }?.resume()
+                }
+                if Task.isCancelled { throw CancellationError() }
+            }
+        }
+    }
+
+    /// The reader took `count` bytes: let the peer send that many more.
+    private func grantCredit(_ count: Int) {
+        let id = id
+        connection.engine.perform { [connection] in
+            guard let conn = connection.conn else { return }
+            _ = ngtcp2_conn_extend_max_stream_offset(conn, id, UInt64(count))
+            ngtcp2_conn_extend_max_offset(conn, UInt64(count))
+        }
+    }
+
+    // MARK: Send
+
+    public func send(_ bytes: ByteBuffer, endOfStream: Bool) async throws {
+        let target: UInt64 = try state.withLock { state throws(TransportError) -> UInt64 in
+            if let failure = state.failure { throw failure }
+            if state.peerStopSendingCode != nil || state.resetSent { throw .connectionReset }
+            if state.finQueued { throw .outputShutdown }
+            if bytes.readableBytes > 0 {
+                let chunk = bytes.withUnsafeReadableBytes { Chunk(copying: $0, start: state.queuedEnd) }
+                state.chunks.append(chunk)
+                state.queuedEnd = chunk.end
+            }
+            if endOfStream { state.finQueued = true }
+            return state.queuedEnd
+        }
+        connection.engine.wake()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = state.withLock { state -> Bool in
+                if Self.sendDone(state, target: target, fin: endOfStream) { return true }
+                state.sendWaiters.append((target, endOfStream, continuation))
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+        try state.withLock { state throws(TransportError) in
+            if state.peerStopSendingCode != nil || state.resetSent { throw .connectionReset }
+            if !Self.sendDone(state, target: target, fin: endOfStream), let failure = state.failure { throw failure }
+        }
+    }
+
+    private static func sendDone(_ state: State, target: UInt64, fin: Bool) -> Bool {
+        if state.failure != nil || state.writeEnded || state.peerStopSendingCode != nil || state.resetSent { return true }
+        return state.written >= target && (!fin || state.finWritten)
+    }
+
+    // MARK: Close, reset, STOP_SENDING
+
+    public func close(_ reason: CloseReason) async {
+        let id = id
+        let (alreadyClosed, needFin, needStopReading) = state.withLock { state -> (Bool, Bool, Bool) in
+            if state.closedLocally { return (true, false, false) }
+            state.closedLocally = true
+            let needFin = !state.finQueued && state.failure == nil && !state.resetSent
+            if needFin && !reason.isAbortive { state.finQueued = true }
+            return (false, needFin, !state.receivedFin && state.peerResetCode == nil && state.failure == nil)
+        }
+        if alreadyClosed { return }
+        let isUnidirectionalLocal = streamID & 0x3 == 0x3   // server-initiated unidirectional: no receive side
+        connection.engine.perform { [connection] in
+            guard let conn = connection.conn else { return }
+            if reason.isAbortive {
+                _ = ngtcp2_conn_shutdown_stream(conn, 0, id, 0x10c)   // H3_REQUEST_CANCELLED
+            } else if needStopReading && !isUnidirectionalLocal && id & 0x2 == 0 {
+                _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, 0x100)   // H3_NO_ERROR
+            }
+        }
+        if needFin && !reason.isAbortive { connection.engine.wake() }
+    }
+
+    public func reset(applicationError: UInt64) async {
+        let id = id
+        let first = state.withLock { state -> Bool in
+            if state.resetSent { return false }
+            state.resetSent = true
+            return true
+        }
+        guard first else { return }
+        connection.engine.perform { [self, connection] in
+            if let conn = connection.conn { _ = ngtcp2_conn_shutdown_stream_write(conn, 0, id, applicationError) }
+            writeEnded()
+        }
+    }
+
+    public func stopSending(applicationError: UInt64) async {
+        let id = id
+        connection.engine.perform { [connection] in
+            if let conn = connection.conn { _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, applicationError) }
+        }
+    }
+
+    public func waitForPeerAbort() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let now = state.withLock { state -> Bool in
+                    if state.peerResetCode != nil || state.peerStopSendingCode != nil || state.failure != nil || Task.isCancelled {
+                        return true
+                    }
+                    state.abortWaiters.append(continuation)
+                    return false
+                }
+                if now { continuation.resume() }
+            }
+        } onCancel: {
+            let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+                defer { state.abortWaiters.removeAll() }
+                return state.abortWaiters
+            }
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    // MARK: Engine thread
+
+    var hasDataToWrite: Bool {
+        state.withLock { state in
+            !state.blocked && !state.writeEnded && !state.resetSent && state.failure == nil
+                && (state.written < state.queuedEnd || (state.finQueued && !state.finWritten))
+        }
+    }
+
+    /// The next bytes for ngtcp2 (from the chunk holding the first unwritten byte) and whether
+    /// they end the stream.
+    func nextWrite() -> (ngtcp2_vec, Bool) {
+        state.withLock { state in
+            guard state.written < state.queuedEnd,
+                  let chunk = state.chunks.first(where: { $0.end > state.written }) else {
+                return (ngtcp2_vec(base: nil, len: 0), state.finQueued)
+            }
+            let skip = Int(state.written - chunk.start)
+            let base = chunk.bytes.baseAddress!.advanced(by: skip).assumingMemoryBound(to: UInt8.self)
+            let length = chunk.bytes.count - skip
+            let last = chunk.end == state.queuedEnd
+            return (ngtcp2_vec(base: base, len: length), state.finQueued && last)
+        }
+    }
+
+    func didWrite(_ count: Int, finIncluded: Bool) {
+        let ready = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.written += UInt64(count)
+            if finIncluded { state.finWritten = true }
+            return Self.takeReadySenders(&state)
+        }
+        for waiter in ready { waiter.resume() }
+    }
+
+    func setBlocked() { state.withLock { $0.blocked = true } }
+
+    func unblock() { state.withLock { $0.blocked = false } }
+
+    /// The send side can take no more (reset sent, or the stream's write side is shut).
+    func writeEnded() {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.writeEnded = true
+            state.chunks.removeAll()
+            defer { state.sendWaiters.removeAll() }
+            return state.sendWaiters.map(\.continuation)
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func received(_ data: UnsafePointer<UInt8>?, count: Int, fin: Bool) {
+        let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            if let data, count > 0 { state.received.append(contentsOf: UnsafeBufferPointer(start: data, count: count)) }
+            if fin { state.receivedFin = true }
+            return state.receiveWaiter.take()
+        }
+        waiter?.resume()
+    }
+
+    func acknowledged(through offset: UInt64) {
+        state.withLock { state in
+            while let first = state.chunks.first, first.end <= offset { state.chunks.removeFirst() }
+        }
+    }
+
+    func peerReset(_ code: UInt64) {
+        let (receiver, aborts) = state.withLock { state -> (CheckedContinuation<Void, Never>?, [CheckedContinuation<Void, Never>]) in
+            state.peerResetCode = code
+            defer { state.abortWaiters.removeAll() }
+            return (state.receiveWaiter.take(), state.abortWaiters)
+        }
+        receiver?.resume()
+        for waiter in aborts { waiter.resume() }
+    }
+
+    func peerStopSending(_ code: UInt64) {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.peerStopSendingCode = code
+            state.chunks.removeAll()
+            defer { state.sendWaiters.removeAll(); state.abortWaiters.removeAll() }
+            return state.sendWaiters.map(\.continuation) + state.abortWaiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// ngtcp2 closed the stream (both directions done, or reset).
+    func closedByTransport(applicationError: UInt64?) {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.writeEnded = true
+            state.chunks.removeAll()
+            let cleanlyFinished = state.receivedFin || state.finWritten
+            if state.failure == nil, !cleanlyFinished, applicationError != nil, state.peerResetCode == nil {
+                state.failure = .connectionReset
+            }
+            var waiters = state.sendWaiters.map(\.continuation)
+            state.sendWaiters.removeAll()
+            if let receiver = state.receiveWaiter.take() { waiters.append(receiver) }
+            return waiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// The connection ended: every pending call fails with `failure`.
+    func connectionEnded(_ failure: TransportError) {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            if state.failure == nil { state.failure = failure }
+            state.chunks.removeAll()
+            var waiters = state.sendWaiters.map(\.continuation) + state.abortWaiters
+            state.sendWaiters.removeAll()
+            state.abortWaiters.removeAll()
+            if let receiver = state.receiveWaiter.take() { waiters.append(receiver) }
+            return waiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private static func takeReadySenders(_ state: inout State) -> [CheckedContinuation<Void, Never>] {
+        var ready: [CheckedContinuation<Void, Never>] = []
+        state.sendWaiters.removeAll { waiter in
+            guard state.written >= waiter.target && (!waiter.fin || state.finWritten) else {
+                return false
+            }
+            ready.append(waiter.continuation)
+            return true
+        }
+        return ready
+    }
+}
+#endif

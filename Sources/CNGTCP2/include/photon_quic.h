@@ -1,0 +1,97 @@
+// PhotonHTTP's glue over ngtcp2 for the Linux QUIC transport (M19 #0162). Not vendored code:
+// it lives beside the vendored ngtcp2 and is kept by scripts/linux/vendor-ngtcp2.sh.
+//
+// What is easier in C than in Swift: the crypto callbacks ngtcp2_crypto_ossl provides, the
+// ngtcp2_crypto_conn_ref an SSL must carry, connection-ID and stateless-reset-token
+// generation, a TLS 1.3 SSL_CTX for QUIC made from an HTTPS identity's SSL_CTX, and UDP
+// receive/send with the packet-info control messages (the local address each datagram arrived
+// on, and the source address of each reply), which a server bound to `::` or `0.0.0.0` needs.
+#ifndef PHOTON_QUIC_H
+#define PHOTON_QUIC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Declared on Linux whenever OpenSSL's headers are present; with OpenSSL older than 3.5 (no
+// QUIC TLS API) the functions are stubs and photon_quic_global_init fails, so the server
+// reports that HTTP/3 needs OpenSSL 3.5 instead of failing to build.
+#if defined(__linux__) && __has_include(<openssl/ssl.h>)
+#define PHOTON_QUIC_AVAILABLE 1
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <openssl/ssl.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+
+/// Server transport parameters (RFC 9000 §18.2), from QUICConfiguration.
+typedef struct {
+    uint64_t max_streams_bidi;
+    uint64_t max_streams_uni;
+    uint64_t max_data;
+    uint64_t max_stream_data_bidi_local;
+    uint64_t max_stream_data_bidi_remote;
+    uint64_t max_stream_data_uni;
+    uint64_t idle_timeout_ns;
+} photon_quic_params;
+
+typedef struct photon_quic_conn photon_quic_conn;
+
+/// Once per process (ngtcp2_crypto_ossl_init). Returns 0 on success.
+int photon_quic_global_init(void);
+
+/// Monotonic nanoseconds, ngtcp2's clock.
+ngtcp2_tstamp photon_quic_now(void);
+
+/// A TLS 1.3-only server SSL_CTX for QUIC with the certificate, key and chain of `identity`
+/// (an HTTPS SSL_CTX) and its own ALPN list (wire format, copied): the server's order wins.
+/// NULL on failure. Free with photon_quic_ssl_ctx_free.
+SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length);
+void photon_quic_ssl_ctx_free(SSL_CTX *ctx);
+
+/// A server connection for the client Initial `hd` (from ngtcp2_accept) on `path`. `app` holds
+/// the application callbacks; the crypto, rand and connection-ID callbacks are filled in here.
+/// `user_data` is passed to every callback. NULL on failure (`*error` is an ngtcp2 or -1 code).
+photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
+                                         const ngtcp2_callbacks *app, const photon_quic_params *params,
+                                         void *user_data, int *error);
+ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn);
+SSL *photon_quic_conn_ssl(photon_quic_conn *conn);
+void photon_quic_conn_free(photon_quic_conn *conn);
+
+/// The ALPN protocol the handshake selected, or length 0.
+void photon_quic_conn_alpn(photon_quic_conn *conn, const unsigned char **data, unsigned int *length);
+
+/// ngtcp2's versioned-ABI calls are C macros, which Swift cannot import: plain wrappers.
+static inline int photon_conn_read_pkt(ngtcp2_conn *conn, const ngtcp2_path *path, const ngtcp2_pkt_info *pi,
+                                       const uint8_t *pkt, size_t pktlen, ngtcp2_tstamp ts) {
+    return ngtcp2_conn_read_pkt(conn, path, pi, pkt, pktlen, ts);
+}
+static inline ngtcp2_ssize photon_conn_writev_stream(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pkt_info *pi,
+                                                     uint8_t *dest, size_t destlen, ngtcp2_ssize *pdatalen,
+                                                     uint32_t flags, int64_t stream_id, const ngtcp2_vec *datav,
+                                                     size_t datavcnt, ngtcp2_tstamp ts) {
+    return ngtcp2_conn_writev_stream(conn, path, pi, dest, destlen, pdatalen, flags, stream_id, datav, datavcnt, ts);
+}
+static inline ngtcp2_ssize photon_conn_write_connection_close(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pkt_info *pi,
+                                                              uint8_t *dest, size_t destlen, const ngtcp2_ccerr *ccerr,
+                                                              ngtcp2_tstamp ts) {
+    return ngtcp2_conn_write_connection_close(conn, path, pi, dest, destlen, ccerr, ts);
+}
+
+/// Asks the kernel for each datagram's destination address (IP_PKTINFO / IPV6_RECVPKTINFO).
+int photon_udp_enable_pktinfo(int fd, int family);
+
+/// Receives one datagram. `local` gets the address it was sent to (port `local_port`), or the
+/// socket's bound address when the kernel gave none. Returns its length, or -1 (errno).
+ssize_t photon_udp_recv(int fd, uint8_t *buffer, size_t length,
+                        struct sockaddr_storage *remote, socklen_t *remote_length,
+                        struct sockaddr_storage *local, socklen_t *local_length, uint16_t local_port);
+
+/// Sends one datagram to `remote` from `local`'s address. Returns bytes sent, or -1 (errno).
+ssize_t photon_udp_send(int fd, const uint8_t *buffer, size_t length,
+                        const struct sockaddr *remote, socklen_t remote_length,
+                        const struct sockaddr *local, socklen_t local_length);
+#endif
+
+#endif

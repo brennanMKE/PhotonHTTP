@@ -2,13 +2,17 @@
 #ifndef PHOTON_NGTCP2_CONFIG_H
 #define PHOTON_NGTCP2_CONFIG_H
 #if defined(__linux__) && __has_include(<openssl/ssl.h>)
+#  define PHOTON_NGTCP2_ENABLED 1
 #  include <openssl/opensslv.h>
 #  if OPENSSL_VERSION_NUMBER >= 0x30500000L
-#    define PHOTON_NGTCP2_ENABLED 1
+#    define PHOTON_NGTCP2_OSSL_ENABLED 1
 #  endif
 #endif
 #ifndef PHOTON_NGTCP2_ENABLED
 #  define PHOTON_NGTCP2_ENABLED 0
+#endif
+#ifndef PHOTON_NGTCP2_OSSL_ENABLED
+#  define PHOTON_NGTCP2_OSSL_ENABLED 0
 #endif
 #if PHOTON_NGTCP2_ENABLED
 #  define HAVE_ARPA_INET_H 1

@@ -1,0 +1,375 @@
+#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+public import HTTPCore
+import CNGTCP2
+import Glibc
+import Synchronization
+
+/// One QUIC connection of a Linux ``QUICListener``, over ngtcp2 (M19 #0162).
+///
+/// Every ngtcp2 call happens on the listener's ``QUICEngine`` thread; this class's
+/// engine-confined state (`conn`, `streams`, …) is only touched there. The public API queues work
+/// on the engine (``QUICEngine/perform(_:)``) and waits for it, or goes through the streams'
+/// own locked buffers.
+///
+/// Peer-opened streams arrive on ``inboundStreams`` (bounded by
+/// ``QUICConfiguration/effectivePendingStreamLimit``; a stream beyond it is refused with
+/// ``QUICConfiguration/rejectedStreamErrorCode``). Stream credit (MAX_STREAMS) is granted only
+/// through ``raiseMaxStreams(bidirectional:unidirectional:)``, as ngtcp2 never raises it itself.
+public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @unchecked Sendable {
+    // @unchecked: engine-confined state, plus `shared` behind a Mutex.
+
+    let engine: QUICEngine   // strong: a connection a task still holds outlives the listener
+    let remote: sockaddr_storage
+    let local: sockaddr_storage
+    let inbound: BoundedAsyncQueue<QUICStreamTransport>
+
+    struct Shared {
+        var alpn: String?
+        var closed = false
+        var taken = false
+        var handedOver = false
+    }
+    let shared = Mutex(Shared())
+
+    // Engine-confined.
+    var quic: OpaquePointer?          // photon_quic_conn *
+    var conn: OpaquePointer?          // ngtcp2_conn *
+    var streams: [Int64: QUICStreamTransport] = [:]
+    var routeIDs: [QUICConnectionID] = []
+    var originalRoute: QUICConnectionID?
+    var grantedBidirectional: UInt64
+    var grantedUnidirectional: UInt64
+    var expiry: UInt64 = .max
+    var closeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(engine: QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
+        self.engine = engine
+        self.remote = remote
+        self.local = local
+        self.inbound = BoundedAsyncQueue(capacity: engine.configuration.effectivePendingStreamLimit)
+        self.grantedBidirectional = UInt64(engine.configuration.maxStreamsBidirectional)
+        self.grantedUnidirectional = UInt64(engine.configuration.maxStreamsUnidirectional)
+    }
+
+    deinit {
+        if let quic { photon_quic_conn_free(quic) }
+    }
+
+    // MARK: MultiplexedTransport
+
+    public var inboundStreams: InboundStreams { InboundStreams(queue: inbound) }
+
+    public struct InboundStreams: AsyncSequence, Sendable {
+        public typealias Element = QUICStreamTransport
+        public typealias Failure = any Error
+        let queue: BoundedAsyncQueue<QUICStreamTransport>
+
+        public func makeAsyncIterator() -> Iterator { Iterator(queue: queue) }
+
+        public struct Iterator: AsyncIteratorProtocol {
+            let queue: BoundedAsyncQueue<QUICStreamTransport>
+            public mutating func next() async throws -> QUICStreamTransport? { await queue.next() }
+            public mutating func next(isolation actor: isolated (any Actor)?) async throws -> QUICStreamTransport? {
+                await queue.next()
+            }
+        }
+    }
+
+    public func openUnidirectionalStream() async throws -> QUICStreamTransport {
+        let result: Result<QUICStreamTransport, TransportError> = await withCheckedContinuation { continuation in
+            engine.perform { [self] in
+                guard let conn else { return continuation.resume(returning: .failure(.closed)) }
+                var id: Int64 = -1
+                let rv = ngtcp2_conn_open_uni_stream(conn, &id, nil)
+                guard rv == 0 else { return continuation.resume(returning: .failure(.failed(code: rv))) }
+                let stream = QUICStreamTransport(connection: self, id: id)
+                streams[id] = stream
+                continuation.resume(returning: .success(stream))
+            }
+        }
+        return try result.get()
+    }
+
+    public func close(applicationError: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            engine.perform { [self] in
+                guard conn != nil else { return continuation.resume() }
+                closeNow(applicationError: applicationError)
+                continuation.resume()
+            }
+        }
+    }
+
+    public func raiseMaxStreams(bidirectional: UInt64?, unidirectional: UInt64?) {
+        engine.perform { [self] in
+            guard let conn else { return }
+            if let bidirectional, bidirectional > grantedBidirectional {
+                ngtcp2_conn_extend_max_streams_bidi(conn, Int(bidirectional - grantedBidirectional))
+                grantedBidirectional = bidirectional
+            }
+            if let unidirectional, unidirectional > grantedUnidirectional {
+                ngtcp2_conn_extend_max_streams_uni(conn, Int(unidirectional - grantedUnidirectional))
+                grantedUnidirectional = unidirectional
+            }
+        }
+    }
+
+    /// Addresses and security properties (TLS 1.3, ALPN once the handshake completed).
+    public var info: ConnectionInfo {
+        ConnectionInfo(localAddress: BSDSocket.transportAddress(local), remoteAddress: BSDSocket.transportAddress(remote),
+                       isSecure: true, negotiatedALPN: shared.withLock { $0.alpn }, tlsVersion: .v1_3)
+    }
+
+    var isTaken: Bool { shared.withLock { $0.taken } }
+    var isHandedOver: Bool { shared.withLock { $0.handedOver } }
+    func markTaken() { shared.withLock { $0.taken = true } }
+
+    // MARK: Engine thread
+
+    /// Creates the ngtcp2 connection for a client Initial. False if that fails.
+    func open(context: OpaquePointer, header: inout ngtcp2_pkt_hd, path: inout ngtcp2_path) -> Bool {
+        let configuration = engine.configuration
+        var params = photon_quic_params(
+            max_streams_bidi: UInt64(configuration.maxStreamsBidirectional),
+            max_streams_uni: UInt64(configuration.maxStreamsUnidirectional),
+            max_data: UInt64(configuration.initialMaxData),
+            max_stream_data_bidi_local: UInt64(configuration.initialMaxStreamDataBidirectionalLocal),
+            max_stream_data_bidi_remote: UInt64(configuration.initialMaxStreamDataBidirectionalRemote),
+            max_stream_data_uni: UInt64(configuration.initialMaxStreamDataUnidirectional),
+            idle_timeout_ns: UInt64(configuration.idleTimeoutMilliseconds) * 1_000_000)
+        var callbacks = Self.callbacks
+        var error: Int32 = 0
+        let made = photon_quic_server_new(context, &header, &path, &callbacks, &params,
+                                          Unmanaged.passUnretained(self).toOpaque(), &error)
+        guard let made else { return false }
+        quic = made
+        conn = photon_quic_conn_get(made)
+        return true
+    }
+
+    func receive(_ bytes: UnsafePointer<UInt8>, count: Int, path: inout ngtcp2_path) {
+        guard let conn else { return }
+        var info = ngtcp2_pkt_info()
+        let rv = photon_conn_read_pkt(conn, &path, &info, bytes, count, photon_quic_now())
+        if rv != 0 {
+            switch rv {
+            case NGTCP2_ERR_DRAINING, NGTCP2_ERR_CLOSING, NGTCP2_ERR_DROP_CONN:
+                terminate(nil)   // the peer closed, or the connection cannot continue
+            case NGTCP2_ERR_CRYPTO:
+                var ccerr = ngtcp2_ccerr()
+                ngtcp2_ccerr_default(&ccerr)
+                ngtcp2_ccerr_set_tls_alert(&ccerr, ngtcp2_conn_get_tls_alert(conn), nil, 0)
+                closeWith(&ccerr)
+            default:
+                var ccerr = ngtcp2_ccerr()
+                ngtcp2_ccerr_default(&ccerr)
+                ngtcp2_ccerr_set_liberr(&ccerr, rv, nil, 0)
+                closeWith(&ccerr)
+            }
+            return
+        }
+        refreshRoutes()
+        flush()
+    }
+
+    func handleExpiry(now: UInt64) {
+        guard let conn else { return }
+        let rv = ngtcp2_conn_handle_expiry(conn, now)
+        if rv == NGTCP2_ERR_IDLE_CLOSE { return terminate(nil) }
+        if rv != 0 {
+            var ccerr = ngtcp2_ccerr()
+            ngtcp2_ccerr_default(&ccerr)
+            ngtcp2_ccerr_set_liberr(&ccerr, rv, nil, 0)
+            return closeWith(&ccerr)
+        }
+        flush()
+    }
+
+    /// Writes every packet ngtcp2 has ready: stream data round-robin, then acknowledgements and
+    /// control frames. Stops when ngtcp2 has nothing more (or congestion control says wait).
+    func flush() {
+        guard let conn else { return }
+        let path = engine.pathStorage
+        var info = ngtcp2_pkt_info()
+        let buffer = engine.sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        let capacity = Int(ngtcp2_conn_get_max_tx_udp_payload_size(conn))
+        var skipped: Set<Int64> = []
+        var packets = 0
+        let now = photon_quic_now()
+        while packets < 256 {
+            let candidate = streams.values.first { !skipped.contains($0.id) && $0.hasDataToWrite }
+            var dataLength: ngtcp2_ssize = -1
+            var written: ngtcp2_ssize = 0
+            ngtcp2_path_storage_zero(path)
+            if let candidate {
+                let (vector, fin) = candidate.nextWrite()
+                var vec = vector
+                let flags = UInt32(fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0)
+                written = photon_conn_writev_stream(conn, &path.pointee.path, &info, buffer, capacity, &dataLength,
+                                                    flags, candidate.id, &vec, vec.len > 0 ? 1 : 0, now)
+                if written < 0 {
+                    switch Int32(written) {
+                    case NGTCP2_ERR_STREAM_DATA_BLOCKED:
+                        candidate.setBlocked()
+                        skipped.insert(candidate.id)
+                        continue
+                    case NGTCP2_ERR_STREAM_SHUT_WR, NGTCP2_ERR_STREAM_NOT_FOUND:
+                        candidate.writeEnded()
+                        skipped.insert(candidate.id)
+                        continue
+                    default:
+                        return failWrite(Int32(written))
+                    }
+                }
+                if dataLength >= 0 {
+                    candidate.didWrite(Int(dataLength), finIncluded: fin && Int(dataLength) == vec.len)
+                } else {
+                    skipped.insert(candidate.id)   // connection-level flow control: try others
+                }
+            } else {
+                written = photon_conn_writev_stream(conn, &path.pointee.path, &info, buffer, capacity, &dataLength,
+                                                    0, -1, nil, 0, now)
+                if written < 0 { return failWrite(Int32(written)) }
+            }
+            if written == 0 {
+                if candidate != nil { skipped.insert(candidate!.id); if skipped.count < streams.count { continue } }
+                break
+            }
+            engine.send(Int(written), path: path.pointee.path)
+            packets += 1
+        }
+        ngtcp2_conn_update_pkt_tx_time(conn, now)
+        expiry = ngtcp2_conn_get_expiry(conn)
+    }
+
+    private func failWrite(_ rv: Int32) {
+        var ccerr = ngtcp2_ccerr()
+        ngtcp2_ccerr_default(&ccerr)
+        ngtcp2_ccerr_set_liberr(&ccerr, rv, nil, 0)
+        closeWith(&ccerr)
+    }
+
+    /// Sends CONNECTION_CLOSE with an application error code and ends the connection.
+    func closeNow(applicationError: UInt64) {
+        guard conn != nil else { return }
+        var ccerr = ngtcp2_ccerr()
+        ngtcp2_ccerr_default(&ccerr)
+        ngtcp2_ccerr_set_application_error(&ccerr, applicationError, nil, 0)
+        closeWith(&ccerr)
+    }
+
+    private func closeWith(_ ccerr: inout ngtcp2_ccerr) {
+        guard let conn else { return }
+        if ngtcp2_conn_in_closing_period(conn) == 0 && ngtcp2_conn_in_draining_period(conn) == 0 {
+            let path = engine.pathStorage
+            ngtcp2_path_storage_zero(path)
+            var info = ngtcp2_pkt_info()
+            let written = photon_conn_write_connection_close(
+                conn, &path.pointee.path, &info, engine.sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                Int(ngtcp2_conn_get_max_tx_udp_payload_size(conn)), &ccerr, photon_quic_now())
+            if written > 0 { engine.send(Int(written), path: path.pointee.path) }
+        }
+        terminate(TransportError.connectionReset)
+    }
+
+    /// Ends the connection: fails its streams, ends ``inboundStreams``, drops its routes. Not
+    /// called from inside an ngtcp2 callback.
+    func terminate(_ failure: TransportError?) {
+        guard conn != nil else { return }
+        conn = nil
+        shared.withLock { $0.closed = true }
+        for stream in streams.values { stream.connectionEnded(failure ?? .closed) }
+        streams.removeAll()
+        inbound.finish()
+        engine.remove(self)
+        if let quic { photon_quic_conn_free(quic) }
+        quic = nil
+    }
+
+    /// Routes this connection's current source connection IDs to it (they change as ngtcp2
+    /// issues and retires them).
+    func refreshRoutes() {
+        guard let conn else { return }
+        let count = ngtcp2_conn_get_scid(conn, nil)
+        var cids = [ngtcp2_cid](repeating: ngtcp2_cid(), count: count)
+        _ = ngtcp2_conn_get_scid(conn, &cids)
+        var current = cids.map(QUICConnectionID.init)
+        if let originalRoute { current.append(originalRoute) }
+        for id in routeIDs where !current.contains(id) { engine.removeRoute(id) }
+        for id in current where !routeIDs.contains(id) { engine.addRoute(id, to: self) }
+        routeIDs = current
+    }
+
+    // MARK: Callback targets (engine thread, inside ngtcp2 calls)
+
+    func handshakeCompleted() {
+        guard let quic else { return }
+        var data: UnsafePointer<UInt8>?
+        var length: UInt32 = 0
+        photon_quic_conn_alpn(quic, &data, &length)
+        let alpn = data.map { String(decoding: UnsafeBufferPointer(start: $0, count: Int(length)), as: UTF8.self) }
+        shared.withLock { $0.alpn = alpn; $0.handedOver = true }
+        if !engine.acceptQueue.trySend(self) {
+            // Over the accept limit or the listener closed: close it once the call returns.
+            engine.perform { [self] in closeNow(applicationError: engine.closeApplicationError) }
+        }
+    }
+
+    func streamOpened(_ id: Int64) {
+        let stream = QUICStreamTransport(connection: self, id: id)
+        streams[id] = stream
+        if !inbound.trySend(stream) {
+            streams[id] = nil
+            if let conn { ngtcp2_conn_shutdown_stream(conn, 0, id, engine.configuration.rejectedStreamErrorCode) }
+        }
+    }
+
+    // MARK: ngtcp2 callbacks
+
+    static func from(_ userData: UnsafeMutableRawPointer?) -> QUICConnection {
+        Unmanaged<QUICConnection>.fromOpaque(userData!).takeUnretainedValue()
+    }
+
+    static let callbacks: ngtcp2_callbacks = {
+        var callbacks = ngtcp2_callbacks()
+        callbacks.handshake_completed = { _, userData in
+            QUICConnection.from(userData).handshakeCompleted()
+            return 0
+        }
+        callbacks.stream_open = { _, streamID, userData in
+            QUICConnection.from(userData).streamOpened(streamID)
+            return 0
+        }
+        callbacks.recv_stream_data = { _, flags, streamID, _, data, length, userData, _ in
+            let connection = QUICConnection.from(userData)
+            let fin = flags & UInt32(NGTCP2_STREAM_DATA_FLAG_FIN) != 0
+            connection.streams[streamID]?.received(data, count: length, fin: fin)
+            return 0
+        }
+        callbacks.acked_stream_data_offset = { _, streamID, offset, length, userData, _ in
+            QUICConnection.from(userData).streams[streamID]?.acknowledged(through: offset + length)
+            return 0
+        }
+        callbacks.stream_close = { _, flags, streamID, code, userData, _ in
+            let connection = QUICConnection.from(userData)
+            let hasCode = flags & UInt32(NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0
+            connection.streams.removeValue(forKey: streamID)?.closedByTransport(applicationError: hasCode ? code : nil)
+            return 0
+        }
+        callbacks.stream_reset = { _, streamID, _, code, userData, _ in
+            QUICConnection.from(userData).streams[streamID]?.peerReset(code)
+            return 0
+        }
+        callbacks.stream_stop_sending = { _, streamID, code, userData, _ in
+            QUICConnection.from(userData).streams[streamID]?.peerStopSending(code)
+            return 0
+        }
+        callbacks.extend_max_stream_data = { _, streamID, _, userData, _ in
+            QUICConnection.from(userData).streams[streamID]?.unblock()
+            return 0
+        }
+        callbacks.remove_connection_id = { _, _, _ in 0 }   // routes are refreshed after each read
+        return callbacks
+    }()
+}
+#endif

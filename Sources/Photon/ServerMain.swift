@@ -448,16 +448,12 @@ enum ServerMain {
         guard let tls = settings.tls, let identity else { return listeners }
         #if !canImport(Network)
         #if OpenSSL
-        // Linux (#0159): TLS over the system OpenSSL on the epoll transport; ALPN picks h2 or
-        // http/1.1 as on macOS. No HTTP/3 yet (#0162).
+        // Linux (#0159): TLS over OpenSSL on the epoll transport; ALPN picks h2 or http/1.1 as
+        // on macOS. HTTP/3 (below) runs on ngtcp2 over OpenSSL 3.5 (#0162).
         listeners.append(ServerListener.byteStream(name: "https") { bind in
             try TLSSocketListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
                                   tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
         }.restartable(address: at(tls.port), identity: "https"))
-        if settings.http3 != nil {
-            throw ConfigFileError(key: "http3", "\"http3\" is not available on Linux yet (M19 #0162); remove it")
-        }
-        return listeners
         #else
         // Unreachable: loadIdentity already failed (TLSIdentityError.unavailable).
         _ = (tls, identity)
@@ -468,6 +464,7 @@ enum ServerMain {
             try TCPListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
                             tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
         }.restartable(address: at(tls.port), identity: "https"))
+        #endif
 
         if let http3 = settings.http3 {
             #if HTTP3
@@ -490,7 +487,6 @@ enum ServerMain {
             #endif
         }
         return listeners
-        #endif
     }
 
     /// The configured ports, for error messages: `8080`, or `8080, https 8443, h3 8443`.

@@ -2,6 +2,7 @@ module CNGTCP2 {
     header "ngtcp2/ngtcp2.h"
     header "ngtcp2/ngtcp2_crypto.h"
     header "ngtcp2/ngtcp2_crypto_ossl.h"
+    header "photon_quic.h"
     link "ssl"
     link "crypto"
     export *
