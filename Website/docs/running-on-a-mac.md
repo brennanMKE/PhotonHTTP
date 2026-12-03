@@ -21,6 +21,20 @@ again to update. Uninstall with `sudo rm /usr/local/bin/photon`.
 
 Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org).
 
+### Homebrew
+
+The repository is also a Homebrew tap. The formula builds the `main` branch from source, so it
+needs Xcode 27 or later, and installs `photon` into Homebrew's own `bin` without `sudo`:
+
+```bash
+brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon
+```
+
+Update with `brew upgrade --fetch-HEAD photon`; uninstall with `brew uninstall photon`. If you
+used the install script before, remove its copy (`sudo rm /usr/local/bin/photon`) so that only
+one `photon` is on your `PATH`.
+
 ### Build by hand
 
 ```bash

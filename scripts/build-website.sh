@@ -109,6 +109,20 @@ export PATH="$HOME/.local/bin:$PATH"     # for --prefix ~/.local
 **Uninstall** by deleting the binary: `sudo rm /usr/local/bin/photon` (or `DIR/bin/photon` with
 `--prefix`). It has no other files and no dependencies outside the system.
 
+### Homebrew
+
+The repository is also a Homebrew tap. The formula builds the `main` branch from source, so it
+needs Xcode 27 or later, and installs `photon` into Homebrew's own `bin` without `sudo`:
+
+```bash
+brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon
+```
+
+Update with `brew upgrade --fetch-HEAD photon`; uninstall with `brew uninstall photon`. If you
+used the install script before, remove its copy (`sudo rm /usr/local/bin/photon`) so that only
+one `photon` is on your `PATH`.
+
 ## Serve a folder
 
 `photon serve` serves a directory as a static website: the current directory unless you name
@@ -635,6 +649,9 @@ llms = ["# PhotonHTTP", "", f"> {SUMMARY}", "",
         "- Install (builds from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): "
         "`curl -fsSL https://photon-http.sstools.co/install.sh | bash` "
         "(options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).",
+        "- Install with Homebrew instead (builds from source, needs Xcode 27 or later): "
+        "`brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP && "
+        "brew install --HEAD brennanMKE/photonhttp/photon`.",
         "- Serve a folder as a static website: `photon serve [DIR] [--port PORT] [--host HOST]` "
         "(defaults: current directory, port 8080, host 127.0.0.1; prints `listening 127.0.0.1:8080`).",
         "- Everything else (TLS, HTTP/2, HTTP/3, compression, logs, virtual hosts, auth, reverse proxy) "

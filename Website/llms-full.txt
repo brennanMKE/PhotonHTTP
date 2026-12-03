@@ -66,6 +66,20 @@ export PATH="$HOME/.local/bin:$PATH"     # for --prefix ~/.local
 **Uninstall** by deleting the binary: `sudo rm /usr/local/bin/photon` (or `DIR/bin/photon` with
 `--prefix`). It has no other files and no dependencies outside the system.
 
+### Homebrew
+
+The repository is also a Homebrew tap. The formula builds the `main` branch from source, so it
+needs Xcode 27 or later, and installs `photon` into Homebrew's own `bin` without `sudo`:
+
+```bash
+brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon
+```
+
+Update with `brew upgrade --fetch-HEAD photon`; uninstall with `brew uninstall photon`. If you
+used the install script before, remove its copy (`sudo rm /usr/local/bin/photon`) so that only
+one `photon` is on your `PATH`.
+
 ## Serve a folder
 
 `photon serve` serves a directory as a static website: the current directory unless you name
@@ -150,8 +164,9 @@ requests. `photon check` validates a config, and `photon reload`, `photon status
 
 PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server for **macOS 15 or later**, written in
 Swift 6 with strict concurrency and **no package dependencies**. It uses Darwin (POSIX sockets,
-kqueue, `sendfile(2)`, zlib, libcompression) and Network.framework (TLS, QUIC). It is not built
-or tested on Linux.
+kqueue, `sendfile(2)`, zlib, libcompression) and Network.framework (TLS, QUIC). On Linux it
+builds with epoll in place of kqueue and the system OpenSSL for TLS, and serves HTTP/1.1 and
+HTTP/2; HTTP/3 there is M19 work ([Running on Linux](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/guide/linux.md)).
 
 It comes in two forms:
 
@@ -311,6 +326,20 @@ From a checkout, `scripts/install.sh` builds and installs that checkout. Run the
 again to update. Uninstall with `sudo rm /usr/local/bin/photon`.
 
 Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org).
+
+### Homebrew
+
+The repository is also a Homebrew tap. The formula builds the `main` branch from source, so it
+needs Xcode 27 or later, and installs `photon` into Homebrew's own `bin` without `sudo`:
+
+```bash
+brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon
+```
+
+Update with `brew upgrade --fetch-HEAD photon`; uninstall with `brew uninstall photon`. If you
+used the install script before, remove its copy (`sudo rm /usr/local/bin/photon`) so that only
+one `photon` is on your `PATH`.
 
 ### Build by hand
 

@@ -98,6 +98,14 @@ writable: the installer says so and asks for your password. It never edits your 
 <pre><code class="language-bash">export PATH="$HOME/.local/bin:$PATH"     # for --prefix ~/.local</code></pre>
 <p><strong>Uninstall</strong> by deleting the binary: <code>sudo rm /usr/local/bin/photon</code> (or <code>DIR/bin/photon</code> with
 <code>--prefix</code>). It has no other files and no dependencies outside the system.</p>
+<h3 id="homebrew"><a class="anchor" href="#homebrew" aria-hidden="true">#</a>Homebrew</h3>
+<p>The repository is also a Homebrew tap. The formula builds the <code>main</code> branch from source, so it
+needs Xcode 27 or later, and installs <code>photon</code> into Homebrew's own <code>bin</code> without <code>sudo</code>:</p>
+<pre><code class="language-bash">brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon</code></pre>
+<p>Update with <code>brew upgrade --fetch-HEAD photon</code>; uninstall with <code>brew uninstall photon</code>. If you
+used the install script before, remove its copy (<code>sudo rm /usr/local/bin/photon</code>) so that only
+one <code>photon</code> is on your <code>PATH</code>.</p>
 <h2 id="serve-a-folder"><a class="anchor" href="#serve-a-folder" aria-hidden="true">#</a>Serve a folder</h2>
 <p><code>photon serve</code> serves a directory as a static website: the current directory unless you name
 one. <code>/</code> and every directory serve their <code>index.html</code>.</p>
