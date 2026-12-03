@@ -31,10 +31,11 @@ struct Library {
 
 var libraries: [Library] = [
     // Mainline
-    // Portable core: no async, Foundation or libc, so it also builds for Embedded Swift.
-    // HTTPCore and HTTP1 re-export it.
+    // Portable core: no async, Foundation or libc, so it also builds for Embedded Swift
+    // (scripts/check-embedded.sh). HTTPCore and HTTP1 re-export it.
     Library("HTTPWire"),
     Library("HTTP1Wire", dependencies: ["HTTPWire"]),
+    Library("MCUServer", dependencies: ["HTTPWire", "HTTP1Wire"]),
     Library("HTTPCore", dependencies: ["HTTPWire"]),
     Library("HTTP1", dependencies: ["HTTPCore", "HTTP1Wire"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),

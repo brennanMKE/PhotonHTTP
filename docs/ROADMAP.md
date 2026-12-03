@@ -58,8 +58,9 @@ This plan: rewrite first with old bugs as tests; spike QUIC first with a go/no-g
 ```
 Sources/
   HTTPWire/          ByteBuffer, HTTPFields, methods, statuses. No async, Foundation or libc: also builds
-                     for Embedded Swift. Re-exported by HTTPCore
+                     for Embedded Swift (scripts/check-embedded.sh). Re-exported by HTTPCore
   HTTP1Wire/         parser, chunked decoder, connection state machine; same rules. Re-exported by HTTP1
+  MCUServer/         optional: single-threaded HTTP/1.1 server for microcontrollers (docs/guide/mcu.md)
   HTTPCore/          no Network import. Request/response types, HTTPHandler,
                      HTTPMiddleware, transport protocols, limits, BoundedAsyncQueue, date cache,
                      pseudo-header validation (shared by h2/h3)
