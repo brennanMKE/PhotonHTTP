@@ -18,6 +18,7 @@ dependencies beyond the package.
 | `M19-linux-h3.md` | HTTP/3 on Linux (#0163): new-connection rate and 1 MB downloads on a Raspberry Pi 5 with an aioquic client, server and client CPU (#0162 baseline) |
 | `compare-servers*.md` | `scripts/bench-compare.sh` runs against nginx, Apache, Caddy, lighttpd, h2o (and the legacy server, before #0086); `-staticfiles` is the run with StaticFiles (#0084) serving from disk |
 | `compare-vapor.md` | `scripts/bench-vapor.sh`: Photon against Vapor 4 and Vapor 5 (apps in `Benchmarks/vapor4`, `Benchmarks/vapor5`, separate packages) for in-memory hello, static file and 4 KiB POST echo |
+| `compare-platforms.md` | `scripts/bench-servers.sh` + `scripts/bench-servers-report.py`: Photon, Vapor 4, Vapor 5, nginx and Apache serving the same files on the Mac mini, the Raspberry Pi 5 and the DigitalOcean droplet (raw medians in `compare-platforms/`) |
 | `M<N>-<name>.md` | One file per milestone: what changed, results, comparison with the previous record |
 
 ## The rule: a regression over 10% blocks the milestone

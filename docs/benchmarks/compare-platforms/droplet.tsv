@@ -1,0 +1,31 @@
+# machine	x86_64 | DO-Regular | 1 cores | 0.4 GB | Ubuntu 24.04.5 LTS
+# versions	nginx 1.24.0 (Ubuntu) | apache 2.4.58 | oha 1.17.0
+# load_before	0.34, 0.16, 0.06
+# run	10s x 3
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs
+photon	small	keepalive	16	36976	0.410	0.876	1.430	13	16	29.1	1
+vapor4	small	keepalive	16	2321	6.576	12.065	13.569	3	16	30.6	1
+vapor5	small	keepalive	16	4212	3.744	5.970	6.879	6	16	32.2	1
+nginx	small	keepalive	16	30151	0.490	1.077	1.322	2	16	10.7	2
+apache	small	keepalive	16	12464	1.196	3.297	4.636	1	16	22.0	5
+photon	small	keepalive	64	33559	1.765	3.827	5.054	3	62	31.5	1
+vapor4	small	keepalive	64	2625	23.343	39.270	42.390	18	64	31.9	1
+vapor5	small	keepalive	64	4226	14.472	28.918	32.161	4	64	34.5	1
+nginx	small	keepalive	64	29442	2.033	3.961	4.850	3	64	10.7	2
+apache	small	keepalive	64	12810	4.630	9.911	12.768	5	71	25.2	5
+photon	page	keepalive	16	33729	0.453	0.982	1.269	10	16	27.5	1
+vapor4	page	keepalive	16	2280	6.775	11.787	13.653	9	16	26.8	1
+vapor5	page	keepalive	16	4150	3.770	6.791	7.946	9	16	29.5	1
+nginx	page	keepalive	16	27872	0.537	1.126	1.691	12	16	10.3	2
+apache	page	keepalive	16	15501	0.946	2.175	2.872	12	16	25.4	5
+photon	large	keepalive	16	18308	0.823	1.642	2.285	9	12	27.5	1
+vapor4	large	keepalive	16	2031	7.579	13.182	15.248	11	16	26.9	1
+vapor5	large	keepalive	16	3350	4.724	7.186	8.635	13	16	30.1	1
+nginx	large	keepalive	16	16545	1.111	1.749	2.350	2	11	10.3	2
+apache	large	keepalive	16	10519	1.458	2.880	3.686	15	14	25.7	5
+photon	page	close	16	7202	2.190	3.441	4.008	7	11	27.5	1
+vapor4	page	close	16	2042	7.673	13.174	15.560	3	16	27.1	1
+vapor5	page	close	16	2295	6.838	11.766	13.968	13	16	30.1	1
+nginx	page	close	16	11630	1.291	2.224	2.642	10	16	10.3	2
+apache	page	close	16	6174	2.587	4.429	5.577	5	16	26.8	5
+# load_after	2.75, 2.54, 1.73
