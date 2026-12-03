@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 public import HTTPCore
 
 /// `QUICListener` is the production multiplexed listener for `HTTPServer.Server` (#0089).
@@ -17,3 +18,4 @@ extension QUICListener: MultiplexedTransportListener {
         await connection.close(applicationError: configuration.closeApplicationError)
     }
 }
+#endif

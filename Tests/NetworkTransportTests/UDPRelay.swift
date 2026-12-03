@@ -1,4 +1,11 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Synchronization
 
 /// A loopback UDP relay for observing a QUIC connection from outside (#0104, spike Q6): the
@@ -130,3 +137,4 @@ final class UDPRelay: Sendable {
         case socket(Int32)
     }
 }
+#endif

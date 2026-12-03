@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTP1
 import HTTPCore
@@ -452,3 +453,4 @@ final class RestartClient: Sendable {
         if let transport { await transport.close(.normal) }
     }
 }
+#endif

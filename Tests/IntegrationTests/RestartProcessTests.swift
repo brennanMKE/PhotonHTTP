@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPCore
 import HTTPTestSupport
@@ -200,3 +201,4 @@ import Testing
         #expect(try await server.waitForExit(timeout: .seconds(10)) == 0, "\(server.stderr)")
     }
 }
+#endif

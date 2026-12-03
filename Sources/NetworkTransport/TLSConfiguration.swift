@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 public import HTTPCore
 import Dispatch
 import Foundation
@@ -229,3 +230,4 @@ func certificateChain(of trust: sec_trust_t) -> [[UInt8]] {
     guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate] else { return [] }
     return chain.map { [UInt8](SecCertificateCopyData($0) as Data) }
 }
+#endif

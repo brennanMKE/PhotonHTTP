@@ -1,3 +1,4 @@
+#if canImport(Network) // launches sws-bench, which needs Network.framework (Linux port: M19 #0156)
 import Foundation
 import HTTPTestSupport
 import Testing
@@ -152,3 +153,4 @@ import Testing
         return String(output.stdout.prefix(64))
     }
 }
+#endif

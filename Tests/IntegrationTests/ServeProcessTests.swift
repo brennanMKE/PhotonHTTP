@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPCore
 import HTTPTestSupport
@@ -104,11 +105,5 @@ extension ChildProcess {
         try ChildProcess(executable: executable(), arguments: arguments)
     }
 
-    /// The port from the child's `listening 127.0.0.1:PORT` line.
-    func listeningPort(timeout: Duration = .seconds(10)) async throws -> UInt16 {
-        try await waitForLine(timeout: timeout) { line in
-            guard line.hasPrefix("listening "), let colon = line.lastIndex(of: ":") else { return nil }
-            return UInt16(line[line.index(after: colon)...])
-        }
-    }
 }
+#endif

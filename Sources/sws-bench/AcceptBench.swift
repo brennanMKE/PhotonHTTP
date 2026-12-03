@@ -1,4 +1,10 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 import HTTP1
 import HTTPCore
@@ -164,7 +170,7 @@ protocol AcceptTimed {
 extension TCPTransport: AcceptTimed {}
 extension BSDSocketTransport: AcceptTimed {}
 
-@inline(__always) func uptimeNanoseconds() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+@inline(__always) func uptimeNanoseconds() -> UInt64 { Libc.uptimeNanoseconds() }
 
 // MARK: - Timeline
 
@@ -328,25 +334,27 @@ enum ClientPool {
     }
 
     static func oneConnection(port: UInt16, request: [UInt8], buffer: inout [UInt8], recorder: TimelineRecorder?) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        let fd = socket(AF_INET, BSDSocketTransport.streamType, 0)
         guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
+        defer { Libc.close(fd) }
         var one: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        var linger = Darwin.linger(l_onoff: 1, l_linger: 0)
-        setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout<Darwin.linger>.size))
+        var linger = Libc.linger(seconds: 0)
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout.size(ofValue: linger)))
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var address = sockaddr_in()
+        #if canImport(Darwin)
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = port.bigEndian
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
         let connectStart = uptimeNanoseconds()
         let connected = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Libc.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard connected == 0 else { return false }

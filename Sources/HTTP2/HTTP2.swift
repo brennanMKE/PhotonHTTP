@@ -3,6 +3,10 @@ import HPACK
 import Synchronization
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// HTTP/2 (RFC 9113) as a ``ConnectionProtocol``: TLS connections that negotiated ALPN `h2`,

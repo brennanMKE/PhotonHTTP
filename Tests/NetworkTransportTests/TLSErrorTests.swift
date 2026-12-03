@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import HTTPCore
 import HTTPTestSupport
 @testable import NetworkTransport
@@ -90,3 +91,4 @@ import Testing
                 == "minimum TLS version TLSv1.3 is above the maximum TLSv1.2")
     }
 }
+#endif

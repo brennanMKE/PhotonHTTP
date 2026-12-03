@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import HTTPCore
 import HTTPServer
 import HTTPTestSupport
@@ -432,3 +433,4 @@ final class GatedListener: TransportListener {
         }
     }
 }
+#endif

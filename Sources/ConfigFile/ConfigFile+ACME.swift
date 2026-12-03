@@ -1,7 +1,9 @@
 #if canImport(Darwin)
 import Darwin
 #endif
+#if canImport(ACME) // M18 ACME client: Apple platforms only until M19 #0159
 public import ACME
+#endif
 import Foundation
 public import HTTPCore
 
@@ -60,6 +62,7 @@ extension ServerSettings {
 
         public init() {}
 
+        #if canImport(ACME)
         /// The directory URL ``directory`` names.
         public var directoryURL: ACMEDirectoryURL {
             switch directory {
@@ -68,6 +71,7 @@ extension ServerSettings {
             default: ACMEDirectoryURL(directory)
             }
         }
+        #endif
     }
 
     /// The names the ACME certificate covers: `tls.acme.domains`, else every name in
@@ -120,6 +124,7 @@ extension ServerSettings {
         }
     }
 
+    #if canImport(ACME)
     /// The certificate manager's configuration for `tls.acme`, reading `hmacKeyEnv` from
     /// `environment`. `nil` without `tls.acme`.
     public func acmeConfiguration(environment: [String: String]) throws(ConfigFileError) -> ACMECertificateManager.Configuration? {
@@ -180,6 +185,7 @@ extension ServerSettings {
         ComposedMiddleware(outer: ACMEChallengeMiddleware(store: challenges),
                            inner: OptionalMiddleware(tls?.acme?.redirectHTTP.map { HTTPSRedirect(port: $0) }))
     }
+    #endif
 }
 
 extension Parser {
@@ -283,9 +289,11 @@ extension Parser {
             case "hmacKey":
                 if object["hmacKeyEnv"] != nil { throw fail(key, "must have \"hmacKey\" or \"hmacKeyEnv\", not both") }
                 let text = try string(element, path)
+                #if canImport(ACME)
                 guard ACMEExternalAccountBinding(keyID: "k", base64URLMacKey: text) != nil else {
                     throw fail(path, "must be the base64url HMAC key the CA shows")
                 }
+                #endif
                 hmacKey = .literal(text)
             case "hmacKeyEnv":
                 let text = try string(element, path)

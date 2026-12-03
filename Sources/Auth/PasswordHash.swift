@@ -1,4 +1,6 @@
+#if canImport(CommonCrypto)
 import CommonCrypto
+#endif
 
 /// A salted PBKDF2-HMAC-SHA256 password hash (RFC 8018), the only form passwords are stored in.
 ///
@@ -9,7 +11,8 @@ import CommonCrypto
 /// ```
 ///
 /// Make one with `sws-bench hash-password` (or ``make(password:iterations:salt:)``).
-/// Derivation uses CommonCrypto (`CCKeyDerivationPBKDF`), a system library: no keychain.
+/// Derivation uses CommonCrypto (`CCKeyDerivationPBKDF`), a system library, on Apple platforms
+/// and ``PortableSHA256/pbkdf2(password:salt:iterations:into:)`` elsewhere: no keychain.
 public struct PasswordHash: Sendable, Equatable, CustomStringConvertible {
     /// PBKDF2 iterations. Default for new hashes: 600,000 (OWASP 2023 for PBKDF2-HMAC-SHA256).
     public let iterations: Int
@@ -79,6 +82,7 @@ public struct PasswordHash: Sendable, Equatable, CustomStringConvertible {
             withUnsafeBytes(of: zero) { derive(password: UnsafeRawBufferPointer(start: $0.baseAddress, count: 0), salt: salt, iterations: iterations, into: output) }
             return
         }
+        #if canImport(CommonCrypto)
         let status = salt.withUnsafeBufferPointer { salt in
             CCKeyDerivationPBKDF(
                 CCPBKDFAlgorithm(kCCPBKDF2),
@@ -88,5 +92,8 @@ public struct PasswordHash: Sendable, Equatable, CustomStringConvertible {
                 output.baseAddress!.assumingMemoryBound(to: UInt8.self), output.count)
         }
         precondition(status == kCCSuccess, "CCKeyDerivationPBKDF failed: \(status)")
+        #else
+        salt.withUnsafeBytes { PortableSHA256.pbkdf2(password: UnsafeRawBufferPointer(start: base, count: password.count), salt: $0, iterations: iterations, into: output) }
+        #endif
     }
 }

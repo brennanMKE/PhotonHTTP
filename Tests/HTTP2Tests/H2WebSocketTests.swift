@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import HPACK
 @testable import HTTP2
 import HTTPCore
@@ -590,3 +591,4 @@ struct H2WebSocketTests {
         #expect(record.snapshot.closeCodes == [.normalClosure])
     }
 }
+#endif

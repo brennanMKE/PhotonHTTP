@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 public import HTTPCore
 import Dispatch
 import Network
@@ -423,3 +424,4 @@ extension TCPListener {
         func set(_ id: ObjectIdentifier) { storage.withLock { $0 = id } }
     }
 }
+#endif

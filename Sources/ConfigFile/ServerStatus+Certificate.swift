@@ -1,4 +1,6 @@
+#if canImport(ACME) // M18 ACME client: Apple platforms only until M19 #0159
 public import ACME
+#endif
 public import Foundation
 
 extension ServerStatus {
@@ -24,6 +26,7 @@ extension ServerStatus {
         public var lastErrorAt: Date?
         public var consecutiveFailures: Int
 
+        #if canImport(ACME)
         public init(_ status: ACMECertificateStatus) {
             names = status.names
             directory = status.directory
@@ -44,10 +47,11 @@ extension ServerStatus {
             lastErrorAt = status.lastErrorAt
             consecutiveFailures = status.consecutiveFailures
         }
+        #endif
 
         /// `photon cert status`: one `label: value` line each.
         public var lines: [String] {
-            func format(_ date: Date) -> String { ACMECertificateManager.format(date) }
+            func format(_ date: Date) -> String { Self.format(date) }
             var lines = ["names: \(names.joined(separator: ", "))"]
             if isPlaceholder {
                 lines.append("certificate: none yet; HTTPS serves a self-signed placeholder")
@@ -77,14 +81,23 @@ extension ServerStatus {
         }
 
         /// One line for `photon status`.
+        /// `2027-03-02T12:00:00Z` (as `ACMECertificateManager.format`; here so the status file
+        /// also reads on platforms without the ACME target).
+        static func format(_ date: Date) -> String {
+            if date == .distantFuture { return "never" }
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.string(from: date)
+        }
+
         public var summary: String {
             if isPlaceholder {
                 return "\(names.joined(separator: ",")): no certificate yet (self-signed placeholder)"
                     + (lastError.map { "; last error: \($0)" } ?? "")
             }
             var text = "\(certificateNames.joined(separator: ",")) from \(issuer ?? "?")"
-            if let notAfter { text += ", expires \(ACMECertificateManager.format(notAfter))" }
-            if let nextRenewal { text += ", next renewal \(ACMECertificateManager.format(nextRenewal))" }
+            if let notAfter { text += ", expires \(Self.format(notAfter))" }
+            if let nextRenewal { text += ", next renewal \(Self.format(nextRenewal))" }
             if let lastError { text += "; last error: \(lastError)" }
             return text
         }

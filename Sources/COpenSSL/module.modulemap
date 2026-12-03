@@ -1,0 +1,7 @@
+// The system OpenSSL 3 on Linux (M19 #0159): libssl and libcrypto from `libssl-dev`.
+module COpenSSL [system] {
+    header "shim.h"
+    link "ssl"
+    link "crypto"
+    export *
+}

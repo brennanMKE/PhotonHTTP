@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 public import HTTPCore
 import Dispatch
 import Foundation
@@ -526,3 +527,4 @@ extension TCPTransport {
         }
     }
 }
+#endif

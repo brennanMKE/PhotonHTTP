@@ -178,8 +178,11 @@ public struct ServerSettings: Sendable, Equatable {
         /// PKCS#12 identity file (certificate and private key), relative to
         /// ``ServerSettings/baseDirectory``. Loaded in memory only; never added to a keychain.
         public var identity: String
-        /// The identity's password.
+        /// The identity's password (for a PEM ``key``: the key's passphrase, empty if none).
         public var password: Password
+        /// A PEM private key file (#0159, Linux): ``identity`` is then the PEM certificate chain,
+        /// leaf first (certbot's `privkey.pem` and `fullchain.pem`).
+        public var key: String?
         /// TCP port of the TLS listener. Default 8443; 0 picks a free one.
         public var port: UInt16 = 8443
         /// A certificate from an ACME CA instead of ``identity`` (#0152); ``identity`` and
@@ -281,6 +284,12 @@ public struct ServerSettings: Sendable, Equatable {
         return Self.resolve(tls.identity, against: baseDirectory)
     }
 
+    /// ``TLSSettings/key`` resolved against ``baseDirectory``, when set.
+    public var resolvedKeyPath: String? {
+        guard let tls, tls.acme == nil, let key = tls.key else { return nil }
+        return Self.resolve(key, against: baseDirectory)
+    }
+
     /// The TLS identity's password, reading `environment` for `passwordEnv`. Throws when the
     /// variable is not set.
     public func tlsPassword(environment: [String: String]) throws(ConfigFileError) -> String? {
@@ -315,6 +324,7 @@ public struct ServerSettings: Sendable, Equatable {
     public var reloadInputs: [String] {
         var paths: [String] = []
         if let identity = resolvedIdentityPath { paths.append(identity) }
+        if let key = resolvedKeyPath { paths.append(key) }
         for area in auth {
             if let file = area.basicFile { paths.append(Self.resolve(file, against: baseDirectory)) }
         }

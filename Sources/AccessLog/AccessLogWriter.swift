@@ -1,23 +1,40 @@
 import HTTPCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+#if canImport(os)
 import os
+#endif
 
 /// The open destination of a running writer.
 enum AccessLogSink {
     case descriptor(Int32, closeWhenDone: Bool)
+    #if canImport(os)
     case logger(Logger)
+    #endif
     case discard
     case handler(@Sendable (ByteBuffer) -> Void)
 
     static func open(_ destination: AccessLogDestination) throws -> AccessLogSink {
         switch destination {
         case .file(let path):
-            let fd = path.withCString { Darwin.open($0, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, mode_t(0o644)) }
+            let fd = path.withCString { Libc.open($0, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, mode_t(0o644)) }
             guard fd >= 0 else { throw AccessLogError(path: path, errno: errno) }
             return .descriptor(fd, closeWhenDone: true)
         case .standardOutput: return .descriptor(STDOUT_FILENO, closeWhenDone: false)
         case .standardError: return .descriptor(STDERR_FILENO, closeWhenDone: false)
-        case .osLog(let subsystem, let category): return .logger(Logger(subsystem: subsystem, category: category))
+        case .osLog(let subsystem, let category):
+            #if canImport(os)
+            return .logger(Logger(subsystem: subsystem, category: category))
+            #else
+            // No unified log off Apple platforms: write to stderr (journald captures it).
+            _ = (subsystem, category)
+            return .descriptor(STDERR_FILENO, closeWhenDone: false)
+            #endif
         case .discard: return .discard
         case .handler(let handler): return .handler(handler)
         }
@@ -30,7 +47,7 @@ enum AccessLogSink {
             return batch.withUnsafeReadableBytes { raw in
                 var offset = 0
                 while offset < raw.count {
-                    let written = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    let written = Libc.write(fd, raw.baseAddress! + offset, raw.count - offset)
                     if written < 0 {
                         if errno == EINTR { continue }
                         return false
@@ -39,6 +56,7 @@ enum AccessLogSink {
                 }
                 return true
             }
+        #if canImport(os)
         case .logger(let logger):
             batch.withReadableSpan { span in
                 var start = 0
@@ -49,6 +67,7 @@ enum AccessLogSink {
                 }
             }
             return true
+        #endif
         case .discard:
             return true
         case .handler(let handler):
@@ -58,7 +77,7 @@ enum AccessLogSink {
     }
 
     func close() {
-        if case .descriptor(let fd, true) = self { _ = Darwin.close(fd) }
+        if case .descriptor(let fd, true) = self { _ = Libc.close(fd) }
     }
 }
 

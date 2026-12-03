@@ -1,5 +1,11 @@
 // IP addresses and CIDR ranges for `trustedProxies` (#0121).
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// An IPv4 or IPv6 address range: `10.0.0.0/8`, `192.168.1.10`, `::1`, `fd00::/8`. IPv4 is
 /// kept as an IPv4-mapped IPv6 address, so `::ffff:10.1.2.3` matches `10.0.0.0/8` too.

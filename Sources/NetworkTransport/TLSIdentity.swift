@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework transports: Apple platforms only (Linux uses BSDSocket*, #0154)
 import Dispatch
 import Foundation
 public import Security
@@ -169,3 +170,4 @@ public enum TLSIdentityError: Error, Sendable, Hashable, CustomStringConvertible
         }
     }
 }
+#endif

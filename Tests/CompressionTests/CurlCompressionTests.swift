@@ -53,7 +53,7 @@ struct CurlCompressionTests {
         return (output.status, head.lowercased(), body)
     }
 
-    @Test func curlCompressedGetsGzipAndTheFile() async throws {
+    @Test(.enabled(if: ContentCoding.brotli.isAvailable, "uses Brotli: Apple libcompression only")) func curlCompressedGetsGzipAndTheFile() async throws {
         let site = try Site()
         let page = sampleText(50 * 1024, seed: 1)
         try site.write("index.html", page)

@@ -12,8 +12,16 @@
 // with a `.tunnel` body over the request stream.
 //
 // Upgraded connections never go back to the pool.
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 public import HTTPCore
 import NetworkTransport
 import Synchronization
@@ -290,7 +298,7 @@ enum UpstreamTunnel {
         let last = Atomic<UInt64>(now())
         let halfClosedAt = Atomic<UInt64>(0)
         func touch() { last.store(Self.now(), ordering: .relaxed) }
-        static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+        static func now() -> UInt64 { Libc.uptimeNanoseconds() }
     }
 
     /// Copies bytes both ways between `downstream` and `upstream` until both directions end,
@@ -391,7 +399,11 @@ enum ProxyWebSocketKey {
     }
 
     static func accept(forKey key: String) -> String {
+        #if canImport(CryptoKit)
         base64(Array(Insecure.SHA1.hash(data: Array((key + guid).utf8))))
+        #else
+        base64(Array((key + guid).utf8).withUnsafeBytes { SHA1.hash([$0]) })
+        #endif
     }
 
     static func base64(_ bytes: [UInt8]) -> String {

@@ -29,12 +29,12 @@ struct Library {
     }
 }
 
-let libraries: [Library] = [
+var libraries: [Library] = [
     // Mainline
     Library("HTTPCore"),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),
-    Library("NetworkTransport", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
+    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL"], testDependencies: ["HTTPTestSupport"]),
     // Header compression shared by HPACK and QPACK
     Library("HeaderCompression"),
     Library("HPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
@@ -45,27 +45,57 @@ let libraries: [Library] = [
     Library("WebSockets", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTPTestSupport", "HTTP1", "HTTPServer", "NetworkTransport"]),
     // Optional components
     Library("StaticFiles", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTP1"]),
-    Library("Compression", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport", "NetworkTransport", "StaticFiles"]),
+    Library("Compression", dependencies: ["HTTPCore", "CZlib"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport", "NetworkTransport", "StaticFiles"]),
     Library("VirtualHosts", dependencies: ["HTTPCore"], testDependencies: ["StaticFiles", "Router", "Auth", "AccessLog", "Compression", "WebSockets", "HTTPServer", "HTTP1", "NetworkTransport"]),
     Library("Auth", dependencies: ["HTTPCore"], testDependencies: ["Router"]),
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
     Library("Router", dependencies: ["HTTPCore"]),
     Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),
-    Library("ACME", dependencies: ["HTTPCore", "NetworkTransport"], testDependencies: ["HTTPTestSupport"]),
     Library("ConfigFile", dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "StaticFiles", "Compression", "VirtualHosts", "Auth", "Proxy", "AccessLog", "ACME"]),
     // Test support
     Library("HTTPTestSupport", dependencies: ["HTTPCore", "HTTP1"]),
 ]
 
+// ACME (M18) needs CryptoKit and Security.framework: Apple platforms only until M19 #0159
+// gives it an OpenSSL path. The manifest is evaluated on the build host, so a native Linux
+// build leaves it out; Linux binaries cross-compiled on a Mac use products that do not need it.
+#if !os(Linux)
+libraries.append(Library("ACME", dependencies: ["HTTPCore", "NetworkTransport"], testDependencies: ["HTTPTestSupport"]))
+#endif
+let acmeDependency: [Target.Dependency] = {
+    #if os(Linux)
+    return []
+    #else
+    return [.target(name: "ACME", condition: .when(platforms: [.macOS]))]
+    #endif
+}()
+
 func dependencies(_ names: [String]) -> [Target.Dependency] {
-    names.map { .target(name: $0) }
+    #if os(Linux)
+    let names = names.filter { $0 != "ACME" }   // not declared on a Linux host
+    #endif
+    return names.map { name -> Target.Dependency in
+        // System-library shims that only exist off Apple platforms (M19, #0154).
+        // TLS on Linux over the system OpenSSL (#0159); the trait lets static (musl) builds,
+        // which have no libssl, leave it out.
+        if name == "COpenSSL" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
+        if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
+        // Apple-only features (ACME, M18): sources check `canImport(ACME)`.
+        if name == "ACME" { return .target(name: name, condition: .when(platforms: [.macOS])) }
+        return .target(name: name)
+    }
 }
+
+/// Targets wrapping Linux system libraries; Apple platforms use the SDK's own modules.
+let linuxOnlyTargets: Set<String> = ["CZlib", "CLinuxSystem"]
 
 var products: [Product] = libraries.map { .library(name: $0.name, targets: [$0.name]) }
 products += [
     .executable(name: "photon", targets: ["Photon"]),
-    .executable(name: "sws-bench", targets: ["SWSBench"]),
 ]
+#if !os(Linux)
+products.append(.executable(name: "sws-bench", targets: ["SWSBench"]))
+#endif
 
 var targets: [Target] = []
 for library in libraries {
@@ -80,25 +110,39 @@ for library in libraries {
 }
 
 targets += [
+    // zlib on Linux (Apple SDKs ship a `zlib` module); apt zlib1g-dev, bundled in the static SDK.
+    .systemLibrary(name: "CZlib", path: "Sources/CZlib"),
+    // epoll, eventfd and sendfile headers on Linux (the Glibc module does not export them).
+    .systemLibrary(name: "CLinuxSystem", path: "Sources/CLinuxSystem"),
+    // OpenSSL 3 on Linux (#0159): apt libssl-dev. Not a package dependency.
+    .systemLibrary(name: "COpenSSL", path: "Sources/COpenSSL", pkgConfig: "openssl",
+                   providers: [.apt(["libssl-dev"])]),
     .executableTarget(
         name: "Photon",
-        dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport",
+        dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport"] + acmeDependency + [
                        .target(name: "HTTP2", condition: .when(traits: ["HTTP2"])), .target(name: "HTTP3", condition: .when(traits: ["HTTP3"]))],
-        swiftSettings: modernSwiftSettings),
-    .executableTarget(
-        name: "SWSBench",
-        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HeaderCompression", "HTTP2", "HTTP3", "QPACK", "HPACK", "StaticFiles", "ConfigFile", "AccessLog", "WebSockets", "Router", "Compression", "VirtualHosts", "Auth", "Proxy", "ACME"],
-        path: "Sources/sws-bench",
-        swiftSettings: modernSwiftSettings),
-    .testTarget(
-        name: "SWSBenchTests",
-        dependencies: ["SWSBench"],
         swiftSettings: modernSwiftSettings),
     .testTarget(
         name: "IntegrationTests",
         dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPTestSupport", "HTTP3"],
         swiftSettings: modernSwiftSettings),
 ]
+
+// sws-bench still uses Network.framework for its load client and NW/QUIC benchmarks; on a
+// native Linux build it is left out until it is ported (M19 #0156).
+#if !os(Linux)
+targets += [
+    .executableTarget(
+        name: "SWSBench",
+        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HeaderCompression", "HTTP2", "HTTP3", "QPACK", "HPACK", "StaticFiles", "ConfigFile", "AccessLog", "WebSockets", "Router", "Compression", "VirtualHosts", "Auth", "Proxy"] + acmeDependency,
+        path: "Sources/sws-bench",
+        swiftSettings: modernSwiftSettings),
+    .testTarget(
+        name: "SWSBenchTests",
+        dependencies: ["SWSBench"],
+        swiftSettings: modernSwiftSettings),
+]
+#endif
 
 let package = Package(
     name: "PhotonHTTP",
@@ -107,7 +151,8 @@ let package = Package(
     traits: [
         .trait(name: "HTTP2", description: "Include HTTP/2 (HPACK, HTTP2) in the server executable."),
         .trait(name: "HTTP3", description: "Include HTTP/3 (QPACK, HTTP3) in the server executable."),
-        .default(enabledTraits: ["HTTP2", "HTTP3"]),
+        .trait(name: "OpenSSL", description: "TLS on Linux over the system OpenSSL (libssl-dev); off for static musl builds."),
+        .default(enabledTraits: ["HTTP2", "HTTP3", "OpenSSL"]),
     ],
     dependencies: [],
     targets: targets,

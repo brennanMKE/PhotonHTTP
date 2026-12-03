@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTPCore
 import HTTPTestSupport
@@ -266,3 +267,4 @@ import Testing
         #expect(child.stdout.isEmpty)
     }
 }
+#endif

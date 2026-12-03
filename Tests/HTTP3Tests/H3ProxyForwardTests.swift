@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import HTTP1
 import HTTP3
 import HTTPCore
@@ -91,3 +92,4 @@ struct H3ProxyForwardTests {
         }
     }
 }
+#endif

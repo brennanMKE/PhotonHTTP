@@ -1,5 +1,11 @@
 public import HTTPCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Synchronization
 
 /// A cleartext TCP listener over a non-blocking POSIX socket and kqueue, whose accepted
@@ -97,10 +103,10 @@ public final class BSDSocketListener: Sendable {
         try state.withLock { state throws(TransportError) -> UInt16 in
             if state.closed { throw .closed }
             if state.core != nil { return state.port }
-            let fd = socket(Int32(address.ss_family), SOCK_STREAM, 0)
+            let fd = socket(Int32(address.ss_family), BSDSocketTransport.streamType, 0)
             guard fd >= 0 else { throw TransportError(errno: errno) }
             func fail(_ code: Int32) -> TransportError {
-                Darwin.close(fd)
+                Libc.close(fd)
                 return TransportError(errno: code)
             }
             if configuration.tcp.allowLocalEndpointReuse {
@@ -115,7 +121,7 @@ public final class BSDSocketListener: Sendable {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: address)) }
             }
             if bound != 0 { throw fail(errno) }
-            if Darwin.listen(fd, configuration.backlog) != 0 { throw fail(errno) }
+            if Libc.listen(fd, configuration.backlog) != 0 { throw fail(errno) }
             guard let local = BSDSocket.localAddress(fd) else { throw fail(errno) }
             state.port = local.port
             state.localAddress = TransportAddress(host: configuration.host, port: local.port)
@@ -199,7 +205,7 @@ public final class BSDSocketListener: Sendable {
             var peer = sockaddr_storage()
             var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let fd = withUnsafeMutablePointer(to: &peer) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listenFD, $0, &length) }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Libc.accept(listenFD, $0, &length) }
             }
             if fd >= 0 { return makeTransport(fd, peer: peer, localAddress: state.withLock { $0.localAddress }) }
             if errno == EINTR || errno == ECONNABORTED { continue }
@@ -208,7 +214,7 @@ public final class BSDSocketListener: Sendable {
     }
 
     private func makeTransport(_ fd: Int32, peer: sockaddr_storage, localAddress: TransportAddress?) -> BSDSocketTransport {
-        let acceptedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let acceptedAt = Libc.uptimeNanoseconds()
         _ = BSDSocket.setNonBlocking(fd)
         BSDSocket.configureConnection(fd, configuration.tcp)
         let info = ConnectionInfo(
@@ -233,7 +239,7 @@ public final class BSDSocketListener: Sendable {
             var peer = sockaddr_storage()
             var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let fd = withUnsafeMutablePointer(to: &peer) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listenFD, $0, &length) }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Libc.accept(listenFD, $0, &length) }
             }
             let code = errno
             core.release()

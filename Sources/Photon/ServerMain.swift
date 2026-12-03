@@ -263,12 +263,14 @@ enum ServerMain {
             let launch = Launch(options: options, environment: environment, arguments: arguments,
                                 configPath: configPath, status: status, running: running, acme: acme,
                                 deferredTLS: DeferredTLS(acme?.defersTLS ?? false))
+            #if canImport(ACME)
             if let acme {
                 // #0152: challenge answers (and the HTTPS redirect) in front of everything.
                 return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { next in
                     next.acmeFront(challenges: acme.challenges)
                 }
             }
+            #endif
             // Without `tls.acme` the chain is the one `makeHandler(environment:)` builds.
             return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { _ in
                 PassthroughMiddleware()
@@ -381,7 +383,16 @@ enum ServerMain {
         guard settings.tls != nil, let path = settings.resolvedIdentityPath,
               let password = try settings.tlsPassword(environment: environment) else { return nil }
         do {
+            if let keyPath = settings.resolvedKeyPath {
+                #if canImport(Network)
+                throw ConfigFileError(key: "tls.key", "\"tls.key\" (a PEM certificate and key) is supported on Linux; on macOS use a PKCS#12 \"identity\" (docs/guide/tls.md)")
+                #else
+                return try TLSIdentity(pemCertificatePath: path, keyPath: keyPath, password: password)
+                #endif
+            }
             return try TLSIdentity(pkcs12Path: path, password: password)
+        } catch let error as ConfigFileError {
+            throw error
         } catch {
             throw ConfigFileError(key: "tls.identity", "cannot load TLS identity \(path): \(error)")
         }
@@ -426,10 +437,32 @@ enum ServerMain {
             listeners.append(.byteStream(try BSDSocketListener(configuration: .init(host: host, port: settings.port, tcp: tcp)), name: "http")
                 .restartable(address: at(settings.port), identity: "http"))
         case .nw:
+            #if canImport(Network)
             listeners.append(.byteStream(try TCPListener(configuration: .init(host: host, port: settings.port, tcp: tcp)), name: "http")
                 .restartable(address: at(settings.port), identity: "http nw"))
+            #else
+            throw ConfigFileError(key: "transport", "\"nw\" (Network.framework) is only available on Apple platforms; use \"bsd\"")
+            #endif
         }
         guard let tls = settings.tls, let identity else { return listeners }
+        #if !canImport(Network)
+        #if OpenSSL
+        // Linux (#0159): TLS over the system OpenSSL on the epoll transport; ALPN picks h2 or
+        // http/1.1 as on macOS. No HTTP/3 yet (#0162).
+        listeners.append(ServerListener.byteStream(name: "https") { bind in
+            try TLSSocketListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
+                                  tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
+        }.restartable(address: at(tls.port), identity: "https"))
+        if settings.http3 != nil {
+            throw ConfigFileError(key: "http3", "\"http3\" is not available on Linux yet (M19 #0162); remove it")
+        }
+        return listeners
+        #else
+        // Unreachable: loadIdentity already failed (TLSIdentityError.unavailable).
+        _ = (tls, identity)
+        throw ConfigFileError(key: "tls", TLSIdentityError.unavailable.description)
+        #endif
+        #else
         listeners.append(ServerListener.byteStream(name: "https") { bind in
             try TCPListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
                             tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
@@ -456,6 +489,7 @@ enum ServerMain {
             #endif
         }
         return listeners
+        #endif
     }
 
     /// The configured ports, for error messages: `8080`, or `8080, https 8443, h3 8443`.

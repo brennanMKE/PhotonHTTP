@@ -1,4 +1,10 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import HTTPCore
 import Synchronization
 
@@ -29,7 +35,7 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
         case read
         case write
 
-        var filter: Int16 { self == .read ? Int16(EVFILT_READ) : Int16(EVFILT_WRITE) }
+        var filter: Int16 { self == .read ? EventFilter.read : EventFilter.write }
     }
 
     struct State {
@@ -45,6 +51,11 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
         /// A wait was armed in this direction at some point; close then removes any left over.
         var everArmedRead = false
         var everArmedWrite = false
+        /// A readiness edge arrived while nothing waited in that direction (Linux `EPOLLET`;
+        /// on Apple platforms only after a cancelled wait). The next wait returns `.ready` at
+        /// once and its caller retries.
+        var pendingRead = false
+        var pendingWrite = false
 
         // Transport state (unused by the listener).
         /// `close(_:)` was called, or a cancelled receive/send closed the connection.
@@ -115,14 +126,15 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
     private func finishClose(_ finish: (fd: Int32, abortive: Bool, read: Bool, write: Bool)) {
         // Remove waits that have not fired, so their retains are released before the
         // descriptor number can be reused.
-        if finish.read { loop.disarm(fd: finish.fd, filter: Int16(EVFILT_READ), target: self) }
-        if finish.write { loop.disarm(fd: finish.fd, filter: Int16(EVFILT_WRITE), target: self) }
+        if finish.read { loop.disarm(fd: finish.fd, filter: EventFilter.read, target: self) }
+        if finish.write { loop.disarm(fd: finish.fd, filter: EventFilter.write, target: self) }
+        loop.unregister(fd: finish.fd, target: self)
         if finish.abortive {
             // SO_LINGER 0: discard unsent bytes and send RST.
-            var linger = Darwin.linger(l_onoff: 1, l_linger: 0)
-            setsockopt(finish.fd, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout<Darwin.linger>.size))
+            var linger = Libc.linger(seconds: 0)
+            setsockopt(finish.fd, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout.size(ofValue: linger)))
         }
-        Darwin.close(finish.fd)
+        Libc.close(finish.fd)
     }
 
     // MARK: Waits
@@ -130,24 +142,34 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
     func wait(_ direction: Direction) async -> WaitOutcome {
         await withTaskCancellationHandler {
             await withUnsafeContinuation { (continuation: UnsafeContinuation<WaitOutcome, Never>) in
-                let armFD: Int32? = state.withLock { state in
-                    if Task.isCancelled || state.closing { return nil }
-                    state.users += 1
+                enum Arm { case arm(Int32), ready, stop }
+                let arm: Arm = state.withLock { state in
+                    if Task.isCancelled || state.closing { return .stop }
                     switch direction {
                     case .read:
                         precondition(state.readWaiter == nil, "SocketCore: concurrent read waits")
+                        if state.pendingRead { state.pendingRead = false; return .ready }
                         state.readWaiter = continuation
                         state.everArmedRead = true
                     case .write:
                         precondition(state.writeWaiter == nil, "SocketCore: concurrent write waits")
+                        if state.pendingWrite { state.pendingWrite = false; return .ready }
                         state.writeWaiter = continuation
                         state.everArmedWrite = true
                     }
-                    return state.fd
+                    state.users += 1
+                    return .arm(state.fd)
                 }
-                guard let armFD else {
+                let armFD: Int32
+                switch arm {
+                case .stop:
                     continuation.resume(returning: Task.isCancelled ? .cancelled : .closed)
                     return
+                case .ready:
+                    continuation.resume(returning: .ready)
+                    return
+                case .arm(let fd):
+                    armFD = fd
                 }
                 if loop.arm(fd: armFD, filter: direction.filter, target: self) != 0 {
                     // Could not wait: wake at once; the retried system call reports the error.
@@ -190,7 +212,18 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
     }
 
     override func eventFired(filter: Int16) {
-        let waiter = take(filter == Int16(EVFILT_READ) ? .read : .write)
+        let read = filter == EventFilter.read
+        let waiter = state.withLock { state -> UnsafeContinuation<WaitOutcome, Never>? in
+            if read {
+                guard let waiter = state.readWaiter else { state.pendingRead = true; return nil }
+                state.readWaiter = nil
+                return waiter
+            } else {
+                guard let waiter = state.writeWaiter else { state.pendingWrite = true; return nil }
+                state.writeWaiter = nil
+                return waiter
+            }
+        }
         waiter?.resume(returning: .ready)
     }
 }

@@ -287,13 +287,14 @@ struct Parser {
             return nil
         }
         let object = try dictionary(value, key)
-        if object["acme"] != nil, let other = ["identity", "password", "passwordEnv"].first(where: { object[$0] != nil }) {
+        if object["acme"] != nil, let other = ["identity", "password", "passwordEnv", "key"].first(where: { object[$0] != nil }) {
             // #0152: one source of certificates.
             throw fail(key, "has both \"acme\" and \"\(other)\": use \"identity\" (with \"password\" or \"passwordEnv\") for a PKCS#12 file you renew yourself, or \"acme\" for a certificate the server obtains and renews (docs/guide/acme.md), not both")
         }
         var enabled = true
         var identity: String?
         var password: ServerSettings.TLSSettings.Password?
+        var keyFile: String?
         var acme: ServerSettings.ACMESettings?
         var port: UInt16 = 8443
         for name in object.keys.sorted() {
@@ -313,6 +314,10 @@ struct Parser {
                 let text = try string(element, path)
                 guard !text.isEmpty else { throw fail(path, "must name an environment variable") }
                 password = .environment(text)
+            case "key":
+                let text = try string(element, path)
+                guard !text.isEmpty else { throw fail(path, "must not be empty") }
+                keyFile = text
             case "port":
                 port = UInt16(try integer(element, path, in: 0...65535))
             case "acme":
@@ -324,6 +329,12 @@ struct Parser {
         guard enabled else { return nil }
         if let acme { return ServerSettings.TLSSettings(acme: acme, port: port) }
         guard let identity else { throw fail("\(key).identity", "must be set to a PKCS#12 file (or use \"\(key).acme\" for a certificate from Let's Encrypt)") }
+        if let keyFile {
+            // PEM certificate chain + key (#0159): a password only for an encrypted key.
+            var settings = ServerSettings.TLSSettings(identity: identity, password: password ?? .literal(""), port: port)
+            settings.key = keyFile
+            return settings
+        }
         guard let password else { throw fail("\(key).password", "or \"\(key).passwordEnv\" must be set") }
         return ServerSettings.TLSSettings(identity: identity, password: password, port: port)
     }
@@ -449,6 +460,9 @@ struct Parser {
                         throw fail(path, "must list \"br\", \"gzip\" or \"deflate\" (not \"\(text)\")")
                     }
                     if !codings.contains(coding) { codings.append(coding) }
+                    // Brotli comes from Apple's libcompression: Linux builds serve gzip and
+                    // deflate only (M19 #0154).
+                    if !coding.isAvailable { warn("\"\(path)\": \"\(text)\" is not available on this platform and is skipped") }
                 }
                 result.configuration.encodings = codings
             case "minimumSize":
@@ -530,8 +544,16 @@ struct Parser {
     // MARK: Values
 
     static func isBool(_ value: Any) -> Bool {
+        #if canImport(Darwin)
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()
+        #else
+        // swift-corelibs-foundation's JSONSerialization yields `Bool` for true/false; an
+        // `NSNumber` made from a `Bool` reports objCType "c".
+        if value is Bool, !(value is Int), !(value is Double) { return true }
+        guard let number = value as? NSNumber else { return false }
+        return String(cString: number.objCType) == "c"
+        #endif
     }
 
     func bool(_ value: Any, _ key: String) throws(ConfigFileError) -> Bool {

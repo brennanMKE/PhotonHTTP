@@ -1,3 +1,4 @@
+#if canImport(Network) // Network.framework, Security.framework or URLSession WebSockets: Apple platforms only (#0154)
 import Foundation
 import HTTP1
 import HTTP3
@@ -165,3 +166,4 @@ import Testing
         #expect(server.openConnectionCount == 0)
     }
 }
+#endif

@@ -1,5 +1,14 @@
 public import HTTPCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+#if canImport(CLinuxSystem)
+import CLinuxSystem
+#endif
 import Synchronization
 
 /// A ``ByteStreamTransport`` over a non-blocking POSIX TCP socket and kqueue (#0113).
@@ -67,18 +76,18 @@ public final class BSDSocketTransport: ByteStreamTransport {
         guard port != 0, let address = BSDSocket.address(host: host, port: port) else {
             throw TransportError.failed(code: EINVAL)
         }
-        let fd = socket(Int32(address.ss_family), SOCK_STREAM, 0)
+        let fd = socket(Int32(address.ss_family), Self.streamType, 0)
         guard fd >= 0 else { throw TransportError(errno: errno) }
         if BSDSocket.setNonBlocking(fd) != 0 {
             let code = errno
-            Darwin.close(fd)
+            Libc.close(fd)
             throw TransportError(errno: code)
         }
         BSDSocket.configureConnection(fd, configuration)
         let core = SocketCore(fd: fd, loop: BSDEventLoop.next(), closesOnCancel: true)
         var storage = address
         let result = withUnsafePointer(to: &storage) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, BSDSocket.length(of: address)) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Libc.connect(fd, $0, BSDSocket.length(of: address)) }
         }
         if result != 0 {
             let code = errno
@@ -192,7 +201,7 @@ public final class BSDSocketTransport: ByteStreamTransport {
         }
         if endOfStream {
             guard let fd = core.acquire() else { throw TransportError.closed }
-            let result = shutdown(fd, SHUT_WR)
+            let result = shutdown(fd, Int32(SHUT_WR))
             let code = errno
             core.release()
             if result != 0 && code != ENOTCONN { throw TransportError(errno: code) }
@@ -221,9 +230,19 @@ public final class BSDSocketTransport: ByteStreamTransport {
         var remaining = region.length
         while remaining > 0 {
             guard let fd = core.acquire() else { throw TransportError.closed }
+            #if canImport(Darwin)
             var length = off_t(remaining)
             let result = Darwin.sendfile(region.file.rawValue, fd, off_t(offset), &length, nil, 0)
             let code = result == 0 ? 0 : errno
+            #else
+            // Linux: sendfile(out, in, &offset, count) returns the bytes sent; map it onto the
+            // Darwin shape (result 0 with `length` sent, or -1 with errno and partial length).
+            var fileOffset = off_t(offset)
+            let sent = sendfile(fd, region.file.rawValue, &fileOffset, Int(min(remaining, Int64(Int32.max))))
+            let code = sent < 0 ? errno : 0
+            var length = off_t(max(sent, 0))
+            let result: Int32 = sent < 0 ? -1 : 0
+            #endif
             core.release()
             offset += Int64(length)
             remaining -= Int64(length)
@@ -265,7 +284,7 @@ public final class BSDSocketTransport: ByteStreamTransport {
         guard open, let fd = core.acquire() else { return false }
         defer { core.release() }
         var byte: UInt8 = 0
-        let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        let n = recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
         return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
     }
 
@@ -276,5 +295,16 @@ public final class BSDSocketTransport: ByteStreamTransport {
         }
         guard first else { return }
         core.requestClose(abortive: reason.isAbortive)
+    }
+}
+
+extension BSDSocketTransport {
+    /// `SOCK_STREAM`, whose type differs between Darwin (`Int32`) and Glibc (`__socket_type`).
+    package static var streamType: Int32 {
+        #if canImport(Glibc)
+        Int32(SOCK_STREAM.rawValue)
+        #else
+        SOCK_STREAM
+        #endif
     }
 }

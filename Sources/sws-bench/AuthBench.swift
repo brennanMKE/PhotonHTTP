@@ -1,5 +1,4 @@
 import Auth
-import CryptoKit
 import Foundation
 import HTTPCore
 
@@ -60,7 +59,8 @@ private func benchToken(header: String, claims: String, secret: [UInt8]) -> Stri
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
     let input = encode(Array(header.utf8)) + "." + encode(Array(claims.utf8))
-    let mac = HMAC<SHA256>.authenticationCode(for: Array(input.utf8), using: SymmetricKey(data: secret))
+    var mac = [UInt8](repeating: 0, count: 32)
+    secret.withUnsafeBytes { key in Array(input.utf8).withUnsafeBytes { data in mac.withUnsafeMutableBytes { Digest.hmacSHA256(key: key, data: data, into: $0) } } }
     return input + "." + encode(Array(mac))
 }
 
