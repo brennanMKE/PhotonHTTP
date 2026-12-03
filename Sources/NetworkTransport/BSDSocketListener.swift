@@ -108,7 +108,7 @@ public final class BSDSocketListener: Sendable {
                 // Binding with SO_REUSEPORT would let this listener join another process's
                 // socket on the port (same user) instead of failing. Prove the port is free with
                 // a bind that does not share; port 0 also picks the port here.
-                target = try Self.probe(target, reuseAddress: configuration.tcp.allowLocalEndpointReuse)
+                target = try Self.probe(target, reuseAddress: configuration.tcp.allowLocalEndpointReuse || Self.bindsSharable)
             }
             let fd = socket(Int32(target.ss_family), BSDSocketTransport.streamType, 0)
             guard fd >= 0 else { throw TransportError(errno: errno) }
@@ -116,7 +116,10 @@ public final class BSDSocketListener: Sendable {
                 Libc.close(fd)
                 return TransportError(errno: code)
             }
-            if configuration.tcp.allowLocalEndpointReuse {
+            // Linux: SO_REUSEADDR only lets a listener bind while old connections on the port
+            // sit in TIME_WAIT (every restart after real traffic); unlike Darwin it never lets
+            // two sockets listen on one address. So it is always on there (#0170).
+            if configuration.tcp.allowLocalEndpointReuse || Self.bindsSharable {
                 BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
             }
             if state.sharesPort || Self.bindsSharable {

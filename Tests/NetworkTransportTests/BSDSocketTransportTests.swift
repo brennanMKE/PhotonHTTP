@@ -220,3 +220,45 @@ import Testing
         await listener.close()
     }
 }
+
+#if os(Linux)
+/// #0170: a restart rebinds its port while the server's side of earlier connections is still
+/// in TIME_WAIT (the server closed them first), with the settings `photon` uses
+/// (`allowLocalEndpointReuse: false`); a second listener on a listening port still fails.
+@Suite struct LinuxRebindTests {
+    static func configuration(port: UInt16) -> BSDSocketListener.Configuration {
+        .init(host: "127.0.0.1", port: port, tcp: TCPConfiguration(allowLocalEndpointReuse: false))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rebindsWhileConnectionsAreInTimeWait() async throws {
+        let first = try BSDSocketListener(configuration: Self.configuration(port: 0))
+        let port = try await first.start()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var served = 0
+                for try await connection in first.connections {
+                    try await connection.send(ByteBuffer(bytes: Array("bye".utf8)), endOfStream: true)
+                    await connection.close(.normal)   // the server closes first: its side enters TIME_WAIT
+                    served += 1
+                    if served == 5 { break }
+                }
+            }
+            for _ in 0..<5 {
+                let client = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+                _ = try await BSDSocketTransportTests.readAll(client)
+                await client.close(.normal)
+            }
+            try await group.waitForAll()
+        }
+        await first.close()
+
+        let second = try BSDSocketListener(configuration: Self.configuration(port: port))
+        #expect(try await second.start() == port)
+
+        let third = try BSDSocketListener(configuration: Self.configuration(port: port))
+        await #expect(throws: TransportError.self) { try await third.start() }
+        await second.close()
+    }
+}
+#endif
