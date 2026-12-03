@@ -206,7 +206,7 @@ extension ReverseProxy {
         try await withThrowingTaskGroup(of: R?.self) { group in
             group.addTask { try await body() }
             group.addTask {
-                try await Task.sleep(for: limit)
+                try await SharedTimer.sleep(for: limit)
                 return nil
             }
             defer { group.cancelAll() }
@@ -374,7 +374,7 @@ enum UpstreamTunnel {
         var tick = min(configuration.idleTimeout ?? .seconds(1), configuration.halfCloseTimeout, .seconds(1)) / 4
         if tick < .milliseconds(5) { tick = .milliseconds(5) }
         while true {
-            do { try await Task.sleep(for: tick) } catch { return .cancelled }
+            do { try await SharedTimer.sleep(for: tick) } catch { return .cancelled }
             let now = Activity.now()
             if let idle, now &- activity.last.load(ordering: .relaxed) > idle { return .idle }
             let halfClosedAt = activity.halfClosedAt.load(ordering: .relaxed)

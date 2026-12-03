@@ -155,7 +155,7 @@ public struct ProtocolRegistry: Sendable {
             group.addTask { await self.sniff(transport) }
             group.addTask {
                 do {
-                    try await Task.sleep(for: timeout)
+                    try await SharedTimer.sleep(for: timeout)   // #0169
                     return .timedOut
                 } catch {
                     return .failed   // cancelled: the sniff finished first

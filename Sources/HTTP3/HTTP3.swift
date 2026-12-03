@@ -262,7 +262,7 @@ where Transport.Stream: ResettableStream {
         let timeouts = configuration.timeouts
         if trigger == .shutdown, let grace = timeouts.goawayGrace {
             guard await sendGoaway(final: false) else { return }
-            do { try await Task.sleep(for: grace) } catch { return }
+            do { try await SharedTimer.sleep(for: grace) } catch { return }
         }
         guard await sendGoaway(final: true) else { return }
         var ending: H3Failure = trigger == .idle ? .idleTimeout : .gracefulShutdown
@@ -273,7 +273,7 @@ where Transport.Stream: ResettableStream {
         if let linger = timeouts.closeLinger {
             // Let the peer read the GOAWAY and the last responses; a peer that closes first
             // ends the connection (and cancels this sleep).
-            do { try await Task.sleep(for: linger) } catch { return }
+            do { try await SharedTimer.sleep(for: linger) } catch { return }
         }
         await fail(ending, stream: nil)
     }
@@ -343,7 +343,7 @@ where Transport.Stream: ResettableStream {
                 sleep = limit   // a request is open: look again later
             }
             do {
-                try await Task.sleep(for: sleep)
+                try await SharedTimer.sleep(for: sleep)
             } catch {
                 return false
             }
@@ -382,7 +382,7 @@ where Transport.Stream: ResettableStream {
                 return drained.isTriggered
             }
             group.addTask {
-                try? await Task.sleep(for: limit)
+                try? await SharedTimer.sleep(for: limit)
                 return false
             }
             let first = await group.next() ?? false

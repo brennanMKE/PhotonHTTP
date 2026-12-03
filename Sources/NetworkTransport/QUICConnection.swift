@@ -96,7 +96,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting {
                     return true
                 }
                 tasks.addTask {
-                    try await Task.sleep(for: timeout)
+                    try await SharedTimer.sleep(for: timeout)
                     return false
                 }
                 defer { tasks.cancelAll() }

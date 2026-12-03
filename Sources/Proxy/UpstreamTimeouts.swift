@@ -137,7 +137,7 @@ func withUpstreamTimeout<T: Sendable>(
     return try await withThrowingTaskGroup(of: RaceOutcome<T>.self) { group in
         group.addTask { .value(try await operation()) }
         group.addTask {
-            try await Task.sleep(for: limit)
+            try await SharedTimer.sleep(for: limit)
             return .timedOut
         }
         let first: RaceOutcome<T>

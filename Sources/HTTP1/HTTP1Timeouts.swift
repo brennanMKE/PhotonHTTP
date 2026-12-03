@@ -1,3 +1,4 @@
+import HTTPCore
 import Synchronization
 #if canImport(Darwin)
 import Darwin
@@ -215,85 +216,34 @@ final class HTTP1Watchdog: Sendable {
         word.store(deadline << Self.deadlineShift | Self.ownedBit | phase.rawValue, ordering: .sequentiallyConsistent)
     }
 
-    /// The supervisor's timer: suspends until the published deadline passes and returns that
-    /// word (after marking it owned), or `nil` when cancelled or the connection is done.
-    ///
-    /// No sleep of its own (#0169): the shared ``HTTP1TimerSweeper`` looks at every waiting
-    /// watchdog and resumes this one. A per-connection `Task.sleep` stayed queued in the
-    /// runtime's timer list after cancellation until its original deadline, pinning its memory
-    /// for up to the shortest timeout after each connection closed.
+    /// The timer task: returns the word whose deadline passed (after marking it owned), or
+    /// `nil` when cancelled or the connection is done.
     func runTimer(tick: UInt64) async -> UInt64? {
         precondition(tick > 0, "the timer needs a tick")
-        return await withTaskCancellationHandler {
-            await withUnsafeContinuation { (continuation: UnsafeContinuation<UInt64?, Never>) in
-                let cancelled = waiter.withLock { state -> Bool in
-                    if state.cancelled { return true }
-                    state.continuation = continuation
-                    state.tick = tick
-                    return false
-                }
-                if cancelled {
-                    continuation.resume(returning: nil)
-                } else {
-                    HTTP1TimerSweeper.shared.add(self)
-                }
-            }
-        } onCancel: {
-            let (continuation, slot) = waiter.withLock { state -> (UnsafeContinuation<UInt64?, Never>?, Int) in
-                state.cancelled = true
-                defer { state.continuation = nil; state.slot = -1 }
-                return (state.continuation, state.slot)
-            }
-            continuation?.resume(returning: nil)
-            if slot >= 0 { HTTP1TimerSweeper.shared.remove(self, slot: slot) }
-        }
-    }
-
-    /// The waiting timer's state, shared with the sweeper and the cancellation handler.
-    struct Waiter: ~Copyable {
-        var continuation: UnsafeContinuation<UInt64?, Never>?
-        var tick: UInt64 = 0
-        /// Where the sweeper keeps this watchdog while a timer waits, or -1.
-        var slot = -1
-        /// Sticky: set once the timer's task is cancelled (the connection is ending).
-        var cancelled = false
-    }
-
-    let waiter = Mutex(Waiter())
-
-    /// One look by the sweeper at `now` (in ``HTTP1Ticks``). Returns when it should look
-    /// again (absolute ticks), or `nil` to forget this watchdog: no timer waits, or the timer
-    /// was resumed into `ready` (the deadline passed, or the connection is done).
-    func look(now: UInt64, ready: inout [(UnsafeContinuation<UInt64?, Never>, UInt64?)]) -> UInt64? {
-        let tick = waiter.withLock { $0.continuation == nil ? 0 : $0.tick }
-        guard tick != 0 else { return nil }
-        while true {
+        while !Task.isCancelled {
             let observed = word.load(ordering: .acquiring)
-            var outcome: UInt64?? = .none
+            if observed & Self.phaseMask == Phase.done.rawValue { return nil }
             let deadline = observed >> Self.deadlineShift
-            if observed & Self.phaseMask == Phase.done.rawValue {
-                outcome = .some(nil)
-            } else if deadline != 0 && now &- base >= deadline {
-                let fired = observed & (Self.phaseMask | Self.ownedBit) | Self.ownedBit
-                guard word.compareExchange(expected: observed, desired: fired,
-                                           ordering: .sequentiallyConsistent).exchanged else {
+            var sleep = tick
+            if deadline != 0 {
+                let now = HTTP1Ticks.now() &- base
+                if now >= deadline {
+                    let fired = observed & (Self.phaseMask | Self.ownedBit) | Self.ownedBit
+                    if word.compareExchange(expected: observed, desired: fired, ordering: .sequentiallyConsistent).exchanged {
+                        return observed
+                    }
                     continue   // the word changed: look again
                 }
-                outcome = .some(observed)
+                sleep = Swift.min(deadline &- now, tick)
             }
-            if let outcome {
-                let continuation = waiter.withLock { state -> UnsafeContinuation<UInt64?, Never>? in
-                    defer { state.continuation = nil; state.slot = -1 }
-                    return state.continuation
-                }
-                if let continuation { ready.append((continuation, outcome)) }
+            do {
+                // Shared timer: a cancelled Task.sleep would hold memory until its deadline (#0169).
+                try await SharedTimer.sleep(for: HTTP1Ticks.duration(sleep))
+            } catch {
                 return nil
             }
-            // Look again at the deadline, and at least every `tick`, so a phase entered after
-            // this look (its deadline at least `tick` away) is still seen before it passes.
-            let next = now &+ tick
-            return deadline == 0 ? next : Swift.min(base &+ deadline, next)
         }
+        return nil
     }
 
     static func phase(of word: UInt64) -> Phase {

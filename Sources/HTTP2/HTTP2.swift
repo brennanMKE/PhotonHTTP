@@ -427,7 +427,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
         let quiet = configuration.lingerQuietTimeout
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await readerDone.wait() }
-            group.addTask { try? await Task.sleep(for: limit) }
+            group.addTask { try? await SharedTimer.sleep(for: limit) }
             if let quiet {
                 group.addTask { await self.waitForQuietInput(quiet) }
             }
@@ -442,7 +442,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
         while !Task.isCancelled {
             let before = receives.load(ordering: .relaxed)
             do {
-                try await Task.sleep(for: quiet)
+                try await SharedTimer.sleep(for: quiet)
             } catch {
                 return
             }
@@ -465,7 +465,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
         handle(.finishShutdown)
         guard let limit = configuration.drainTimeout else { return }
         do {
-            try await Task.sleep(for: limit)
+            try await SharedTimer.sleep(for: limit)
         } catch {
             return
         }
@@ -487,7 +487,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
                 sleep = limit  // A stream is running: look again later.
             }
             do {
-                try await Task.sleep(for: sleep)
+                try await SharedTimer.sleep(for: sleep)
             } catch {
                 return false
             }
@@ -508,7 +508,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
         let acknowledged = await withTaskGroup(of: Bool.self) { group in
             group.addTask { await self.awaitPingAck(data) }
             group.addTask {
-                try? await Task.sleep(for: timeout)
+                try? await SharedTimer.sleep(for: timeout)
                 return false
             }
             let first = await group.next() ?? false
@@ -550,7 +550,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
     func runWindowStallWatchdog(_ limit: Duration) async {
         while true {
             do {
-                try await Task.sleep(for: limit / 4)
+                try await SharedTimer.sleep(for: limit / 4)
             } catch {
                 return
             }
@@ -567,7 +567,7 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
 
     func runSettingsTimer(_ timeout: Duration) async {
         do {
-            try await Task.sleep(for: timeout)
+            try await SharedTimer.sleep(for: timeout)
         } catch {
             return
         }

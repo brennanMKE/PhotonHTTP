@@ -1,3 +1,4 @@
+import HTTPCore
 import Synchronization
 
 /// Time limits for an HTTP/3 connection and its request streams (#0102), the counterpart of
@@ -210,7 +211,7 @@ final class H3StreamWatch: Sendable {
             case .wait(nil): sleep = tick
             }
             do {
-                try await Task.sleep(for: sleep)
+                try await SharedTimer.sleep(for: sleep)
             } catch {
                 return nil
             }

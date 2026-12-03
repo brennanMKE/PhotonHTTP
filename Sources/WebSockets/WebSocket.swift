@@ -270,7 +270,7 @@ public final class WebSocket: Sendable {
         let timedOut = await withTaskGroup(of: Bool.self) { group in
             group.addTask { await signal.wait(); return false }
             group.addTask {
-                do { try await Task.sleep(for: timeout) } catch { return false }
+                do { try await SharedTimer.sleep(for: timeout) } catch { return false }
                 return true
             }
             let first = await group.next() ?? false
@@ -558,13 +558,13 @@ public final class WebSocket: Sendable {
             let now = ContinuousClock.now
             let due = waiting ? now + keepalive.interval : lastReceive + keepalive.interval
             if due > now {
-                do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+                do { try await SharedTimer.sleep(until: due) } catch { return }
                 continue
             }
             let sentAt = ContinuousClock.now
             let deadline = sentAt + keepalive.timeout
             await sendKeepalivePing(until: deadline)
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            do { try await SharedTimer.sleep(until: deadline) } catch { return }
             let timedOut = shared.withLock { shared -> Bool in
                 if shared.lastReceive > sentAt || shared.awaitingApplication { return false }
                 return shared.connection.handle(.pongTimedOut) != .none
@@ -585,7 +585,7 @@ public final class WebSocket: Sendable {
         let outbound = outbound
         await withTaskGroup(of: Void.self) { group in
             group.addTask { try? await outbound.send(ping) }
-            group.addTask { try? await Task.sleep(until: deadline, clock: .continuous) }
+            group.addTask { try? await SharedTimer.sleep(until: deadline) }
             await group.next()
             group.cancelAll()
         }
@@ -595,7 +595,7 @@ public final class WebSocket: Sendable {
         await closeStarted.wait()
         guard !Task.isCancelled else { return }
         do {
-            try await Task.sleep(for: configuration.closeTimeout)
+            try await SharedTimer.sleep(for: configuration.closeTimeout)
         } catch {
             return
         }
