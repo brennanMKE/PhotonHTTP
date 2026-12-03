@@ -1,10 +1,10 @@
 # Overview and architecture
 
-PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server for **macOS 15 or later**, written in
+PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server for **macOS 15 or later and Linux**, written in
 Swift 6 with strict concurrency and **no package dependencies**. It uses Darwin (POSIX sockets,
 kqueue, `sendfile(2)`, zlib, libcompression) and Network.framework (TLS, QUIC). On Linux it
-builds with epoll in place of kqueue and the system OpenSSL for TLS, and serves HTTP/1.1 and
-HTTP/2; HTTP/3 there is M19 work ([Running on Linux](linux.md)).
+builds with epoll in place of kqueue, OpenSSL for TLS and ngtcp2 for QUIC, and serves HTTP/1.1,
+HTTP/2 and HTTP/3 ([Running on Linux](linux.md)).
 
 It comes in two forms:
 

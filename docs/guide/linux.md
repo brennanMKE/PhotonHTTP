@@ -1,8 +1,9 @@
 # Running on Linux
 
-PhotonHTTP builds and runs on Linux with **HTTP/1.1 and HTTP/2, cleartext and over TLS**
-(M19 phases 1–2). TLS and the built-in ACME client (`tls.acme`, #0165) use the system
-OpenSSL 3. HTTP/3 is macOS-only for now (#0162). Certificates come from `tls.acme` or certbot.
+PhotonHTTP builds and runs on Linux with **HTTP/1.1 and HTTP/2, cleartext and over TLS, and
+HTTP/3** (M19). TLS and the built-in ACME client (`tls.acme`, #0165) use OpenSSL 3.
+HTTP/3 runs on [ngtcp2](https://github.com/ngtcp2/ngtcp2) (MIT, vendored in `Sources/CNGTCP2`)
+over OpenSSL 3.5's QUIC TLS API (#0162). Certificates come from `tls.acme` or certbot.
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.
 
@@ -16,7 +17,7 @@ Mac with the Swift Static Linux SDK.
 | `photon check`, `status`, `reload` (SIGHUP), `restart` (SIGUSR2), SIGTERM/SIGINT drain | yes | |
 | Config file watching | yes | |
 | TLS (HTTPS), HTTP/2 by ALPN | yes | System OpenSSL 3 (`libssl-dev` to build); TLS 1.2 and 1.3; PEM (`tls.identity` + `tls.key`) or PKCS#12; SIGHUP swaps the certificate |
-| HTTP/3 | no | `http3` is rejected at startup (#0162) |
+| HTTP/3 | yes | ngtcp2 + OpenSSL 3.5 or later (#0162); same `http3` config as macOS, UDP on the TLS port, `Alt-Svc` on HTTPS. With an older OpenSSL the build still works and `http3` fails at startup with a message. Not in the static binary (no OpenSSL) |
 | `tls.acme` | yes | OpenSSL backend (#0165): P-256/RSA-2048 keys, HTTP-01 on the cleartext port. A private CA's `caCertificates` are checked in process over OpenSSL; Let's Encrypt uses `URLSession` and the system CA bundle (`ca-certificates`). `startup: "wait"` needs a graceful restart, which cannot share a port on Linux yet. Not in builds without the `OpenSSL` trait (the static binary): rejected at startup |
 | `"transport": "nw"` | no | Network.framework only |
 | `sws-bench` | no | Its load client uses Network.framework (#0156) |
@@ -90,9 +91,13 @@ scripts/linux/build-ubuntu.sh x86_64      # or aarch64
 ```
 
 The first run makes a Swift SDK with swiftlang's swift-sdk-generator and adds Ubuntu 24.04's
-own `libssl-dev` to it (cached in `.build/linux-sdk`). The binary carries the Swift runtime and
-needs only `libssl3`, `libcurl4t64` (for the ACME client), zlib and glibc, all part of a stock Ubuntu 24.04 install. (Building on the
-server works too: `apt install libssl-dev`, Swift from swiftly, `swift build -c release --product photon`.) Serve the site on port 80 first, so certbot can
+own `libssl-dev` to it (cached in `.build/linux-sdk`), and builds OpenSSL 3.5 from source
+(`scripts/linux/build-openssl.sh`, cached in `.build/openssl`). Photon links that OpenSSL
+statically, without exporting its symbols, so HTTP/3 works on Ubuntu 24.04, whose own OpenSSL
+(3.0) has no QUIC API. The binary carries the Swift runtime and needs only `libcurl4t64` (for the
+ACME client), zlib and glibc, all part of a stock Ubuntu 24.04 install. (Building on the server
+works too: `apt install libssl-dev`, Swift from swiftly, `swift build -c release --product photon`;
+HTTP/3 then needs the distribution's OpenSSL to be 3.5 or later, as on Debian 13.) Serve the site on port 80 first, so certbot can
 answer its HTTP-01 challenge through Photon (`/.well-known/acme-challenge/` is served from the
 root):
 
@@ -109,9 +114,16 @@ Then add TLS to the config. Photon reads certbot's files directly, and the deplo
   "root": "/srv/site", "host": "0.0.0.0", "port": 80,
   "tls": {"identity": "/etc/letsencrypt/live/example.com/fullchain.pem",
           "key": "/etc/letsencrypt/live/example.com/privkey.pem", "port": 443},
-  "http2": {"enabled": true}
+  "http2": {"enabled": true},
+  "http3": {}
 }
 ```
+
+`http3` listens on UDP at the TLS port and advertises itself with `Alt-Svc`. Open **UDP** 443 as
+well as TCP 443 in every firewall in front of the host (ufw, a cloud firewall): HTTP/3 is QUIC
+over UDP, and a TCP-only rule silently leaves browsers on HTTP/2. Check it from outside with a
+curl that has HTTP/3 (`curl -V` lists `HTTP3`; macOS's own curl does not):
+`curl -s -o /dev/null -w '%{http_version}\n' --http3-only https://example.com/` prints `3`.
 
 Ports below 1024 need `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the systemd unit. The
 key file must be readable by the user Photon runs as.
@@ -125,7 +137,9 @@ libmalloc's `malloc_logger` are compiled out with
 line. Brotli cases are skipped with `.enabled(if: ContentCoding.brotli.isAvailable)`.
 `BSDSocketTransportTests` exercises the epoll loop directly: echo, a 16 MiB transfer under
 back-pressure, half-close, cancellation, `sendfile`, 400 short connections, and a write to a
-reset peer.
+reset peer. `LinuxHTTP3Tests` runs `photon` with `http3` against `curl --http3-only` when the
+build has OpenSSL 3.5 and curl has HTTP/3 (Debian 13 does): `Alt-Svc`, a download, 20
+concurrent handshakes, a certificate reload and SIGTERM.
 
 ## Running as a service
 
@@ -169,5 +183,19 @@ The status file defaults to `run/status.json` next to the config, as on macOS. `
   small dependency-free implementations on Linux. They are checked against FIPS, RFC 4231 and
   RFC 6070 vectors and against CommonCrypto on macOS.
 - **zlib** comes from the system (`zlib1g-dev` for native builds; bundled in the static SDK).
+- **QUIC (HTTP/3):** `QUICListener`, `QUICConnection` and `QUICStreamTransport` have the macOS
+  API, so `HTTP3` and `photon` use them unchanged. ngtcp2 does no I/O and is not thread-safe, so
+  one engine thread per listener owns the UDP socket and every `ngtcp2_conn`: it routes
+  datagrams by connection ID (registered as ngtcp2 issues and retires them), runs the timers and
+  writes packets, sleeping in `poll` on the socket and an `eventfd`. Tasks queue work on it or
+  move bytes through each stream's bounded buffers; receive credit is returned only as the
+  reader consumes. The C glue in `Sources/CNGTCP2/wrappers/photon_quic.c` makes a TLS 1.3
+  `SSL_CTX` for QUIC from the HTTPS identity and receives and sends with packet-info control
+  messages, so a listener on `::` or `0.0.0.0` replies from the address each datagram reached.
+  There is no QUIC Retry, and the socket does not use `recvmmsg`/GSO yet (#0172).
+- **curl on Debian 13** uses OpenSSL's own QUIC client for HTTP/3. Under packet loss it can stop
+  extending a stream's receive window, and a download then stalls until curl times out; the
+  server is waiting on flow control (an aioquic client under the same loss is unaffected). Use
+  it for checks, not load tests.
 - `Sources/CLinuxSystem` exposes `epoll`, `eventfd` and `sendfile`, which the Glibc module does
   not export.

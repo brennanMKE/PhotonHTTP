@@ -1,15 +1,15 @@
 # PhotonHTTP
 
-[![PhotonHTTP: a fast, modular web server for the Mac](docs/images/banner.png)](https://photon-http.sstools.co)
+[![PhotonHTTP: a fast, modular web server for macOS and Linux](docs/images/banner.png)](https://photon-http.sstools.co)
 
-A modular HTTP/1.1, HTTP/2 and HTTP/3 web server for the Mac, written in Swift 6 with Swift
+A modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS and Linux, written in Swift 6 with Swift
 Concurrency and **no package dependencies**. Use it as a ready-made server configured by one
 JSON file, or compose its components into your own Swift server.
 
 - **macOS 15 or later, and Linux.** Built on Darwin (BSD sockets, kqueue, `sendfile`) and
   Network.framework (TLS, QUIC). On Linux (epoll and the system OpenSSL; tested on a Raspberry
-  Pi 5, aarch64) it serves HTTP/1.1 and HTTP/2, cleartext and over TLS; HTTP/3 there is in
-  progress (M19, [Running on Linux](docs/guide/linux.md)).
+  Pi 5, aarch64, and an Ubuntu 24.04 x86_64 server) it serves HTTP/1.1, HTTP/2 and HTTP/3, with
+  HTTP/3 on ngtcp2 over OpenSSL 3.5 ([Running on Linux](docs/guide/linux.md)).
 - **Fast.** With kept-alive connections it serves static files faster than nginx, h2o, Apache
   and Caddy on the same machine, behind only lighttpd; HTTP/2 passes h2spec (146/146).
   See [performance notes](docs/guide/performance.md).

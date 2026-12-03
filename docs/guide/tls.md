@@ -6,6 +6,11 @@ certificate without touching the keychain, and what the identity errors mean. Th
 and the short HTTPS recipe are in [Running on a Mac](running-on-a-mac.md#https-with-a-pkcs12-identity);
 this guide goes deeper and links there rather than repeating it.
 
+This guide describes macOS, where TLS runs in Network.framework. On Linux, TLS runs in OpenSSL
+(PEM files via `tls.identity` + `tls.key`, or PKCS#12), and HTTP/3's TLS 1.3 in ngtcp2 over
+OpenSSL 3.5; ALPN, the config keys and reload behave the same. See
+[Running on Linux](linux.md#https-with-certbot).
+
 ## How TLS is done
 
 TLS runs entirely inside Network.framework; there is no TLS code of our own.
