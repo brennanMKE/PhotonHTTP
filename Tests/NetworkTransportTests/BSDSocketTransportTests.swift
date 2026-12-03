@@ -190,7 +190,7 @@ import Testing
                         #expect(echoed == message)
                         await client.close(.normal)
                     }
-                    if index % 32 == 31 { try await clients.next() }   // keep about 32 in flight
+                    if index >= 31 { try await clients.next() }   // keep about 32 in flight
                 }
                 try await clients.waitForAll()
             }
