@@ -81,9 +81,18 @@ leave them out of the Linux binary.
 
 ## HTTPS with certbot
 
-The static binary from the Mac has no TLS, because the Static Linux SDK has no OpenSSL. For HTTPS, build
-natively on the server: `apt install libssl-dev`, Swift from swiftly, then
-`swift build -c release --product photon`. Serve the site on port 80 first, so certbot can
+The static binary from the Mac has no TLS, because the Static Linux SDK has no OpenSSL. For HTTPS,
+cross-compile on the Mac for Ubuntu 24.04 (or Debian 13):
+
+```bash
+scripts/linux/build-ubuntu.sh x86_64      # or aarch64
+# → .build/ubuntu-24.04-x86_64/out/Products/Release-linux-x86_64/photon
+```
+
+The first run makes a Swift SDK with swiftlang's swift-sdk-generator and adds Ubuntu 24.04's
+own `libssl-dev` to it (cached in `.build/linux-sdk`). The binary carries the Swift runtime and
+needs only `libssl3`, zlib and glibc, all part of a stock Ubuntu 24.04 install. (Building on the
+server works too: `apt install libssl-dev`, Swift from swiftly, `swift build -c release --product photon`.) Serve the site on port 80 first, so certbot can
 answer its HTTP-01 challenge through Photon (`/.well-known/acme-challenge/` is served from the
 root):
 
