@@ -1,0 +1,22 @@
+# machine	x86_64 | DO-Regular | 1 cores | 0.4 GB | Ubuntu 24.04.5 LTS
+# versions	nginx 1.31.10 | apache 2.4.58 | oha 1.17.0
+# load_before	0.19, 0.04, 0.18
+# run	10s x 3
+# proto	h3
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs
+photon	small	p1	16	7662	1.910	3.997	4.847	6	16	36.3	1
+nginx	small	p1	16	17220	0.973	1.571	1.746	5	16	18.1	2
+vapor5	small	p1	16	1582	9.726	16.518	28.021	13	16	45.5	1
+photon	small	p1	64	5789	10.492	18.002	25.029	8	64	38.4	1
+nginx	small	p1	64	19971	2.899	5.761	7.973	10	64	25.9	2
+vapor5	small	p1	64	1451	41.773	65.729	193.251	4	64	54.3	1
+photon	page	p1	16	7659	1.939	3.970	4.886	6	16	36.8	1
+nginx	page	p1	16	16312	1.047	1.696	2.095	8	16	23.9	2
+vapor5	page	p1	16	1628	9.585	14.753	23.141	6	16	54.1	1
+photon	large	p1	16	966	16.543	34.125	44.015	4	16	37.0	1
+nginx	large	p1	16	1241	12.805	19.238	27.412	3	16	22.5	2
+vapor5	large	p1	16	652	23.683	37.415	60.224	9	16	54.3	1
+photon	small	p8	16	6789	18.667	25.305	27.887	1	121	33.5	1
+nginx	small	p8	16	41196	3.099	5.563	8.029	8	82	16.8	2
+vapor5	small	p8	16	1885	61.407	185.326	263.280	10	128	30.1	1
+# load_after	1.77, 1.49, 0.88

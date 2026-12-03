@@ -1,0 +1,12 @@
+# machine	aarch64 | Cortex-A76 | 4 cores | 15.8 GB | Debian GNU/Linux 13 (trixie)
+# versions	nginx 1.26.3 | apache 2.4.71 | oha 1.17.0
+# load_before	2.94, 7.04, 4.76
+# run	10s x 3
+# proto	h2c
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs
+nginx	small	p1	16	60996	0.191	1.224	3.684	7	16	28.5	5
+nginx	small	p1	64	66190	0.826	3.591	6.591	4	55	29.3	5
+nginx	page	p1	16	59307	0.225	1.015	2.629	7	15	29.3	5
+nginx	large	p1	16	11206	1.209	5.021	7.860	26	13	29.3	5
+nginx	small	p8	16	98438	1.139	5.156	8.775	2	127	29.3	5
+# load_after	6.74, 6.97, 5.12

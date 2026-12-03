@@ -12,6 +12,17 @@
 #   INDEX_HTML  the 626-byte page (Root/Public/index.html)
 #   SERVERS  subset to run (default: photon vapor4 vapor5 nginx apache)
 #   CASES    default "small:keepalive:16 small:keepalive:64 page:keepalive:16 large:keepalive:16 page:close:16"
+#   PROTO    h1 (default), h2c (HTTP/2 with prior knowledge, no TLS) or h3 (HTTP/3, TLS 1.3)
+#            For h2c and h3 a case's middle field is pN: N parallel streams per connection
+#            (oha -p), so c=16 with p8 keeps 128 requests in flight on 16 connections.
+#   IDENTITY folder with cert.pem, key.pem and server.p12 (scripts/make-test-identity.sh), for h3
+#   VAPOR5H3 Vapor 5 built with the UnstableHTTP3 trait (Benchmarks/vapor5-h3), for h3
+#   NGINX_SENDFILE  on (default) or off. Over HTTP/2 on Linux, nginx with sendfile on stalls
+#            about 40 ms (a delayed ACK) on every small response, so h2c is run both ways.
+#
+# Neither Vapor serves HTTP/2 without TLS (Vapor 4: "Plaintext HTTP/2 (h2c) not yet supported";
+# Vapor 5 throws tlsRequired), and only Photon, nginx and Vapor 5 serve HTTP/3, so the default
+# SERVERS are photon nginx apache for h2c and photon nginx vapor5 for h3.
 #
 # Every server serves the same folder from disk: hello.txt (14 bytes), index.html (626 bytes)
 # and large.bin (100 KiB), binds 127.0.0.1 on a free port, and logs no requests. nginx and
@@ -21,8 +32,18 @@
 set -o pipefail
 DUR="${1:-10}"
 REPS="${2:-3}"
-SERVERS="${SERVERS:-photon vapor4 vapor5 nginx apache}"
-CASES="${CASES:-small:keepalive:16 small:keepalive:64 page:keepalive:16 large:keepalive:16 page:close:16}"
+PROTO="${PROTO:-h1}"
+case $PROTO in
+  h1) DEF_SERVERS="photon vapor4 vapor5 nginx apache"
+      DEF_CASES="small:keepalive:16 small:keepalive:64 page:keepalive:16 large:keepalive:16 page:close:16" ;;
+  h2c) DEF_SERVERS="photon nginx apache"
+      DEF_CASES="small:p1:16 small:p1:64 page:p1:16 large:p1:16 small:p8:16" ;;
+  h3) DEF_SERVERS="photon nginx vapor5"
+      DEF_CASES="small:p1:16 small:p1:64 page:p1:16 large:p1:16 small:p8:16" ;;
+  *) echo "PROTO must be h1, h2c or h3" >&2; exit 2 ;;
+esac
+SERVERS="${SERVERS:-$DEF_SERVERS}"
+CASES="${CASES:-$DEF_CASES}"
 OHA="${OHA:-oha}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bench-servers.XXXXXX")"
 PIDS=()
@@ -37,28 +58,84 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # exit runs cleanup; a trap that returned would let the script go on
 
-free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
-wait_port() { for _ in $(seq 1 150); do curl -s -o /dev/null "http://127.0.0.1:$1/hello.txt" && return 0; sleep 0.1; done; echo "server on $1 did not start" >&2; return 1; }
+# A port free for both TCP and UDP (HTTP/3 listens on UDP, its TLS fallback on TCP).
+free_port() { python3 -c '
+import socket
+while True:
+    t = socket.socket(); t.bind(("127.0.0.1", 0)); p = t.getsockname()[1]
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.bind(("127.0.0.1", p))
+    except OSError:
+        t.close(); u.close(); continue
+    t.close(); u.close(); print(p); break'; }
+SCHEME=http; OHA_PROTO=()
+case $PROTO in
+  h2c) OHA_PROTO=(--http-version 2) ;;
+  h3) SCHEME=https; OHA_PROTO=(--http-version 3 --insecure) ;;
+esac
+# fetch_ok port file: succeeds if the server returns the file over $PROTO. curl compares h1 and
+# h2c bodies byte for byte (and fails h2c if the reply was not HTTP/2); for h3, oha checks
+# status 200 and the size.
+fetch_ok() {
+  local url="$SCHEME://127.0.0.1:$1/$2"
+  case $PROTO in
+    h1) cmp -s <(curl -s --max-time 5 "$url") "$ROOT/$2" ;;
+    h2c) [ "$(curl -s --max-time 5 --http2-prior-knowledge -o "$WORK/body" -w '%{http_version}' "$url")" = 2 ] &&
+         cmp -s "$WORK/body" "$ROOT/$2" ;;
+    h3) "$OHA" --no-tui --output-format json -n 1 -c 1 -t 5s "${OHA_PROTO[@]}" "$url" > "$WORK/one.json" 2>/dev/null &&
+        python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+ok = d.get("statusCodeDistribution", {}).get("200", 0) == 1
+sys.exit(0 if ok and d["summary"].get("sizePerRequest") == int(sys.argv[2]) else 1)' "$WORK/one.json" "$(wc -c < "$ROOT/$2" | tr -d ' ')" ;;
+  esac
+}
+wait_port() { for _ in $(seq 1 150); do fetch_ok "$1" hello.txt && return 0; sleep 0.1; done; echo "server on $1 did not start ($PROTO)" >&2; return 1; }
 
 ROOT="$WORK/root"
 mkdir -p "$ROOT" "$WORK/logs"
+if [ "$PROTO" = h3 ]; then
+  : "${IDENTITY:?set IDENTITY to a folder with cert.pem, key.pem and server.p12}"
+  export SWS_P12_PASSWORD="${SWS_P12_PASSWORD:-sws-test-password}"
+fi
 printf 'Hello, World!\n' > "$ROOT/hello.txt"
 cp "${INDEX_HTML:?set INDEX_HTML}" "$ROOT/index.html"
 head -c 102400 /dev/zero | tr '\0' 'a' > "$ROOT/large.bin"
 
 start_photon() {
   local p=$1 d="$WORK/photon"; mkdir -p "$d"
-  printf '{"root": "%s", "host": "127.0.0.1", "port": %s}\n' "$ROOT" "$p" > "$d/config.json"
+  case $PROTO in
+    h1) printf '{"root": "%s", "host": "127.0.0.1", "port": %s}\n' "$ROOT" "$p" ;;
+    h2c) printf '{"root": "%s", "host": "127.0.0.1", "port": %s, "http2": {"cleartext": true}}\n' "$ROOT" "$p" ;;
+    h3) printf '{"root": "%s", "host": "127.0.0.1", "port": %s, "tls": {"identity": "%s", "passwordEnv": "SWS_P12_PASSWORD", "port": %s}, "http3": true}\n' \
+          "$ROOT" "$(free_port)" "$IDENTITY/server.p12" "$p" ;;
+  esac > "$d/config.json"
   (cd "$d" && exec "$PHOTON" --config config.json) > "$WORK/logs/photon.log" 2>&1 &
   PIDS+=($!); PID_photon=$!
 }
 start_vapor() {   # version port
   local bin=VAPOR$1
-  "${!bin}" "$2" static "$ROOT/" > "$WORK/logs/vapor$1.log" 2>&1 &
+  if [ "$PROTO" = h3 ]; then
+    "$VAPOR5H3" "$2" static "$ROOT/" "$IDENTITY/cert.pem" "$IDENTITY/key.pem" > "$WORK/logs/vapor$1.log" 2>&1 &
+  else
+    "${!bin}" "$2" static "$ROOT/" > "$WORK/logs/vapor$1.log" 2>&1 &
+  fi
   PIDS+=($!); eval "PID_vapor$1=$!"
 }
 start_nginx() {
-  local p=$1 d="$WORK/nginx"; mkdir -p "$d/logs" "$d/tmp"
+  local p=$1 d="$WORK/nginx" listen; mkdir -p "$d/logs" "$d/tmp"
+  # nginx 1.25.1 replaced "listen ... http2" with "http2 on"; a cleartext http2 listener speaks
+  # HTTP/2 with prior knowledge only. HTTP/3 uses reuseport on Linux so each QUIC connection
+  # stays on one worker.
+  case $PROTO in
+    h1) listen="listen 127.0.0.1:$p;" ;;
+    h2c) if [ "$(printf '%s\n1.25.1\n' "$NGINX_VERSION" | sort -V | head -1)" != 1.25.1 ]; then
+           listen="listen 127.0.0.1:$p http2;"
+         else listen="listen 127.0.0.1:$p; http2 on;"; fi ;;
+    h3) listen="listen 127.0.0.1:$p quic $NGINX_REUSEPORT; listen 127.0.0.1:$p ssl; http3 on;
+    ssl_certificate $IDENTITY/cert.pem; ssl_certificate_key $IDENTITY/key.pem; ssl_protocols TLSv1.3;" ;;
+  esac
   cat > "$d/nginx.conf" <<EOF
 daemon off;
 worker_processes auto;
@@ -69,13 +146,13 @@ http {
   types { text/html html; text/plain txt; application/octet-stream bin; }
   default_type application/octet-stream;
   access_log off;
-  sendfile on;
+  sendfile ${NGINX_SENDFILE:-on};
   tcp_nopush on;
   keepalive_timeout 65;
   keepalive_requests 10000000;
   client_body_temp_path $d/tmp/body; proxy_temp_path $d/tmp/proxy; fastcgi_temp_path $d/tmp/fastcgi;
   uwsgi_temp_path $d/tmp/uwsgi; scgi_temp_path $d/tmp/scgi;
-  server { listen 127.0.0.1:$p; root $ROOT; index index.html; }
+  server { $listen root $ROOT; index index.html; }
 }
 EOF
   "$NGINX" -p "$d" -e "$d/logs/error.log" -c "$d/nginx.conf" > "$WORK/logs/nginx.log" 2>&1 &
@@ -104,6 +181,7 @@ ServerName localhost
 <IfModule !mime_module>
   LoadModule mime_module $APACHE_MODULES/mod_mime.so
 </IfModule>
+$([ "$PROTO" = h2c ] && printf '<IfModule !http2_module>\n  LoadModule http2_module %s/mod_http2.so\n</IfModule>\nProtocols h2c http/1.1\nH2Direct on\n' "$APACHE_MODULES")
 ErrorLog "$d/logs/error.log"
 LogLevel error
 TypesConfig /dev/null
@@ -124,6 +202,8 @@ EOF
   PIDS+=($!); PID_apache=$!
 }
 
+NGINX_VERSION="$("$NGINX" -v 2>&1 | sed 's/.*nginx\///; s/ .*//')"
+NGINX_REUSEPORT=""; [ "$OS" = Darwin ] || NGINX_REUSEPORT=reuseport
 for s in $SERVERS; do
   p=$(free_port); eval "P_$s=$p"
   case $s in
@@ -142,7 +222,7 @@ done
 for s in $SERVERS; do
   pv=P_$s
   for f in hello.txt index.html large.bin; do
-    cmp -s <(curl -s "http://127.0.0.1:${!pv}/$f") "$ROOT/$f" || { echo "$s: /$f body mismatch" >&2; exit 1; }
+    fetch_ok "${!pv}" "$f" || { echo "$s: /$f body mismatch over $PROTO" >&2; exit 1; }
   done
 done
 
@@ -173,7 +253,8 @@ one() {
   local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1
   case $cs in small) path=/hello.txt ;; page) path=/index.html ;; large) path=/large.bin ;; esac
   [ "$mode" = close ] && extra+=(--disable-keepalive)
-  "$OHA" --no-tui --output-format json -z "${DUR}s" -c "$c" "${extra[@]}" "http://127.0.0.1:${!pv}$path" > "$WORK/r.json" 2>/dev/null
+  case $mode in p*) extra+=("${OHA_PROTO[@]}" -p "${mode#p}") ;; esac
+  "$OHA" --no-tui --output-format json -z "${DUR}s" -c "$c" "${extra[@]}" "$SCHEME://127.0.0.1:${!pv}$path" > "$WORK/r.json" 2>/dev/null
   python3 - "$WORK/r.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1])); s = d["summary"]; p = d["latencyPercentiles"]
@@ -194,6 +275,7 @@ echo "# machine	$(uname -m) | $CPU | $CORES cores | $MEM GB | $OSV"
 echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$APACHE" -v | head -1 | sed 's/.*Apache\///; s/ .*//') | oha $("$OHA" --version | awk '{print $2}')"
 echo "# load_before	$(uptime | sed 's/.*load averages*: //')"
 echo "# run	${DUR}s x ${REPS}"
+echo "# proto	$PROTO"
 echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs"
 for cdef in $CASES; do
   IFS=: read -r cs mode c <<< "$cdef"

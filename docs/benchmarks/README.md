@@ -19,6 +19,7 @@ dependencies beyond the package.
 | `compare-servers*.md` | `scripts/bench-compare.sh` runs against nginx, Apache, Caddy, lighttpd, h2o (and the legacy server, before #0086); `-staticfiles` is the run with StaticFiles (#0084) serving from disk |
 | `compare-vapor.md` | `scripts/bench-vapor.sh`: Photon against Vapor 4 and Vapor 5 (apps in `Benchmarks/vapor4`, `Benchmarks/vapor5`, separate packages) for in-memory hello, static file and 4 KiB POST echo |
 | `compare-platforms.md` | `scripts/bench-servers.sh` + `scripts/bench-servers-report.py`: Photon, Vapor 4, Vapor 5, nginx and Apache serving the same files on the Mac mini, the Raspberry Pi 5 and the DigitalOcean droplet (raw medians in `compare-platforms/`) |
+| `compare-protocols.md` | The same script with `PROTO=h2c` / `PROTO=h3`: Photon, nginx and Apache over HTTP/2 without TLS on all three machines; Photon, nginx and Vapor 5 over HTTP/3 on the Pi and the droplet (raw medians in `compare-protocols/`) |
 | `M<N>-<name>.md` | One file per milestone: what changed, results, comparison with the previous record |
 
 ## The rule: a regression over 10% blocks the milestone

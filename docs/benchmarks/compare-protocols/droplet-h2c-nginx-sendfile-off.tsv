@@ -1,0 +1,12 @@
+# machine	x86_64 | DO-Regular | 1 cores | 0.4 GB | Ubuntu 24.04.5 LTS
+# versions	nginx 1.24.0 (Ubuntu) | apache 2.4.58 | oha 1.17.0
+# load_before	0.56, 2.20, 1.50
+# run	10s x 3
+# proto	h2c
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs
+nginx	small	p1	16	21299	0.824	1.284	1.576	9	16	10.8	2
+nginx	small	p1	64	21915	2.733	5.252	5.893	7	64	11.3	2
+nginx	page	p1	16	19845	0.938	1.463	1.652	5	16	11.2	2
+nginx	large	p1	16	7024	2.251	4.140	4.896	5	8	11.2	2
+nginx	small	p8	16	27750	4.315	6.970	8.072	5	123	11.2	2
+# load_after	1.44, 1.88, 1.50
