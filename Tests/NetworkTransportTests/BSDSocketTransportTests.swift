@@ -190,7 +190,9 @@ import Testing
                         #expect(echoed == message)
                         await client.close(.normal)
                     }
-                    if index % 32 == 31 { try await clients.next() }   // keep about 32 in flight
+                    // At most 32 in flight: well under macOS's listen-queue cap (kern.ipc.somaxconn,
+                    // 128), which a slow accept loop under load would otherwise overflow (#0168).
+                    if index >= 31 { try await clients.next() }
                 }
                 try await clients.waitForAll()
             }
