@@ -495,8 +495,9 @@ public final class ACMECertificateManager: ServerComponent {
                 log("acme: using account \(account.url)")
                 try saveAccount(account.url)
             }
-            // RFC 9773 §5: `replaces` only to a CA that offers renewalInfo.
-            var replaces = plan.replaces
+            // RFC 9773 §5: `replaces` only to a CA that offers renewalInfo, and only when ARI
+            // is in use (`useRenewalInfo: false` opts out of RFC 9773 altogether).
+            var replaces = configuration.useRenewalInfo ? plan.replaces : nil
             if replaces != nil, try await client.directory().renewalInfo == nil { replaces = nil }
             let key = try crypto.generateKey(.p256)
             let chain = try await client.issue(names: configuration.names, certificateKey: key, responder: responder,

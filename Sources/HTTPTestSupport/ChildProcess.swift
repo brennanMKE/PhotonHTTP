@@ -76,11 +76,14 @@ public final class ChildProcess: Sendable {
     public let pid: Int32
 
     /// Starts `executable` with `arguments`, standard input from /dev/null, and both output
-    /// streams captured (into one buffer, `stdout`, when `mergeStandardError`).
-    public init(executable: URL, arguments: [String], mergeStandardError: Bool = false) throws {
+    /// streams captured (into one buffer, `stdout`, when `mergeStandardError`). `environment`
+    /// replaces the inherited environment when given.
+    public init(executable: URL, arguments: [String], environment: [String: String]? = nil,
+                mergeStandardError: Bool = false) throws {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        if let environment { process.environment = environment }
         process.standardInput = FileHandle.nullDevice
         let stdoutPipe = Pipe()
         process.standardOutput = stdoutPipe
