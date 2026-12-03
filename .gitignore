@@ -10,3 +10,5 @@ DerivedData/
 Examples/*/.build/
 /Root/run/
 /Root/acme/
+/Benchmarks/*/.build/
+/Benchmarks/*/Package.resolved
