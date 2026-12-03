@@ -28,8 +28,13 @@ fi
 VERSION=$("$SWIFT" --version 2>&1 | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
 "$SWIFT" sdk list | grep -q "swift-$VERSION-RELEASE_static-linux" || {
   echo "Static Linux SDK for Swift $VERSION is not installed (see header)" >&2; exit 1; }
+# musl gives every thread it creates (libdispatch's workers, which run Swift's tasks) a 128 KiB
+# stack unless the binary's PT_GNU_STACK asks for more; glibc's default is 8 MiB. Debug frames
+# overflowed it in `photon check` (#0167), and deep request paths could in release. Ask for 8 MiB
+# (virtual: pages are touched only as used).
+STACK=(-Xlinker -z -Xlinker stack-size=8388608)
 for product in "${PRODUCTS[@]}"; do
-  "$SWIFT" build -c "$CONF" -j "${JOBS:-2}" --swift-sdk "$ARCH-swift-linux-musl" --traits HTTP2,HTTP3 --product "$product"
+  "$SWIFT" build -c "$CONF" -j "${JOBS:-2}" --swift-sdk "$ARCH-swift-linux-musl" --traits HTTP2,HTTP3 "${STACK[@]}" --product "$product"
 done
-BIN=$("$SWIFT" build -c "$CONF" --swift-sdk "$ARCH-swift-linux-musl" --traits HTTP2,HTTP3 --show-bin-path)
+BIN=$("$SWIFT" build -c "$CONF" --swift-sdk "$ARCH-swift-linux-musl" --traits HTTP2,HTTP3 "${STACK[@]}" --show-bin-path)
 for product in "${PRODUCTS[@]}"; do echo "$BIN/$product"; done

@@ -121,12 +121,6 @@ final class PortBox: Sendable {
 /// when a reload adds a name. No outbound network, no keychain; the server is killed on every
 /// path. Pebble (#0148) is not installed.
 @Suite(.serialized) struct PhotonACMEProcessTests {
-    #if os(Linux)
-    static let isLinux = true
-    #else
-    static let isLinux = false
-    #endif
-
     static var packageRoot: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
@@ -354,11 +348,7 @@ final class PortBox: Sendable {
 
     /// `startup: "wait"`: no HTTPS listener until the certificate is issued, then a restart
     /// adds it.
-    ///
-    /// Not on Linux yet: the restart binds the new cleartext listener beside the running one,
-    /// and Linux only shares a port when `SO_REUSEPORT` was set before the running socket bound
-    /// (`EADDRINUSE` otherwise). A graceful-restart issue of the epoll transport (M19), not ACME.
-    @Test(.timeLimit(.minutes(1)), .disabled(if: Self.isLinux, "graceful restart cannot share a port on Linux yet (M19)"))
+    @Test(.timeLimit(.minutes(1)))
     func waitStartupStartsHTTPSOnceIssued() async throws {
         let ca = try await LoopbackACMEServer()
         let temp = FileManager.default.temporaryDirectory.appending(path: "sws-acme-wait-\(UInt64.random(in: 0...UInt64.max))")
