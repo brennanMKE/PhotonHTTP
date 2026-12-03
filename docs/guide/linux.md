@@ -91,7 +91,7 @@ scripts/linux/build-ubuntu.sh x86_64      # or aarch64
 
 The first run makes a Swift SDK with swiftlang's swift-sdk-generator and adds Ubuntu 24.04's
 own `libssl-dev` to it (cached in `.build/linux-sdk`). The binary carries the Swift runtime and
-needs only `libssl3`, zlib and glibc, all part of a stock Ubuntu 24.04 install. (Building on the
+needs only `libssl3`, `libcurl4t64` (for the ACME client), zlib and glibc, all part of a stock Ubuntu 24.04 install. (Building on the
 server works too: `apt install libssl-dev`, Swift from swiftly, `swift build -c release --product photon`.) Serve the site on port 80 first, so certbot can
 answer its HTTP-01 challenge through Photon (`/.well-known/acme-challenge/` is served from the
 root):

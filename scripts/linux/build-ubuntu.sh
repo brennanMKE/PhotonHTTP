@@ -4,7 +4,7 @@
 #   scripts/linux/build-ubuntu.sh [x86_64|aarch64] [release|debug]
 #
 # The result runs on stock Ubuntu 24.04 (and Debian 13): it links the distribution's
-# libssl.so.3/libcrypto.so.3, zlib and glibc, and carries the Swift runtime inside
+# libssl.so.3/libcrypto.so.3, libcurl.so.4, zlib and glibc, and carries the Swift runtime inside
 # (--static-swift-stdlib), so the host needs no Swift and no extra packages.
 #
 # How (one-time, cached under .build/linux-sdk; no sudo, no Docker, no profile edits):
@@ -60,8 +60,17 @@ SYSROOT=$(find "$BUNDLE" -type d -path "*/usr/include" -prune -print | head -1)
 SYSROOT="${SYSROOT%/usr/include}"
 [ -d "$SYSROOT/usr/lib" ] || { echo "no sysroot found in $BUNDLE" >&2; exit 1; }
 
-# 2. OpenSSL from Ubuntu 24.04 into the sysroot.
-if [ ! -e "$SYSROOT/usr/include/openssl/ssl.h" ]; then
+# 2. Ubuntu 24.04's own packages into the sysroot: OpenSSL (headers, libssl.so.3) and
+#    libcurl.so.4. FoundationNetworking (URLSession, used by the ACME client for Let's Encrypt)
+#    links libcurl; the SDK has libcurl-dev's libcurl.so symlink but not its target, and the
+#    linker's fallback to libcurl.a would need curl's whole dependency tree. Linked dynamically,
+#    libcurl.so.4 comes from the server's own libcurl4t64 (installed with Ubuntu's curl).
+MULTIARCH="$ARCH-linux-gnu"
+PACKAGES=()
+[ -e "$SYSROOT/usr/include/openssl/ssl.h" ] || PACKAGES+=(libssl-dev)
+[ -e "$SYSROOT/usr/lib/$MULTIARCH/libssl.so.3" ] || PACKAGES+=(libssl3t64)
+[ -e "$SYSROOT/usr/lib/$MULTIARCH/libcurl.so.4" ] || PACKAGES+=(libcurl4t64)
+if [ ${#PACKAGES[@]} -gt 0 ]; then
   DEBS="$CACHE/debs-$ARCH"; mkdir -p "$DEBS"
   for suite in noble-updates noble; do
     curl -fsSL "$MIRROR/dists/$suite/main/binary-$DEB_ARCH/Packages.xz" | xz -d > "$DEBS/Packages-$suite"
@@ -76,7 +85,7 @@ if [ ! -e "$SYSROOT/usr/include/openssl/ssl.h" ]; then
     echo "==> $file" >&2
     curl -fsSL -o "$DEBS/$1.deb" "$MIRROR/$file"
   }
-  for package in libssl-dev libssl3t64; do
+  for package in "${PACKAGES[@]}"; do
     fetch $package
     work="$DEBS/$package"; rm -rf "$work"; mkdir -p "$work"
     (cd "$work" && ar x "../$package.deb")
@@ -91,7 +100,6 @@ fi
 
 # 3. Build (default traits: HTTP2, HTTP3, OpenSSL).
 # pkg-config must describe the Ubuntu OpenSSL in the sysroot, never the Mac's (Homebrew's).
-MULTIARCH="$ARCH-linux-gnu"
 export PKG_CONFIG_PATH="$SYSROOT/usr/lib/$MULTIARCH/pkgconfig"
 export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
 export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
@@ -112,7 +120,7 @@ GLIBC=$("$OBJDUMP" -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
 echo "highest glibc symbol version: $GLIBC (Ubuntu 24.04 has 2.39)"
 for lib in $("$OBJDUMP" -p "$BIN" | awk '/NEEDED/ {print $2}'); do
   case "$lib" in
-    libssl.so.3|libcrypto.so.3|libz.so.1|libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|ld-linux*|libdl.so.2|libpthread.so.0|librt.so.1|libutil.so.1) ;;
+    libssl.so.3|libcrypto.so.3|libcurl.so.4|libz.so.1|libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|ld-linux*|libdl.so.2|libpthread.so.0|librt.so.1|libutil.so.1) ;;
     *) echo "warning: $lib is not in a stock Ubuntu 24.04 install" >&2 ;;
   esac
 done
