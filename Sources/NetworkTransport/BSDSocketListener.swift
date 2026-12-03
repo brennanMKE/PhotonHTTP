@@ -112,7 +112,7 @@ public final class BSDSocketListener: Sendable {
             if configuration.tcp.allowLocalEndpointReuse {
                 BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
             }
-            if state.sharesPort {
+            if state.sharesPort || Self.bindsSharable {
                 BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1)
             }
             if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
@@ -157,6 +157,18 @@ public final class BSDSocketListener: Sendable {
     }
 
     // MARK: Port sharing (#0144)
+
+    /// Linux lets a second socket bind a port only if every socket on it had `SO_REUSEPORT`
+    /// set *before* it bound; setting it later on the running listener (what Darwin accepts) is
+    /// not enough. So on Linux every listener binds with it, and a graceful restart can always
+    /// bind next to it. Only processes of the same user can share a port this way. Linux spreads
+    /// new connections over both sockets (rather than sending them to the newest), so the old
+    /// listener keeps accepting until ``closeAfterPending()`` drains it.
+    #if os(Linux)
+    static let bindsSharable = true
+    #else
+    static let bindsSharable = false
+    #endif
 
     /// `SO_REUSEPORT` for a graceful restart: before ``start()``, bind with it; after, set or
     /// clear it on the listening socket. With it set on both, a replacement listener binds
