@@ -6,10 +6,10 @@ A modular HTTP/1.1, HTTP/2 and HTTP/3 web server for the Mac, written in Swift 6
 Concurrency and **no package dependencies**. Use it as a ready-made server configured by one
 JSON file, or compose its components into your own Swift server.
 
-- **macOS 15 or later; Linux for cleartext HTTP/1.1.** Built on Darwin (BSD sockets, kqueue,
-  `sendfile`) and Network.framework (TLS, QUIC). On Linux (epoll; tested on a Raspberry Pi 5,
-  aarch64) it serves cleartext HTTP/1.1 today; TLS, HTTP/2 and HTTP/3 there are in progress
-  (M19, [Running on Linux](docs/guide/linux.md)).
+- **macOS 15 or later, and Linux.** Built on Darwin (BSD sockets, kqueue, `sendfile`) and
+  Network.framework (TLS, QUIC). On Linux (epoll and the system OpenSSL; tested on a Raspberry
+  Pi 5, aarch64) it serves HTTP/1.1 and HTTP/2, cleartext and over TLS; HTTP/3 there is in
+  progress (M19, [Running on Linux](docs/guide/linux.md)).
 - **Fast.** With kept-alive connections it serves static files faster than nginx, h2o, Apache
   and Caddy on the same machine, behind only lighttpd; HTTP/2 passes h2spec (146/146).
   See [performance notes](docs/guide/performance.md).

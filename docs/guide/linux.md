@@ -1,7 +1,8 @@
 # Running on Linux
 
-PhotonHTTP builds and runs on Linux with **cleartext HTTP/1.1** (M19 phase 1). TLS, HTTP/2 over
-TLS, HTTP/3 and the built-in ACME client are macOS-only until phases 2 and 3 (#0159–#0163).
+PhotonHTTP builds and runs on Linux with **HTTP/1.1 and HTTP/2, cleartext and over TLS**
+(M19 phases 1–2). TLS uses the system OpenSSL 3. HTTP/3 and the built-in ACME client are
+macOS-only for now (#0162, #0165); use certbot for certificates on Linux.
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.
 
@@ -14,8 +15,9 @@ Mac with the Swift Static Linux SDK.
 | Compression | gzip, deflate | Brotli comes from Apple's libcompression; listing `"br"` warns and it is skipped |
 | `photon check`, `status`, `reload` (SIGHUP), `restart` (SIGUSR2), SIGTERM/SIGINT drain | yes | |
 | Config file watching | yes | |
-| TLS, HTTPS, HTTP/2 over TLS, HTTP/3 | no | `tls` and `http3` are rejected at startup and by `photon check` (#0159, #0162) |
-| `tls.acme` | no | Rejected at startup (#0159) |
+| TLS (HTTPS), HTTP/2 by ALPN | yes | System OpenSSL 3 (`libssl-dev` to build); TLS 1.2 and 1.3; PEM (`tls.identity` + `tls.key`) or PKCS#12; SIGHUP swaps the certificate |
+| HTTP/3 | no | `http3` is rejected at startup (#0162) |
+| `tls.acme` | no | Rejected at startup (#0165); use certbot, below |
 | `"transport": "nw"` | no | Network.framework only |
 | `sws-bench` | no | Its load client uses Network.framework (#0156) |
 
@@ -76,6 +78,34 @@ On a Pi, keep `-j` at 2 or 3: a full debug build with tests needs several GB of 
 The manifest is evaluated on the build host. On a Linux host it leaves out the `ACME` target
 and `sws-bench`. A cross-compile from the Mac keeps them declared, and the platform conditions
 leave them out of the Linux binary.
+
+## HTTPS with certbot
+
+The static binary from the Mac has no TLS, because the Static Linux SDK has no OpenSSL. For HTTPS, build
+natively on the server: `apt install libssl-dev`, Swift from swiftly, then
+`swift build -c release --product photon`. Serve the site on port 80 first, so certbot can
+answer its HTTP-01 challenge through Photon (`/.well-known/acme-challenge/` is served from the
+root):
+
+```bash
+certbot certonly --webroot -w /srv/site -d example.com \
+  --deploy-hook "systemctl reload photon"
+```
+
+Then add TLS to the config. Photon reads certbot's files directly, and the deploy hook's reload
+(SIGHUP) swaps in each renewed certificate without dropping connections:
+
+```json
+{
+  "root": "/srv/site", "host": "0.0.0.0", "port": 80,
+  "tls": {"identity": "/etc/letsencrypt/live/example.com/fullchain.pem",
+          "key": "/etc/letsencrypt/live/example.com/privkey.pem", "port": 443},
+  "http2": {"enabled": true}
+}
+```
+
+Ports below 1024 need `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the systemd unit. The
+key file must be readable by the user Photon runs as.
 
 ## Tests on Linux
 
