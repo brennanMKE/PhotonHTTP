@@ -36,6 +36,13 @@ Install (builds from source and installs `/usr/local/bin/photon`; asks for your 
 curl -fsSL https://photon-http.sstools.co/install.sh | bash     # or scripts/install.sh from a checkout
 ```
 
+Or with [Homebrew](https://brew.sh) (also builds from source; needs Xcode 27 or later):
+
+```bash
+brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon
+```
+
 Serve a folder as a website, with `index.html` for `/` and every directory:
 
 ```bash

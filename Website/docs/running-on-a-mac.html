@@ -86,6 +86,14 @@ for your password. It never edits your shell files. Options (after <code>bash -s
 <p>From a checkout, <code>scripts/install.sh</code> builds and installs that checkout. Run the installer
 again to update. Uninstall with <code>sudo rm /usr/local/bin/photon</code>.</p>
 <p>Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org).</p>
+<h3 id="homebrew"><a class="anchor" href="#homebrew" aria-hidden="true">#</a>Homebrew</h3>
+<p>The repository is also a Homebrew tap. The formula builds the <code>main</code> branch from source, so it
+needs Xcode 27 or later, and installs <code>photon</code> into Homebrew's own <code>bin</code> without <code>sudo</code>:</p>
+<pre><code class="language-bash">brew tap brennanMKE/photonhttp https://github.com/brennanMKE/PhotonHTTP
+brew install --HEAD brennanMKE/photonhttp/photon</code></pre>
+<p>Update with <code>brew upgrade --fetch-HEAD photon</code>; uninstall with <code>brew uninstall photon</code>. If you
+used the install script before, remove its copy (<code>sudo rm /usr/local/bin/photon</code>) so that only
+one <code>photon</code> is on your <code>PATH</code>.</p>
 <h3 id="build-by-hand"><a class="anchor" href="#build-by-hand" aria-hidden="true">#</a>Build by hand</h3>
 <pre><code class="language-bash">swift build -c release -j 2 --product photon     # or scripts/build.sh
 .build/release/photon --help</code></pre>
