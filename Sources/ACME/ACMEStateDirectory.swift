@@ -1,4 +1,3 @@
-public import CryptoKit
 public import Foundation
 
 /// What the certificate manager remembers between runs besides keys and the chain (#0151):
@@ -103,16 +102,18 @@ public struct ACMEStateDirectory: Sendable {
 
     // MARK: Typed files
 
-    public func readKey(_ file: String) throws(ACMEStateError) -> P256.Signing.PrivateKey? {
+    /// A PEM private key (P-256 or RSA-2048), imported by `backend` (#0164).
+    public func readSigningKey(_ file: String, backend: any ACMECryptoBackend) throws(ACMEStateError) -> (any ACMESigningKey)? {
         guard let bytes = try read(file) else { return nil }
         do {
-            return try P256.Signing.PrivateKey(pemRepresentation: String(decoding: bytes, as: UTF8.self))
+            return try backend.importKey(pem: String(decoding: bytes, as: UTF8.self))
         } catch {
-            throw ACMEStateError(path: url(file).path, reason: "not a P-256 private key in PEM: \(error)")
+            throw ACMEStateError(path: url(file).path, reason: "not a P-256 or RSA-2048 private key in PEM: \(error)")
         }
     }
 
-    public func writeKey(_ file: String, _ key: P256.Signing.PrivateKey) throws(ACMEStateError) {
+    /// Writes `key` as PEM (`PRIVATE KEY`, PKCS#8), mode `0600`.
+    public func writeKey(_ file: String, _ key: any ACMESigningKey) throws(ACMEStateError) {
         try write(file, Array(key.pemRepresentation.utf8))
     }
 

@@ -1,5 +1,8 @@
+#if canImport(CommonCrypto) && canImport(CryptoKit)
 import CommonCrypto
 public import CryptoKit
+
+// Part of the macOS crypto backend (#0164): only `SecPKCS12Import` needs PKCS#12.
 
 /// Writes PKCS#12 (RFC 7292) bundles in memory (#0147), so a key generated in process and a
 /// chain from an ACME CA become a `SecIdentity` through `SecPKCS12Import` with
@@ -263,3 +266,4 @@ public enum PKCS12Error: Error, Sendable, Hashable {
     /// CommonCrypto returned this `CCCryptorStatus`.
     case cryptoFailed(status: Int32)
 }
+#endif

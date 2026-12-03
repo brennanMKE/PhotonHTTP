@@ -1,9 +1,8 @@
-public import CryptoKit
 import Foundation
 import Synchronization
 
 /// An RFC 8555 ACME client: a thin async runner around ``ACMEOrderFlow``. It signs each POST
-/// with the account key (ES256, `jwk` for newAccount, `kid` after), sends it through an
+/// with the account key (ES256 or RS256, `jwk` for newAccount, `kid` after), sends it through an
 /// ``ACMETransport``, presents challenges through an ``ACMEChallengeResponder`` and sleeps for
 /// polls. Everything else (nonces, badNonce retry, Retry-After, status handling) is the state
 /// machine's.
@@ -15,8 +14,11 @@ import Synchronization
 /// let client = ACMEClient(directory: .letsEncryptStaging, accountKey: key)
 /// _ = try await client.register(contact: ["mailto:ops@example.com"], termsOfServiceAgreed: true)
 /// let chain = try await client.issue(names: ["example.com", "www.example.com"],
-///                                    certificateKey: P256.Signing.PrivateKey(), responder: http01)
+///                                    certificateKey: try ACMECrypto.platform.generateKey(.p256), responder: http01)
 /// ```
+///
+/// Keys are ``ACMESigningKey``s from an ``ACMECryptoBackend`` (#0164); on macOS the
+/// CryptoKit `P256.Signing.PrivateKey` overloads wrap them.
 public final class ACMEClient: Sendable {
     public struct Options: Sendable, Hashable {
         /// The delay between polls when the CA sends no `Retry-After`.
@@ -39,7 +41,7 @@ public final class ACMEClient: Sendable {
     }
 
     public let directoryURL: ACMEDirectoryURL
-    public let accountKey: P256.Signing.PrivateKey
+    public let accountKey: any ACMESigningKey
     public let options: Options
     let transport: any ACMETransport
     let cache: Mutex<Cache>
@@ -49,7 +51,7 @@ public final class ACMEClient: Sendable {
     ///   - accountKey: the account key; persist it (`pemRepresentation`) and reuse it.
     ///   - accountURL: a stored account URL, to skip the account lookup.
     ///   - transport: defaults to ``URLSessionACMETransport`` with system trust.
-    public init(directory: ACMEDirectoryURL, accountKey: P256.Signing.PrivateKey, accountURL: String? = nil,
+    public init(directory: ACMEDirectoryURL, accountKey: any ACMESigningKey, accountURL: String? = nil,
                 transport: any ACMETransport = URLSessionACMETransport(), options: Options = Options()) {
         directoryURL = directory
         self.accountKey = accountKey
@@ -103,7 +105,7 @@ public final class ACMEClient: Sendable {
     ///   - profile: an ACME profile name, when the CA offers profiles.
     ///   - replaces: the RFC 9773 certificate ID (``ACMERenewalInfo/certificateID(of:)``) of
     ///     the certificate this one renews, sent as `newOrder.replaces`.
-    public func issue(names: [String], certificateKey: P256.Signing.PrivateKey,
+    public func issue(names: [String], certificateKey: any ACMESigningKey,
                       responder: any ACMEChallengeResponder, profile: String? = nil,
                       replaces: String? = nil) async throws -> ACMECertificateChain {
         precondition(!names.isEmpty, "an order needs at least one name")
@@ -130,7 +132,7 @@ public final class ACMEClient: Sendable {
             return (cache.directory, cache.nonce)
         }
         var configuration = ACMEOrderFlow.Configuration(directoryURL: directoryURL.url, directory: directory, nonce: nonce,
-                                                        accountKey: JWK(accountKey.publicKey), account: account, order: order)
+                                                        accountKey: accountKey.jwk, account: account, order: order)
         configuration.pollInterval = options.pollInterval
         configuration.maxPollInterval = options.maxPollInterval
         configuration.maxPollAttempts = options.maxPollAttempts
