@@ -36,7 +36,6 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     var conn: OpaquePointer?          // ngtcp2_conn *
     var streams: [Int64: QUICStreamTransport] = [:]
     var routeIDs: [QUICConnectionID] = []
-    var originalRoute: QUICConnectionID?
     var grantedBidirectional: UInt64
     var grantedUnidirectional: UInt64
     var expiry: UInt64 = .max
@@ -153,8 +152,11 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         let rv = photon_conn_read_pkt(conn, &path, &info, bytes, count, photon_quic_now())
         if rv != 0 {
             switch rv {
-            case NGTCP2_ERR_DRAINING, NGTCP2_ERR_CLOSING, NGTCP2_ERR_DROP_CONN:
-                terminate(nil)   // the peer closed, or the connection cannot continue
+            case NGTCP2_ERR_DRAINING, NGTCP2_ERR_CLOSING, NGTCP2_ERR_DROP_CONN, NGTCP2_ERR_RETRY:
+                // The peer closed, or the connection cannot continue. RETRY: a later Initial of a
+                // split ClientHello came first; drop the state (no Retry support) and let the
+                // client's retransmission start a fresh connection.
+                terminate(nil)
             case NGTCP2_ERR_CRYPTO:
                 var ccerr = ngtcp2_ccerr()
                 ngtcp2_ccerr_default(&ccerr)
@@ -168,7 +170,6 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
             }
             return
         }
-        refreshRoutes()
         flush()
     }
 
@@ -286,18 +287,29 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         quic = nil
     }
 
-    /// Routes this connection's current source connection IDs to it (they change as ngtcp2
-    /// issues and retires them).
-    func refreshRoutes() {
+    /// Routes datagrams for `id` (a connection ID this server issued for the connection, or the
+    /// client's original destination ID) to this connection. ngtcp2 reports every ID it issues
+    /// through get_new_connection_id and every one it retires through remove_connection_id, so
+    /// the routes are exact at all times: a client may use a new ID as soon as it sees it, even
+    /// in a packet that arrives before this connection's next read.
+    func addRoute(_ id: QUICConnectionID) {
+        guard !routeIDs.contains(id) else { return }
+        routeIDs.append(id)
+        engine.addRoute(id, to: self)
+    }
+
+    func removeRoute(_ id: QUICConnectionID) {
+        routeIDs.removeAll { $0 == id }
+        engine.removeRoute(id, of: self)
+    }
+
+    /// Routes the client's original destination ID and the ID ngtcp2 was created with.
+    func addInitialRoutes(original: QUICConnectionID) {
+        addRoute(original)
         guard let conn else { return }
-        let count = ngtcp2_conn_get_scid(conn, nil)
-        var cids = [ngtcp2_cid](repeating: ngtcp2_cid(), count: count)
+        var cids = [ngtcp2_cid](repeating: ngtcp2_cid(), count: ngtcp2_conn_get_scid(conn, nil))
         _ = ngtcp2_conn_get_scid(conn, &cids)
-        var current = cids.map(QUICConnectionID.init)
-        if let originalRoute { current.append(originalRoute) }
-        for id in routeIDs where !current.contains(id) { engine.removeRoute(id) }
-        for id in current where !routeIDs.contains(id) { engine.addRoute(id, to: self) }
-        routeIDs = current
+        for cid in cids { addRoute(QUICConnectionID(cid)) }
     }
 
     // MARK: Callback targets (engine thread, inside ngtcp2 calls)
@@ -368,7 +380,17 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
             QUICConnection.from(userData).streams[streamID]?.unblock()
             return 0
         }
-        callbacks.remove_connection_id = { _, _, _ in 0 }   // routes are refreshed after each read
+        callbacks.get_new_connection_id = { _, cid, token, length, userData in
+            guard let cid, photon_quic_fill_connection_id(cid, token, length) == 0 else {
+                return NGTCP2_ERR_CALLBACK_FAILURE
+            }
+            QUICConnection.from(userData).addRoute(QUICConnectionID(cid.pointee))
+            return 0
+        }
+        callbacks.remove_connection_id = { _, cid, userData in
+            if let cid { QUICConnection.from(userData).removeRoute(QUICConnectionID(cid.pointee)) }
+            return 0
+        }
         return callbacks
     }()
 }

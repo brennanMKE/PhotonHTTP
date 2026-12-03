@@ -36,6 +36,9 @@ public final class QUICListener: Sendable {
         }
     }
 
+    /// Whether this build can serve QUIC: it links OpenSSL 3.5 or later (QUIC TLS API).
+    public static var isAvailable: Bool { QUICEngine.initialized }
+
     public let configuration: Configuration
     let identityStore: TLSIdentityStore
     let engine = Mutex<QUICEngine?>(nil)

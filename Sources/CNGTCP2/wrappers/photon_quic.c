@@ -110,16 +110,20 @@ static void photon_quic_rand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ct
     (void)RAND_bytes(dest, (int)destlen);
 }
 
-static int photon_quic_new_connection_id(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
-                                         size_t cidlen, void *user_data) {
-    (void)conn;
-    (void)user_data;
+int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen) {
     if (RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
     cid->datalen = cidlen;
     if (ngtcp2_crypto_generate_stateless_reset_token(token, photon_reset_secret, sizeof photon_reset_secret, cid) != 0) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     return 0;
+}
+
+static int photon_quic_new_connection_id(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
+                                         size_t cidlen, void *user_data) {
+    (void)conn;
+    (void)user_data;
+    return photon_quic_fill_connection_id(cid, token, cidlen);
 }
 
 photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
@@ -141,7 +145,9 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
     callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
     callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
     callbacks.rand = photon_quic_rand;
-    callbacks.get_new_connection_id = photon_quic_new_connection_id;
+    if (callbacks.get_new_connection_id == NULL) {
+        callbacks.get_new_connection_id = photon_quic_new_connection_id;
+    }
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
@@ -227,6 +233,10 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
     return NULL;
 }
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn) { (void)conn; return NULL; }
+int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen) {
+    (void)cid; (void)token; (void)cidlen;
+    return -1;
+}
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn) { (void)conn; return NULL; }
 void photon_quic_conn_alpn(photon_quic_conn *conn, const unsigned char **data, unsigned int *length) {
     (void)conn;

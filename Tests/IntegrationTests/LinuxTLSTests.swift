@@ -12,14 +12,15 @@ import Testing
 
     final class Site {
         let directory: URL
-        init() throws {
+        init(http3: Bool = false) throws {
             directory = FileManager.default.temporaryDirectory.appending(path: "photon-tls-\(UInt64.random(in: 0...UInt64.max))")
             try FileManager.default.createDirectory(at: directory.appending(path: "site"), withIntermediateDirectories: true)
             try Data("hello tls\n".utf8).write(to: directory.appending(path: "site/index.html"))
             var big = [UInt8](repeating: 0, count: 2 << 20)
             for index in big.indices { big[index] = UInt8(truncatingIfNeeded: index &* 31 &+ index >> 11) }
             try Data(big).write(to: directory.appending(path: "site/big.bin"))
-            let config = #"{"root": "site", "port": 0, "tls": {"identity": "cert.pem", "key": "key.pem", "port": 0}, "http2": {"enabled": true}}"#
+            let h3 = http3 ? #", "http3": {}"# : ""
+            let config = #"{"root": "site", "port": 0, "host": "127.0.0.1", "tls": {"identity": "cert.pem", "key": "key.pem", "port": 0}, "http2": {"enabled": true}"# + h3 + "}"
             try Data(config.utf8).write(to: directory.appending(path: "http-config.json"))
         }
         deinit { try? FileManager.default.removeItem(at: directory) }

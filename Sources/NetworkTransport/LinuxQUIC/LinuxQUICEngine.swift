@@ -36,6 +36,9 @@ final class QUICEngine: @unchecked Sendable {
         var queue: [@Sendable () -> Void] = []
         var listening = true
         var stopped: [CheckedContinuation<Void, Never>] = []
+        /// The engine thread has ended: every connection is terminated, so work runs at once
+        /// on the caller's thread (it only finds `conn == nil` and resumes its waiters).
+        var finished = false
     }
     let commands = Mutex(Commands())
 
@@ -103,6 +106,7 @@ final class QUICEngine: @unchecked Sendable {
     }
 
     deinit {
+        Glibc.close(wakeFD)
         receiveBuffer.deallocate()
         sendBuffer.deallocate()
         pathStorage.deallocate()
@@ -112,8 +116,12 @@ final class QUICEngine: @unchecked Sendable {
 
     /// Runs `work` on the engine thread.
     func perform(_ work: @escaping @Sendable () -> Void) {
-        commands.withLock { $0.queue.append(work) }
-        wake()
+        let runNow = commands.withLock { state -> Bool in
+            if state.finished { return true }
+            state.queue.append(work)
+            return false
+        }
+        if runNow { work() } else { wake() }
     }
 
     func wake() {
@@ -125,8 +133,13 @@ final class QUICEngine: @unchecked Sendable {
     /// once the engine has stopped listening.
     func stopListening() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            commands.withLock { $0.listening = false; $0.stopped.append(continuation) }
-            wake()
+            let finished = commands.withLock { state -> Bool in
+                state.listening = false
+                if state.finished { return true }
+                state.stopped.append(continuation)
+                return false
+            }
+            if finished { continuation.resume() } else { wake() }
         }
     }
 
@@ -163,8 +176,17 @@ final class QUICEngine: @unchecked Sendable {
         for connection in Array(connections.values) { connection.terminate(nil) }
         for (_, context) in tlsContexts { photon_quic_ssl_ctx_free(context) }
         tlsContexts.removeAll()
-        Glibc.close(fd)
-        Glibc.close(wakeFD)
+        Glibc.close(fd)   // frees the port now; wakeFD stays open until deinit (wake() may still write)
+        // Work queued after the last loop pass would never run: run it here, and from now on at
+        // once in perform(_:). A task awaiting close() of a connection that already ended would
+        // otherwise wait forever (#0162: a SIGTERM shutdown hung after load).
+        let (work, stopped) = commands.withLock { state -> ([@Sendable () -> Void], [CheckedContinuation<Void, Never>]) in
+            state.finished = true
+            defer { state.queue.removeAll(); state.stopped.removeAll() }
+            return (state.queue, state.stopped)
+        }
+        for item in work { item() }
+        for continuation in stopped { continuation.resume() }
     }
 
     private func stopAccepting() {
@@ -239,10 +261,7 @@ final class QUICEngine: @unchecked Sendable {
         let connection = QUICConnection(engine: self, remote: remote, local: local)
         guard connection.open(context: context, header: &header, path: &path) else { return }
         connections[ObjectIdentifier(connection)] = connection
-        let original = QUICConnectionID(header.dcid)
-        connection.originalRoute = original
-        routes[original] = connection
-        connection.refreshRoutes()
+        connection.addInitialRoutes(original: QUICConnectionID(header.dcid))
         connection.receive(bytes, count: count, path: &path)
     }
 
@@ -262,7 +281,9 @@ final class QUICEngine: @unchecked Sendable {
     // MARK: Routing (engine-confined)
 
     func addRoute(_ id: QUICConnectionID, to connection: QUICConnection) { routes[id] = connection }
-    func removeRoute(_ id: QUICConnectionID) { routes.removeValue(forKey: id) }
+    func removeRoute(_ id: QUICConnectionID, of connection: QUICConnection) {
+        if routes[id] === connection { routes.removeValue(forKey: id) }
+    }
 
     func remove(_ connection: QUICConnection) {
         connections.removeValue(forKey: ObjectIdentifier(connection))
