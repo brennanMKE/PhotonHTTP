@@ -7,6 +7,11 @@ import Security
 /// The platform backend on Apple systems.
 public typealias PlatformACMECrypto = AppleACMECrypto
 
+extension ACMECrypto {
+    /// `nil`: this platform has an ACME crypto backend.
+    public static let unavailableReason: String? = nil
+}
+
 /// The macOS crypto backend (#0164): CryptoKit for P-256, SHA-256 and HMAC; Security for
 /// RSA-2048; ``PKCS12`` (CommonCrypto) + `SecPKCS12Import` (`kSecImportToMemoryOnly`) through
 /// ``InMemoryIdentity`` for TLS identities. Nothing is added to, read from or searched in a

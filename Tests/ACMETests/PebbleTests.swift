@@ -1,11 +1,16 @@
+#if canImport(Security) // Security.framework (PKCS#12 import, trust evaluation): macOS only (#0165)
 @testable import ACME
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import HTTP1
 import HTTPCore
 import HTTPTestSupport
 import NetworkTransport
+#if canImport(Security)
 import Security
+#endif
 import Synchronization
 import Testing
 
@@ -374,3 +379,4 @@ struct PhotonPebbleTests {
         }
     }
 }
+#endif

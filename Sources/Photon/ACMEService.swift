@@ -1,4 +1,3 @@
-#if canImport(ACME) // M18 ACME client: Apple platforms only until M19 #0159
 import ACME
 import ConfigFile
 import Foundation
@@ -288,33 +287,3 @@ final class ChangeSignal: Sendable {
         }
     }
 }
-#else
-import ConfigFile
-import HTTPCore
-import NetworkTransport
-
-/// No ACME client off Apple platforms yet (M19 #0159): `tls.acme` is rejected at startup with
-/// the rest of TLS, so no value of this type ever exists. It keeps `Restart` and
-/// `ServerMain` free of platform conditions.
-enum ACMEService: ServerComponent {
-    enum Change: Sendable {}
-
-    /// `nil` without `tls.acme`; with it, the error that says it is not available here.
-    static func make(_ settings: ServerSettings, environment: [String: String]) throws(ConfigFileError) -> ACMEService? {
-        guard settings.tls?.acme != nil else { return nil }
-        throw ConfigFileError(key: "tls.acme", "\"tls.acme\" is not available in the Linux build yet (M19 #0159)")
-    }
-
-    var identityStore: TLSIdentityStore { switch self {} }
-    var defersTLS: Bool { switch self {} }
-
-    func run(server: ServerHandle) async throws { switch self {} }
-    func connect(certificate: @escaping @Sendable (ServerStatus.Certificate?) -> Void,
-                 request: @escaping @Sendable (ServerStatus.CertificateRequest) -> Void,
-                 ready: (@Sendable () -> Void)?) { switch self {} }
-    var status: ServerStatus.Certificate? { switch self {} }
-    func requestRenewal(force: Bool) { switch self {} }
-    func prepare(_ next: ServerSettings) throws(ConfigFileError) -> Change? { switch self {} }
-    func commit(_ change: Change?) { switch self {} }
-}
-#endif

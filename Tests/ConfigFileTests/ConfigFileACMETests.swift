@@ -1,4 +1,3 @@
-#if canImport(ACME) // M18 ACME client: Apple platforms only until M19 #0159
 import ACME
 import Foundation
 import HTTPCore
@@ -245,4 +244,3 @@ extension ServerStatus.Certificate {
         self = try! decoder.decode(ServerStatus.Certificate.self, from: data)
     }
 }
-#endif

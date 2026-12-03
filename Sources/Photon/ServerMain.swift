@@ -263,14 +263,12 @@ enum ServerMain {
             let launch = Launch(options: options, environment: environment, arguments: arguments,
                                 configPath: configPath, status: status, running: running, acme: acme,
                                 deferredTLS: DeferredTLS(acme?.defersTLS ?? false))
-            #if canImport(ACME)
             if let acme {
                 // #0152: challenge answers (and the HTTPS redirect) in front of everything.
                 return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { next in
                     next.acmeFront(challenges: acme.challenges)
                 }
             }
-            #endif
             // Without `tls.acme` the chain is the one `makeHandler(environment:)` builds.
             return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { _ in
                 PassthroughMiddleware()

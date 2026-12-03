@@ -1,8 +1,12 @@
 @testable import ACME
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import NetworkTransport
+#if canImport(Security)
 import Security
+#endif
 import Synchronization
 import Testing
 
@@ -46,7 +50,7 @@ struct RecordingKey: ACMESigningKey {
 /// key it hands out a ``RecordingKey``. `makeTLSIdentity` refuses keys it did not make, so a
 /// test fails if anything bypasses the seam.
 struct RecordingCryptoBackend: ACMECryptoBackend {
-    let base = AppleACMECrypto()
+    let base = PlatformACMECrypto()
     let record = CryptoRecord()
 
     func generateKey(_ algorithm: ACMEKeyAlgorithm) throws -> any ACMESigningKey {
@@ -134,26 +138,28 @@ struct RecordingCryptoBackend: ACMECryptoBackend {
         defer { try? FileManager.default.removeItem(atPath: directory.path) }
         let key = P256.Signing.PrivateKey()
         // The seam writes what CryptoKit wrote before it, and reads what CryptoKit reads.
-        try directory.writeKey("a.pem", try AppleACMECrypto().importKey(pem: key.pemRepresentation))
+        try directory.writeKey("a.pem", try PlatformACMECrypto().importKey(pem: key.pemRepresentation))
         #expect(try directory.read("a.pem") == Array(key.pemRepresentation.utf8))
         let sec1 = PEM.encode(label: "EC PRIVATE KEY", der: ECKeyEncoding.sec1(key))
         try directory.write("b.pem", Array(sec1.utf8))
-        let read = try #require(try directory.readSigningKey("b.pem", backend: AppleACMECrypto()))
+        let read = try #require(try directory.readSigningKey("b.pem", backend: PlatformACMECrypto()))
         #expect(read.algorithm == .p256 && read.pkcs8 == ECKeyEncoding.pkcs8(key))
         #expect(try directory.readKey("b.pem")?.rawRepresentation == key.rawRepresentation)
         #expect(read.jwk == JWK(key.publicKey))
     }
 
     @Test func rejectsUnsupportedKeys() throws {
-        let crypto = AppleACMECrypto()
+        let crypto = PlatformACMECrypto()
         #expect(throws: (any Error).self) { try crypto.importKey(der: [0x30, 0x03, 0x02, 0x01, 0x00]) }
         #expect(throws: (any Error).self) { try crypto.importKey(pem: "no key here") }
+        #if canImport(CryptoKit)
         let p384 = P384.Signing.PrivateKey()
         #expect(throws: ACMECryptoError.self) { try crypto.importKey(der: [UInt8](p384.derRepresentation)) }
+        #endif
     }
 
     @Test func sha256AndHMACMatchKnownAnswers() {
-        let crypto = AppleACMECrypto()
+        let crypto = PlatformACMECrypto()
         // FIPS 180-2 "abc"; RFC 4231 test case 2.
         #expect(Base64URL.encode(crypto.sha256(Array("abc".utf8))) == "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0")
         let mac = crypto.hmacSHA256(key: Array("Jefe".utf8), message: Array("what do ya want for nothing?".utf8))
@@ -161,16 +167,17 @@ struct RecordingCryptoBackend: ACMECryptoBackend {
     }
 }
 
-/// RSA-2048 through the macOS backend (#0164): Security.framework keys, memory only.
+/// RSA-2048 through the platform backend: Security.framework keys, memory only, on macOS
+/// (#0164); OpenSSL on Linux (#0165).
 @Suite(.timeLimit(.minutes(1))) struct RSABackendTests {
-    static let crypto = AppleACMECrypto()
+    static let crypto = PlatformACMECrypto()
 
     @Test func generatesAndRoundTripsThroughPEM() throws {
         let key = try Self.crypto.generateKey(.rsa2048)
         #expect(key.algorithm == .rsa2048)
         let imported = try Self.crypto.importKey(pem: key.pemRepresentation)
         #expect(imported.pkcs8 == key.pkcs8 && imported.subjectPublicKeyInfo == key.subjectPublicKeyInfo)
-        let pkcs1 = try #require(key as? SecKeyRSASigningKey).pkcs1
+        guard case .rsaPKCS8(let pkcs1) = try ACMEKeyDER.classify(key.pkcs8) else { Issue.record("not RSA PKCS#8"); return }
         let bare = try Self.crypto.importKey(pem: PEM.encode(label: "RSA PRIVATE KEY", der: pkcs1))
         #expect(bare.pkcs8 == key.pkcs8)
         guard case .rsa(let n, let e) = key.jwk else { Issue.record("not an RSA JWK"); return }
@@ -223,13 +230,17 @@ struct RecordingCryptoBackend: ACMECryptoBackend {
         #expect(presented == [leaf])
     }
 
-    /// RS256 verification with an in-memory public `SecKey` (no keychain).
+    /// RS256 verification with an in-memory public `SecKey` (no keychain); OpenSSL on Linux.
     static func verify(_ signature: [UInt8], _ message: [UInt8], spki: [UInt8]) throws -> Bool {
+        #if !canImport(Security)
+        return OpenSSLTest.verify(spki: spki, signature: signature, message: message)
+        #else
         var reader = DERReader(spki)
         let bitString = try reader.read().children()[1]
         let pkcs1 = Array(bitString.content.dropFirst())
         let attributes: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPublic]
         let publicKey = try #require(SecKeyCreateWithData(Data(pkcs1) as CFData, attributes as CFDictionary, nil))
         return SecKeyVerifySignature(publicKey, .rsaSignatureMessagePKCS1v15SHA256, Data(message) as CFData, Data(signature) as CFData, nil)
+        #endif
     }
 }

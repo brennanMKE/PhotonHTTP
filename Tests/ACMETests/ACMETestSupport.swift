@@ -1,8 +1,12 @@
 @testable import ACME
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import HTTPTestSupport
+#if canImport(Network)
 import Network
+#endif
 import NetworkTransport
 import Synchronization
 import Testing
@@ -16,7 +20,11 @@ enum OpenSSL {
     }
 
     static var isOpenSSL3: Bool {
+        #if os(Linux)
+        true   // the distribution's OpenSSL 3 (libssl-dev's openssl)
+        #else
         executable.path.hasPrefix("/opt/homebrew")
+        #endif
     }
 
     /// Runs openssl with `files` written to a private temporary folder; `{name}` in arguments
@@ -73,6 +81,7 @@ enum Fixtures {
     }
 }
 
+#if canImport(Network)
 /// A loopback TLS handshake against a ``TCPListener`` serving `identity`. The client accepts
 /// any chain whose leaf equals `expectedLeaf` (no trust evaluation, no keychain) and returns
 /// the certificates the server presented, as Network.framework received them.
@@ -127,3 +136,4 @@ func handshake(tls serverTLS: TLSConfiguration, expectedLeaf: [UInt8]) async thr
 }
 
 struct TimeoutError: Error {}
+#endif

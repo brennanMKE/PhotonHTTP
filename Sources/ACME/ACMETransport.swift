@@ -52,12 +52,17 @@ public protocol ACMETransport: Sendable {
 
 /// ``ACMETransport`` over `URLSession` with ``AnchoredTrustDelegate``: an ephemeral session
 /// (no cookies, cache or credential storage) that trusts `anchors` only, in process, or the
-/// system roots when `anchors` is empty (Let's Encrypt). Never touches the keychain.
+/// system roots when `anchors` is empty (Let's Encrypt). Never touches the keychain. On Linux,
+/// requests with anchors go over OpenSSL instead (``OpenSSLAnchoredACMETransport``, #0165).
 public final class URLSessionACMETransport: ACMETransport {
     let session: URLSession
     let timeout: TimeInterval
     /// Anchors were given on a platform without Security.framework trust evaluation.
     let unsupportedAnchors: Bool
+    #if canImport(COpenSSL) && !canImport(Security)
+    /// Linux with anchors: OpenSSL checks the server against them (#0165).
+    let anchored: OpenSSLAnchoredACMETransport?
+    #endif
 
     /// - Parameters:
     ///   - anchors: DER roots to trust instead of the system's (Pebble's CA in tests).
@@ -73,8 +78,12 @@ public final class URLSessionACMETransport: ACMETransport {
         session = URLSession(configuration: configuration, delegate: AnchoredTrustDelegate(anchors: anchors), delegateQueue: nil)
         #else
         // FoundationNetworking (libcurl) never asks the delegate about server trust, so
-        // in-process anchors cannot be honoured; fail closed instead of trusting the system
-        // roots for a private CA (#0164, docs/spikes/acme-spike.md "Porting to Linux").
+        // in-process anchors cannot be honoured there. With OpenSSL (Linux, #0165) requests to
+        // a CA with anchors go over ``OpenSSLAnchoredACMETransport`` instead; without it they
+        // fail closed rather than trust the system roots for a private CA (#0164).
+        #if canImport(COpenSSL)
+        anchored = anchors.isEmpty ? nil : OpenSSLAnchoredACMETransport(anchors: anchors, timeout: timeout)
+        #endif
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
@@ -82,7 +91,11 @@ public final class URLSessionACMETransport: ACMETransport {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = seconds
         configuration.timeoutIntervalForResource = seconds * 2
+        #if canImport(COpenSSL)
+        unsupportedAnchors = false
+        #else
         unsupportedAnchors = !anchors.isEmpty
+        #endif
         session = URLSession(configuration: configuration)
         #endif
     }
@@ -93,6 +106,9 @@ public final class URLSessionACMETransport: ACMETransport {
     }
 
     public func send(_ request: ACMEHTTPRequest) async throws -> ACMEHTTPResponse {
+        #if canImport(COpenSSL) && !canImport(Security)
+        if let anchored { return try await anchored.send(request) }
+        #endif
         guard !unsupportedAnchors else {
             throw ACMEError.transport("custom trust anchors are not supported by this platform's URLSession")
         }

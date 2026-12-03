@@ -1,4 +1,5 @@
 public import Foundation
+import HTTPCore
 
 /// What the certificate manager remembers between runs besides keys and the chain (#0151):
 /// `metadata.json` in the state directory.
@@ -79,7 +80,7 @@ public struct ACMEStateDirectory: Sendable {
         if fchmod(fd, 0o600) != 0 { failure = "fchmod: \(Self.errnoText())" }
         var offset = 0
         while failure == nil, offset < bytes.count {
-            let written = bytes[offset...].withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            let written = bytes[offset...].withUnsafeBytes { Libc.write(fd, $0.baseAddress, $0.count) }
             if written < 0 {
                 if errno == EINTR { continue }
                 failure = "write: \(Self.errnoText())"

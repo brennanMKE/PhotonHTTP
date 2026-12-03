@@ -1,5 +1,7 @@
 @testable import ACME
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import Testing
 
@@ -250,6 +252,12 @@ import Testing
             let untrusted = URLSessionACMETransport(anchors: [], timeout: .seconds(10))
             await #expect(throws: (any Error).self) {
                 _ = try await untrusted.send(ACMEHTTPRequest(method: .get, url: "https://127.0.0.1:\(port)/directory"))
+            }
+
+            // Anchored to another root: rejected (#0165: OpenSSL on Linux, in process).
+            let wrong = URLSessionACMETransport(anchors: [try Fixtures.issuedChain().2], timeout: .seconds(10))
+            await #expect(throws: (any Error).self) {
+                _ = try await wrong.send(ACMEHTTPRequest(method: .get, url: "https://127.0.0.1:\(port)/directory"))
             }
         }
     }

@@ -56,32 +56,19 @@ var libraries: [Library] = [
     Library("HTTPTestSupport", dependencies: ["HTTPCore", "HTTP1"]),
 ]
 
-// ACME (M18) needs CryptoKit and Security.framework: Apple platforms only until M19 #0159
-// gives it an OpenSSL path. The manifest is evaluated on the build host, so a native Linux
-// build leaves it out; Linux binaries cross-compiled on a Mac use products that do not need it.
-#if !os(Linux)
-libraries.append(Library("ACME", dependencies: ["HTTPCore", "NetworkTransport"], testDependencies: ["HTTPTestSupport"]))
-#endif
-let acmeDependency: [Target.Dependency] = {
-    #if os(Linux)
-    return []
-    #else
-    return [.target(name: "ACME", condition: .when(platforms: [.macOS]))]
-    #endif
-}()
+// ACME (M18): CryptoKit and Security.framework on macOS, the system OpenSSL on Linux (#0165).
+// A target dependency takes one condition, so ACME is linked everywhere; without the OpenSSL
+// trait (static musl builds) it has no crypto backend and `tls.acme` is refused at startup.
+libraries.append(Library("ACME", dependencies: ["HTTPCore", "NetworkTransport", "COpenSSL"], testDependencies: ["HTTPTestSupport"]))
+let acmeDependency: [Target.Dependency] = [.target(name: "ACME")]
 
 func dependencies(_ names: [String]) -> [Target.Dependency] {
-    #if os(Linux)
-    let names = names.filter { $0 != "ACME" }   // not declared on a Linux host
-    #endif
-    return names.map { name -> Target.Dependency in
+    names.map { name -> Target.Dependency in
         // System-library shims that only exist off Apple platforms (M19, #0154).
         // TLS on Linux over the system OpenSSL (#0159); the trait lets static (musl) builds,
         // which have no libssl, leave it out.
         if name == "COpenSSL" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
         if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
-        // Apple-only features (ACME, M18): sources check `canImport(ACME)`.
-        if name == "ACME" { return .target(name: name, condition: .when(platforms: [.macOS])) }
         return .target(name: name)
     }
 }

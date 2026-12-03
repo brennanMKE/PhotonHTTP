@@ -1,8 +1,13 @@
+#if canImport(Security) // Security.framework (PKCS#12 import, trust evaluation): macOS only (#0165)
 @testable import ACME
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import NetworkTransport
+#if canImport(Security)
 import Security
+#endif
 import Testing
 
 /// PKCS#12 bundles written in Swift are accepted by `SecPKCS12Import` (memory only) and by
@@ -283,3 +288,4 @@ import Testing
         #expect(legacy < .seconds(1))
     }
 }
+#endif

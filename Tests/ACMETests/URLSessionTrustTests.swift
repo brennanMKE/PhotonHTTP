@@ -13,12 +13,24 @@ import Testing
         identity: TLSIdentity,
         _ body: @Sendable (UInt16) async throws -> T
     ) async throws -> T {
+        #if canImport(Network)
         let listener = try TCPListener(configuration: .init(host: "127.0.0.1", port: 0),
                                        tls: TLSConfiguration(identity: identity, alpn: ["http/1.1"]))
+        #else
+        let listener = try TLSSocketListener(configuration: .init(host: "127.0.0.1", port: 0),
+                                             tls: TLSConfiguration(identity: identity, alpn: ["http/1.1"]))
+        #endif
         let port = try await listener.start()
         return try await withThrowingTaskGroup(of: T?.self) { group in
             group.addTask {
                 for try await connection in listener.connections {
+                    #if !canImport(Network)
+                    // Linux (#0165): the handshake runs on the connection's task.
+                    guard (try? await connection.handshake()) != nil else {
+                        await connection.close(.protocolError)
+                        continue
+                    }
+                    #endif
                     var buffer = ByteBuffer(capacity: 4096)
                     var head: [UInt8] = []
                     while !head.ends(with: Array("\r\n\r\n".utf8)) {
@@ -39,6 +51,7 @@ import Testing
         }
     }
 
+    #if canImport(Security)   // AnchoredTrustDelegate: Security.framework trust evaluation
     @Test(.timeLimit(.minutes(1)))
     func trustsAPrivateRootInProcessOnly() async throws {
         let (key, chain, root) = try Fixtures.issuedChain()
@@ -68,6 +81,7 @@ import Testing
             await #expect(throws: (any Error).self) { _ = try await wrong.data(from: url) }
         }
     }
+    #endif
 }
 
 extension Array where Element == UInt8 {

@@ -323,11 +323,7 @@ enum ControlCommand: String {
         }
         print("\(absolute): valid")
         if settings.tls?.acme != nil, let acme = settings.tls?.acme {
-            #if canImport(ACME)
             let directory = acme.directoryURL.description
-            #else
-            let directory = acme.directory
-            #endif
             print("acme: certificate for \(settings.acmeNames.joined(separator: ", ")) from \(directory)"
                   + (acme.directory == "letsencrypt" ? " (Let's Encrypt production: try \"letsencrypt-staging\" first)" : ""))
         }
@@ -445,7 +441,6 @@ enum ControlCommand: String {
     /// network: the names, the EAB key's variable, the CA roots file, and a state directory
     /// path that is a folder if it exists.
     static func checkACME(_ settings: ServerSettings, environment: [String: String]) throws(ConfigFileError) {
-        #if canImport(ACME)
         guard let configuration = try settings.acmeConfiguration(environment: environment) else { return }
         _ = try settings.acmeTrustAnchors()
         var isDirectory: ObjCBool = false
@@ -453,11 +448,6 @@ enum ControlCommand: String {
             throw ConfigFileError(key: "tls.acme.stateDirectory",
                                   "\"tls.acme.stateDirectory\": \(configuration.stateDirectory) exists and is not a folder")
         }
-        #else
-        if settings.tls?.acme != nil {
-            throw ConfigFileError(key: "tls.acme", "\"tls.acme\" is not available in the Linux build yet (M19 #0159)")
-        }
-        #endif
     }
 
     /// The running server's status file for `cert status` / `cert renew`, or an exit status.

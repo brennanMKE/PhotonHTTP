@@ -1,6 +1,4 @@
-#if canImport(ACME) // M18 ACME client: Apple platforms only until M19 #0159
 public import ACME
-#endif
 public import Foundation
 
 extension ServerStatus {
@@ -26,7 +24,6 @@ extension ServerStatus {
         public var lastErrorAt: Date?
         public var consecutiveFailures: Int
 
-        #if canImport(ACME)
         public init(_ status: ACMECertificateStatus) {
             names = status.names
             directory = status.directory
@@ -47,7 +44,6 @@ extension ServerStatus {
             lastErrorAt = status.lastErrorAt
             consecutiveFailures = status.consecutiveFailures
         }
-        #endif
 
         /// `photon cert status`: one `label: value` line each.
         public var lines: [String] {

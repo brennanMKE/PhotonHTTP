@@ -1,8 +1,8 @@
 # Running on Linux
 
 PhotonHTTP builds and runs on Linux with **HTTP/1.1 and HTTP/2, cleartext and over TLS**
-(M19 phases 1–2). TLS uses the system OpenSSL 3. HTTP/3 and the built-in ACME client are
-macOS-only for now (#0162, #0165); use certbot for certificates on Linux.
+(M19 phases 1–2). TLS and the built-in ACME client (`tls.acme`, #0165) use the system
+OpenSSL 3. HTTP/3 is macOS-only for now (#0162). Certificates come from `tls.acme` or certbot.
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.
 
@@ -17,7 +17,7 @@ Mac with the Swift Static Linux SDK.
 | Config file watching | yes | |
 | TLS (HTTPS), HTTP/2 by ALPN | yes | System OpenSSL 3 (`libssl-dev` to build); TLS 1.2 and 1.3; PEM (`tls.identity` + `tls.key`) or PKCS#12; SIGHUP swaps the certificate |
 | HTTP/3 | no | `http3` is rejected at startup (#0162) |
-| `tls.acme` | no | Rejected at startup (#0165); use certbot, below |
+| `tls.acme` | yes | OpenSSL backend (#0165): P-256/RSA-2048 keys, HTTP-01 on the cleartext port. A private CA's `caCertificates` are checked in process over OpenSSL; Let's Encrypt uses `URLSession` and the system CA bundle (`ca-certificates`). `startup: "wait"` needs a graceful restart, which cannot share a port on Linux yet. Not in builds without the `OpenSSL` trait (the static binary): rejected at startup |
 | `"transport": "nw"` | no | Network.framework only |
 | `sws-bench` | no | Its load client uses Network.framework (#0156) |
 
@@ -75,9 +75,9 @@ scripts/linux/test-remote.sh yoyo --filter HTTP1Tests
 
 On a Pi, keep `-j` at 2 or 3: a full debug build with tests needs several GB of RAM.
 
-The manifest is evaluated on the build host. On a Linux host it leaves out the `ACME` target
-and `sws-bench`. A cross-compile from the Mac keeps them declared, and the platform conditions
-leave them out of the Linux binary.
+The manifest is evaluated on the build host. On a Linux host it leaves out `sws-bench`. The
+`ACME` target builds everywhere: with the `OpenSSL` trait (the default) its crypto is OpenSSL;
+without it (the static binary) it has no crypto backend and `tls.acme` is rejected at startup.
 
 ## HTTPS with certbot
 
