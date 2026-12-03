@@ -1,9 +1,9 @@
 #if !canImport(Network) && !canImport(COpenSSL)
 import Synchronization
 
-// Linux (M19 phase 1, #0156): no TLS yet. These stand-ins keep the `photon` executable's TLS
-// paths compiling; loading an identity fails with a message that says why. TLS over system
-// OpenSSL replaces them in #0159.
+// Linux builds without the OpenSSL trait (static musl builds, #0159): no TLS. These stand-ins
+// keep the `photon` executable's TLS paths compiling; loading an identity fails with a message
+// that says why.
 
 /// A TLS identity. On this platform none can be loaded yet (#0159).
 public struct TLSIdentity: Sendable {
@@ -42,7 +42,7 @@ public enum TLSIdentityError: Error, Sendable, Hashable, CustomStringConvertible
     case unavailable
 
     public var description: String {
-        "TLS is not available in the Linux build yet (M19 #0159); remove \"tls\" (and \"http3\") from the configuration"
+        "this build has no TLS (built without the OpenSSL trait, for example a static musl build); build natively with libssl-dev for HTTPS, or remove \"tls\" (and \"http3\") from the configuration"
     }
 }
 #endif

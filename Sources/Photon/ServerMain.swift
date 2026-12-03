@@ -384,8 +384,11 @@ enum ServerMain {
             if let keyPath = settings.resolvedKeyPath {
                 #if canImport(Network)
                 throw ConfigFileError(key: "tls.key", "\"tls.key\" (a PEM certificate and key) is supported on Linux; on macOS use a PKCS#12 \"identity\" (docs/guide/tls.md)")
-                #else
+                #elseif OpenSSL
                 return try TLSIdentity(pemCertificatePath: path, keyPath: keyPath, password: password)
+                #else
+                _ = keyPath
+                throw TLSIdentityError.unavailable
                 #endif
             }
             return try TLSIdentity(pkcs12Path: path, password: password)
