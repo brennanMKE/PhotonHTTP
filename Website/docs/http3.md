@@ -1,7 +1,8 @@
 # HTTP/3
 
 PhotonHTTP serves HTTP/3 (RFC 9114) over QUIC. It has no QUIC stack of its own: QUIC,
-TLS 1.3, loss recovery and congestion control come from Network.framework (`NWProtocolQUIC`).
+TLS 1.3, loss recovery and congestion control come from Network.framework (`NWProtocolQUIC`) on
+macOS, and from ngtcp2 over OpenSSL 3.5 on Linux ([Running on Linux](https://photon-http.sstools.co/docs/linux.md)).
 HTTP/3 framing, stream handling and QPACK header compression are written in Swift in the
 `HTTP3` and `QPACK` targets. The QUIC listener runs next to the TCP listeners in the same
 `Server`, and HTTPS responses tell clients where to find it with an `Alt-Svc` header.

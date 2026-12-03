@@ -49,6 +49,7 @@
 <li><a href="getting-started.html" aria-current="page">Getting started</a></li>
 <li><a href="overview.html">Overview and architecture</a></li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a></li>
+<li><a href="linux.html">Running on Linux</a></li>
 <li><a href="static-sites.html">Static websites</a></li>
 <li><a href="dynamic-sites.html">Dynamic websites</a></li>
 <li><a href="tls.html">TLS</a></li>
@@ -74,8 +75,8 @@
 compression, logs or more than one site.</p>
 <h2 id="requirements"><a class="anchor" href="#requirements" aria-hidden="true">#</a>Requirements</h2>
 <ul>
-<li>macOS 15 or later. PhotonHTTP is built on Darwin and Network.framework and is not built or
-tested on Linux.</li>
+<li>macOS 15 or later for the installer below. PhotonHTTP also runs on Linux (HTTP/1.1, HTTP/2
+and HTTP/3); see <a href="linux.html">Running on Linux</a> for building and deploying there.</li>
 <li>A Swift 6.4 toolchain, from Xcode or <a href="https://www.swift.org/install/macos/" rel="noopener">swift.org</a>. The
 installer builds from source.</li>
 </ul>
@@ -138,6 +139,7 @@ requests. <code>photon check</code> validates a config, and <code>photon reload<
 virtual hosts and authentication.</li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a>: every command and config key, certificates, ports
 80 and 443, LaunchAgents, logs, reload.</li>
+<li><a href="linux.html">Running on Linux</a>: building for a Linux server, HTTPS and HTTP/3, systemd.</li>
 <li><a href="tls.html">TLS</a>: HTTPS, HTTP/2 and HTTP/3 with a PKCS#12 identity loaded in memory, never the
 keychain.</li>
 <li><a href="dynamic-sites.html">Dynamic websites</a>: proxy paths to a local app, or write handlers in Swift

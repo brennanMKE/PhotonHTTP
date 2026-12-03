@@ -3,21 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PhotonHTTP · a fast, modular web server for the Mac</title>
-<meta name="description" content="PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 and later, written in Swift 6 with no package dependencies.">
+<title>PhotonHTTP · a fast, modular web server for macOS and Linux</title>
+<meta name="description" content="PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15+ and Linux, written in Swift 6 with no package dependencies.">
 <link rel="canonical" href="https://photon-http.sstools.co/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="PhotonHTTP">
-<meta property="og:title" content="PhotonHTTP · a fast, modular web server for the Mac">
-<meta property="og:description" content="HTTP/1.1, HTTP/2 and HTTP/3 for macOS 15+, written in Swift 6 with zero dependencies. Serve a folder with one command.">
+<meta property="og:title" content="PhotonHTTP · a fast, modular web server for macOS and Linux">
+<meta property="og:description" content="HTTP/1.1, HTTP/2 and HTTP/3 for macOS 15+ and Linux, written in Swift 6 with zero dependencies. Serve a folder with one command.">
 <meta property="og:url" content="https://photon-http.sstools.co/">
 <meta property="og:image" content="https://photon-http.sstools.co/images/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="PhotonHTTP">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="PhotonHTTP · a fast, modular web server for the Mac">
-<meta name="twitter:description" content="HTTP/1.1, HTTP/2 and HTTP/3 for macOS 15+, written in Swift 6 with zero dependencies. Serve a folder with one command.">
+<meta name="twitter:title" content="PhotonHTTP · a fast, modular web server for macOS and Linux">
+<meta name="twitter:description" content="HTTP/1.1, HTTP/2 and HTTP/3 for macOS 15+ and Linux, written in Swift 6 with zero dependencies. Serve a folder with one command.">
 <meta name="twitter:image" content="https://photon-http.sstools.co/images/og.png">
 <link rel="alternate" type="text/markdown" href="llms.txt" title="llms.txt">
 <link rel="preload" as="image" href="images/hero.png">
@@ -26,7 +26,7 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "PhotonHTTP",
-  "description": "A fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 and later, written in Swift 6 with no package dependencies.",
+  "description": "A fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 and later and Linux, written in Swift 6 with no package dependencies.",
   "url": "https://photon-http.sstools.co/",
   "codeRepository": "https://github.com/brennanMKE/PhotonHTTP",
   "sameAs": "https://github.com/brennanMKE/PhotonHTTP",
@@ -34,7 +34,7 @@
   "installUrl": "https://photon-http.sstools.co/docs/getting-started.html",
   "image": "https://photon-http.sstools.co/images/og.png",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "macOS 15+",
+  "operatingSystem": "macOS 15+, Linux",
   "programmingLanguage": "Swift",
   "softwareRequirements": "Swift 6.4 toolchain",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -64,8 +64,8 @@
   <div class="hero">
     <div class="wrap">
       <div class="hero-copy">
-        <span class="eyebrow">HTTP/1.1 · HTTP/2 · HTTP/3 for macOS</span>
-        <h1>A fast, modular web server <em>for the Mac.</em></h1>
+        <span class="eyebrow">HTTP/1.1 · HTTP/2 · HTTP/3 for macOS and Linux</span>
+        <h1>A fast, modular web server <em>for macOS and Linux.</em></h1>
         <p class="lede">PhotonHTTP is written in Swift 6 with Swift Concurrency and no package
         dependencies. Serve a folder with one command, run a full site from one JSON file, or
         compose its components into your own Swift server.</p>
@@ -75,7 +75,7 @@
           <a class="btn" href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
         </div>
         <ul class="facts">
-          <li>macOS 15 or later</li>
+          <li>macOS 15 or later, and Linux</li>
           <li>Swift 6, strict concurrency</li>
           <li>Zero package dependencies</li>
         </ul>
@@ -95,7 +95,8 @@
           <p>Clones the repository, builds a release binary with your Swift toolchain and installs
           <code>photon</code> to <code>/usr/local/bin</code>, asking for your password only if that folder needs sudo.</p>
 <pre><code><span class="prompt">$ </span>curl -fsSL https://photon-http.sstools.co/install.sh | bash</code></pre>
-          <p class="note">Needs macOS 15+ and a Swift 6.4 toolchain (Xcode or swift.org).
+          <p class="note">On macOS 15+, with a Swift 6.4 toolchain (Xcode or swift.org). For Linux,
+          see <a href="docs/linux.html">Running on Linux</a>.
           Options: <code>--prefix DIR</code>, <code>--version REF</code>.
           <a href="docs/getting-started.html#install">More</a></p>
         </div>
@@ -181,9 +182,11 @@
           handlers, keep only what you need. <a href="docs/choosing-components.html">Choosing components</a></p>
         </div>
         <div class="feature">
-          <h3>Built for macOS</h3>
-          <p>BSD sockets, kqueue and <code>sendfile</code> for cleartext; Network.framework for TLS
-          and QUIC. Binds <code>127.0.0.1</code> unless you ask otherwise. <a href="docs/running-on-a-mac.html">Running on a Mac</a></p>
+          <h3>Built for macOS, runs on Linux</h3>
+          <p>On macOS: BSD sockets, kqueue and <code>sendfile</code> for cleartext; Network.framework for TLS
+          and QUIC. On Linux: epoll, OpenSSL for TLS and ngtcp2 for QUIC, with the same config file.
+          Binds <code>127.0.0.1</code> unless you ask otherwise. <a href="docs/running-on-a-mac.html">Running on a Mac</a> ·
+          <a href="docs/linux.html">Running on Linux</a></p>
         </div>
       </div>
     </div>
@@ -258,7 +261,7 @@ try await server.run()</code></pre>
 
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="docs/">Docs</a> ·
     <a href="llms.txt">llms.txt</a></p>
   </div>

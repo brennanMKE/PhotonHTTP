@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Documentation · PhotonHTTP</title>
-<meta name="description" content="Guides for running PhotonHTTP on a Mac and building your own server from its components.">
+<meta name="description" content="Guides for running PhotonHTTP on a Mac or on Linux and building your own server from its components.">
 <link rel="canonical" href="https://photon-http.sstools.co/docs/">
 <link rel="alternate" type="text/markdown" href="index.md" title="Markdown">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="PhotonHTTP">
 <meta property="og:title" content="Documentation · PhotonHTTP">
-<meta property="og:description" content="Guides for running PhotonHTTP on a Mac and building your own server from its components.">
+<meta property="og:description" content="Guides for running PhotonHTTP on a Mac or on Linux and building your own server from its components.">
 <meta property="og:url" content="https://photon-http.sstools.co/docs/">
 <meta property="og:image" content="https://photon-http.sstools.co/images/og.png">
 <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="PhotonHTTP">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Documentation · PhotonHTTP">
-<meta name="twitter:description" content="Guides for running PhotonHTTP on a Mac and building your own server from its components.">
+<meta name="twitter:description" content="Guides for running PhotonHTTP on a Mac or on Linux and building your own server from its components.">
 <meta name="twitter:image" content="https://photon-http.sstools.co/images/og.png">
 <link rel="icon" type="image/png" sizes="32x32" href="../images/favicon-32.png">
 <link rel="apple-touch-icon" href="../images/apple-touch-icon.png">
@@ -49,6 +49,7 @@
 <li><a href="getting-started.html">Getting started</a></li>
 <li><a href="overview.html">Overview and architecture</a></li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a></li>
+<li><a href="linux.html">Running on Linux</a></li>
 <li><a href="static-sites.html">Static websites</a></li>
 <li><a href="dynamic-sites.html">Dynamic websites</a></li>
 <li><a href="tls.html">TLS</a></li>
@@ -72,6 +73,7 @@
 <h2 id="run-a-site"><a class="anchor" href="#run-a-site" aria-hidden="true">#</a>Run a site</h2>
 <div class="cards">
 <a class="card" href="running-on-a-mac.html"><strong>Running on a Mac</strong><span>The photon command line and control commands, the complete http-config.json reference, certificates, public binding, LaunchAgents, logs, reload, restart and shutdown.</span></a>
+<a class="card" href="linux.html"><strong>Running on Linux</strong><span>What works on Linux, building a static or an Ubuntu binary from the Mac, HTTPS and HTTP/3 with certbot, firewalls, systemd, tests.</span></a>
 <a class="card" href="static-sites.html"><strong>Static websites</strong><span>StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.</span></a>
 <a class="card" href="dynamic-sites.html"><strong>Dynamic websites</strong><span>In-process Swift with Router and WebSockets; reverse proxy to local apps; Apache mod_proxy mapping; a production checklist.</span></a>
 <a class="card" href="tls.html"><strong>TLS</strong><span>PKCS#12 identities loaded in memory (never the keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely.</span></a>
@@ -80,7 +82,7 @@
 <h2 id="protocols"><a class="anchor" href="#protocols" aria-hidden="true">#</a>Protocols</h2>
 <div class="cards">
 <a class="card" href="http1.html"><strong>HTTP/1.1</strong><span>The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.</span></a>
-<a class="card" href="http3.html"><strong>HTTP/3</strong><span>QUIC from Network.framework, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.</span></a>
+<a class="card" href="http3.html"><strong>HTTP/3</strong><span>QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.</span></a>
 <a class="card" href="websockets.html"><strong>WebSockets</strong><span>In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.</span></a>
 </div>
 <h2 id="build-your-own-server"><a class="anchor" href="#build-your-own-server" aria-hidden="true">#</a>Build your own server</h2>

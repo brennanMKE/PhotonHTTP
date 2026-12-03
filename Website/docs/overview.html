@@ -49,6 +49,7 @@
 <li><a href="getting-started.html">Getting started</a></li>
 <li><a href="overview.html" aria-current="page">Overview and architecture</a></li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a></li>
+<li><a href="linux.html">Running on Linux</a></li>
 <li><a href="static-sites.html">Static websites</a></li>
 <li><a href="dynamic-sites.html">Dynamic websites</a></li>
 <li><a href="tls.html">TLS</a></li>
@@ -71,10 +72,11 @@
 <li><a href="#requests-handlers-and-the-chain">Requests, handlers and the chain</a></li>
 <li><a href="#lifecycle">Lifecycle</a></li>
 </ul></details>
-<p>PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server for <strong>macOS 15 or later</strong>, written in
+<p>PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server for <strong>macOS 15 or later and Linux</strong>, written in
 Swift 6 with strict concurrency and <strong>no package dependencies</strong>. It uses Darwin (POSIX sockets,
-kqueue, <code>sendfile(2)</code>, zlib, libcompression) and Network.framework (TLS, QUIC). It is not built
-or tested on Linux.</p>
+kqueue, <code>sendfile(2)</code>, zlib, libcompression) and Network.framework (TLS, QUIC). On Linux it
+builds with epoll in place of kqueue, OpenSSL for TLS and ngtcp2 for QUIC, and serves HTTP/1.1,
+HTTP/2 and HTTP/3 (<a href="linux.html">Running on Linux</a>).</p>
 <p>It comes in two forms:</p>
 <ul>
 <li><strong>The <code>photon</code> executable</strong>: one binary configured by a JSON file

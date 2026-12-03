@@ -28,23 +28,24 @@ OUT = os.path.join(WEB, "docs")
 GITHUB = "https://github.com/brennanMKE/PhotonHTTP"
 SITE = "https://photon-http.sstools.co"
 SUMMARY = ("PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 "
-           "and later, written in Swift 6 with Swift Concurrency and no package dependencies. "
+           "and later and Linux, written in Swift 6 with Swift Concurrency and no package dependencies. "
            "Run it as the `photon` command, configured by one JSON file, or compose its "
            "components into your own Swift server.")
 
 # Every docs page, in sidebar order: (name, title, description, group, source).
 # source "guide" is docs/guide/<name>.md; "inline" is markdown defined in this script.
 PAGES = [
-    ("index", "Documentation", "Guides for running PhotonHTTP on a Mac and building your own server from its components.", None, "inline"),
+    ("index", "Documentation", "Guides for running PhotonHTTP on a Mac or on Linux and building your own server from its components.", None, "inline"),
     ("getting-started", "Getting started", "Install the photon command with one line and serve any folder as a static website with photon serve.", "Start here", "inline"),
     ("overview", "Overview and architecture", "Core and optional components, HTTP/1.1, HTTP/2 and HTTP/3, the transports, the concurrency model and the handler chain.", "Start here", "guide"),
     ("running-on-a-mac", "Running on a Mac", "The photon command line and control commands, the complete http-config.json reference, certificates, public binding, LaunchAgents, logs, reload, restart and shutdown.", "Run a site", "guide"),
+    ("linux", "Running on Linux", "What works on Linux, building a static or an Ubuntu binary from the Mac, HTTPS and HTTP/3 with certbot, firewalls, systemd, tests.", "Run a site", "guide"),
     ("static-sites", "Static websites", "StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.", "Run a site", "guide"),
     ("dynamic-sites", "Dynamic websites", "In-process Swift with Router and WebSockets; reverse proxy to local apps; Apache mod_proxy mapping; a production checklist.", "Run a site", "guide"),
     ("tls", "TLS", "PKCS#12 identities loaded in memory (never the keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely.", "Run a site", "guide"),
     ("acme", "Let's Encrypt certificates", "The built-in ACME client: tls.acme, port 80, staging first, rate limits, the state folder, startup modes, redirect, ARI renewal, photon cert status and renew, troubleshooting.", "Run a site", "guide"),
     ("http1", "HTTP/1.1", "The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.", "Protocols", "guide"),
-    ("http3", "HTTP/3", "QUIC from Network.framework, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.", "Protocols", "guide"),
+    ("http3", "HTTP/3", "QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.", "Protocols", "guide"),
     ("websockets", "WebSockets", "In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.", "Protocols", "guide"),
     ("choosing-components", "Choosing components", "Every target and library product, what it depends on and when to include it; building your own server as a Swift package.", "Build your own server", "guide"),
     ("performance", "Performance notes", "Benchmark results against nginx, lighttpd, h2o, Apache and Caddy, per-request costs, and what they mean for configuration.", "Build your own server", "guide"),
@@ -59,8 +60,8 @@ compression, logs or more than one site.
 
 ## Requirements
 
-- macOS 15 or later. PhotonHTTP is built on Darwin and Network.framework and is not built or
-  tested on Linux.
+- macOS 15 or later for the installer below. PhotonHTTP also runs on Linux (HTTP/1.1, HTTP/2
+  and HTTP/3); see [Running on Linux](linux.md) for building and deploying there.
 - A Swift 6.4 toolchain, from Xcode or [swift.org](https://www.swift.org/install/macos/). The
   installer builds from source.
 
@@ -176,6 +177,7 @@ requests. `photon check` validates a config, and `photon reload`, `photon status
   virtual hosts and authentication.
 - [Running on a Mac](running-on-a-mac.md): every command and config key, certificates, ports
   80 and 443, LaunchAgents, logs, reload.
+- [Running on Linux](linux.md): building for a Linux server, HTTPS and HTTP/3, systemd.
 - [TLS](tls.md): HTTPS, HTTP/2 and HTTP/3 with a PKCS#12 identity loaded in memory, never the
   keychain.
 - [Dynamic websites](dynamic-sites.md): proxy paths to a local app, or write handlers in Swift

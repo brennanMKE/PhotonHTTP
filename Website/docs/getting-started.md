@@ -5,8 +5,8 @@ compression, logs or more than one site.
 
 ## Requirements
 
-- macOS 15 or later. PhotonHTTP is built on Darwin and Network.framework and is not built or
-  tested on Linux.
+- macOS 15 or later for the installer below. PhotonHTTP also runs on Linux (HTTP/1.1, HTTP/2
+  and HTTP/3); see [Running on Linux](https://photon-http.sstools.co/docs/linux.md) for building and deploying there.
 - A Swift 6.4 toolchain, from Xcode or [swift.org](https://www.swift.org/install/macos/). The
   installer builds from source.
 
@@ -122,6 +122,7 @@ requests. `photon check` validates a config, and `photon reload`, `photon status
   virtual hosts and authentication.
 - [Running on a Mac](https://photon-http.sstools.co/docs/running-on-a-mac.md): every command and config key, certificates, ports
   80 and 443, LaunchAgents, logs, reload.
+- [Running on Linux](https://photon-http.sstools.co/docs/linux.md): building for a Linux server, HTTPS and HTTP/3, systemd.
 - [TLS](https://photon-http.sstools.co/docs/tls.md): HTTPS, HTTP/2 and HTTP/3 with a PKCS#12 identity loaded in memory, never the
   keychain.
 - [Dynamic websites](https://photon-http.sstools.co/docs/dynamic-sites.md): proxy paths to a local app, or write handlers in Swift
