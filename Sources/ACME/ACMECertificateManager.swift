@@ -1,4 +1,3 @@
-public import CryptoKit
 public import Foundation
 public import HTTPCore
 public import NetworkTransport
@@ -156,7 +155,7 @@ public final class ACMECertificateManager: ServerComponent {
 
     /// The managed certificate in memory.
     struct Current {
-        var key: P256.Signing.PrivateKey
+        var key: any ACMESigningKey
         var chain: [[UInt8]]
         var info: CertificateInfo
         var renewalID: String?
@@ -197,6 +196,8 @@ public final class ACMECertificateManager: ServerComponent {
     let client: ACMEClient
     let responder: any ACMEChallengeResponder
     let clock: any ACMEClock
+    /// The crypto seam (#0164): every key, signature and identity goes through it.
+    let crypto: any ACMECryptoBackend
     let log: @Sendable (String) -> Void
     let state: Mutex<State>
     let wakeup = Wakeup()
@@ -209,6 +210,7 @@ public final class ACMECertificateManager: ServerComponent {
     ///   - responder: answers challenges; the ``HTTP01ChallengeStore`` behind the server's
     ///     ``ACMEChallengeMiddleware``.
     ///   - transport: defaults to ``URLSessionACMETransport`` with system trust.
+    ///   - crypto: keys, signatures and TLS identities (#0164); the platform's backend by default.
     ///   - log: one line per step; defaults to stderr.
     ///   - identityStore: a store the listeners already read (#0152: a reload that changes the
     ///     names or the CA makes a new manager for the same listeners). A valid stored
@@ -217,22 +219,24 @@ public final class ACMECertificateManager: ServerComponent {
     public init(configuration: Configuration, responder: any ACMEChallengeResponder,
                 transport: any ACMETransport = URLSessionACMETransport(),
                 clock: any ACMEClock = SystemACMEClock(),
+                crypto: any ACMECryptoBackend = ACMECrypto.platform,
                 identityStore existing: TLSIdentityStore? = nil,
                 log: @escaping @Sendable (String) -> Void = ACMECertificateManager.standardError) throws {
         precondition(!configuration.names.isEmpty, "ACMECertificateManager needs at least one name")
         self.configuration = configuration
         self.responder = responder
         self.clock = clock
+        self.crypto = crypto
         self.log = log
         let directory = ACMEStateDirectory(path: configuration.stateDirectory)
         stateDirectory = directory
         try directory.prepare()
 
-        let accountKey: P256.Signing.PrivateKey
-        if let stored = try directory.readKey(ACMEStateDirectory.accountKeyFile) {
+        let accountKey: any ACMESigningKey
+        if let stored = try directory.readSigningKey(ACMEStateDirectory.accountKeyFile, backend: crypto) {
             accountKey = stored
         } else {
-            accountKey = P256.Signing.PrivateKey()
+            accountKey = try crypto.generateKey(.p256)
             try directory.writeKey(ACMEStateDirectory.accountKeyFile, accountKey)
             log("acme: created a new account key in \(directory.path)")
         }
@@ -249,14 +253,14 @@ public final class ACMECertificateManager: ServerComponent {
         var identity: TLSIdentity?
         let names = configuration.names.joined(separator: ",")
         do {
-            if let loaded = try Self.loadStored(directory) {
+            if let loaded = try Self.loadStored(directory, crypto: crypto) {
                 let covers = Set(configuration.names).isSubset(of: Set(loaded.info.names))
                 if loaded.info.notAfter <= now {
                     log("acme: the stored certificate for \(loaded.info.names.joined(separator: ",")) expired \(Self.format(loaded.info.notAfter)); requesting a new one")
                 } else if !covers {
                     log("acme: the stored certificate covers \(loaded.info.names.joined(separator: ",")), not \(names); requesting a new one")
                 } else {
-                    identity = try InMemoryIdentity.viaPKCS12(privateKey: loaded.key, chain: loaded.chain)
+                    identity = try crypto.makeTLSIdentity(key: loaded.key, chain: loaded.chain)
                     current = Self.makeCurrent(key: loaded.key, chain: loaded.chain, info: loaded.info, configuration: configuration)
                     log("acme: serving the stored certificate for \(loaded.info.names.joined(separator: ",")), expires \(Self.format(loaded.info.notAfter))")
                 }
@@ -271,7 +275,7 @@ public final class ACMECertificateManager: ServerComponent {
             identityStore = existing
         } else {
             if identity == nil {
-                identity = try Self.placeholderIdentity(names: configuration.names, now: now)
+                identity = try Self.placeholderIdentity(names: configuration.names, now: now, crypto: crypto)
                 log("acme: no certificate for \(names) yet; serving a self-signed placeholder until one is issued")
             }
             identityStore = TLSIdentityStore(identity!)
@@ -494,7 +498,7 @@ public final class ACMECertificateManager: ServerComponent {
             // RFC 9773 §5: `replaces` only to a CA that offers renewalInfo.
             var replaces = plan.replaces
             if replaces != nil, try await client.directory().renewalInfo == nil { replaces = nil }
-            let key = P256.Signing.PrivateKey()
+            let key = try crypto.generateKey(.p256)
             let chain = try await client.issue(names: configuration.names, certificateKey: key, responder: responder,
                                                profile: configuration.profile, replaces: replaces)
             try install(key: key, chain: chain, renewed: plan.renewing)
@@ -518,17 +522,17 @@ public final class ACMECertificateManager: ServerComponent {
     }
 
     /// Checks, persists and serves a new chain.
-    func install(key: P256.Signing.PrivateKey, chain: ACMECertificateChain, renewed: Bool) throws {
+    func install(key: any ACMESigningKey, chain: ACMECertificateChain, renewed: Bool) throws {
         guard !chain.certificates.isEmpty else { throw ACMECertificateManagerError.badCertificate("empty chain") }
         let info: CertificateInfo
         do { info = try CertificateInfo(der: chain.leaf) } catch {
             throw ACMECertificateManagerError.badCertificate("leaf: \(error)")
         }
-        guard info.subjectPublicKeyInfo == ECKeyEncoding.subjectPublicKeyInfo(key.publicKey) else {
+        guard info.subjectPublicKeyInfo == key.subjectPublicKeyInfo else {
             throw ACMECertificateManagerError.badCertificate("the leaf is not for the certificate key")
         }
         let identity: TLSIdentity
-        do { identity = try InMemoryIdentity.viaPKCS12(privateKey: key, chain: chain.certificates) } catch {
+        do { identity = try crypto.makeTLSIdentity(key: key, chain: chain.certificates) } catch {
             throw ACMECertificateManagerError.badCertificate("\(error)")
         }
         let now = clock.now
@@ -622,25 +626,25 @@ public final class ACMECertificateManager: ServerComponent {
     // MARK: - Helpers
 
     struct Loaded {
-        var key: P256.Signing.PrivateKey
+        var key: any ACMESigningKey
         var chain: [[UInt8]]
         var info: CertificateInfo
     }
 
     /// The stored key and chain, if both exist and belong together.
-    static func loadStored(_ directory: ACMEStateDirectory) throws -> Loaded? {
-        guard let key = try directory.readKey(ACMEStateDirectory.certificateKeyFile),
+    static func loadStored(_ directory: ACMEStateDirectory, crypto: any ACMECryptoBackend) throws -> Loaded? {
+        guard let key = try directory.readSigningKey(ACMEStateDirectory.certificateKeyFile, backend: crypto),
               let pem = try directory.read(ACMEStateDirectory.certificateFile) else { return nil }
         let chain = try PEM.certificates(in: String(decoding: pem, as: UTF8.self))
         guard let leaf = chain.first else { throw ACMEStateError(path: directory.url(ACMEStateDirectory.certificateFile).path, reason: "no certificate") }
         let info = try CertificateInfo(der: leaf)
-        guard info.subjectPublicKeyInfo == ECKeyEncoding.subjectPublicKeyInfo(key.publicKey) else {
+        guard info.subjectPublicKeyInfo == key.subjectPublicKeyInfo else {
             throw ACMEStateError(path: directory.url(ACMEStateDirectory.certificateFile).path, reason: "the certificate does not match \(ACMEStateDirectory.certificateKeyFile)")
         }
         return Loaded(key: key, chain: chain, info: info)
     }
 
-    static func makeCurrent(key: P256.Signing.PrivateKey, chain: [[UInt8]], info: CertificateInfo,
+    static func makeCurrent(key: any ACMESigningKey, chain: [[UInt8]], info: CertificateInfo,
                             configuration: Configuration) -> Current {
         let lifetime = max(0, info.notAfter.timeIntervalSince(info.notBefore))
         let jitter = Double.random(in: 0 ... 1) * configuration.jitterFraction * lifetime
@@ -649,12 +653,12 @@ public final class ACMECertificateManager: ServerComponent {
     }
 
     /// A self-signed certificate for `names`, valid 90 days, key in memory only.
-    static func placeholderIdentity(names: [String], now: Date) throws -> TLSIdentity {
-        let key = P256.Signing.PrivateKey()
-        let der = try CertificateBuilder.make(subjectKey: key.publicKey, names: names.map(SubjectAlternativeName.init),
+    static func placeholderIdentity(names: [String], now: Date, crypto: any ACMECryptoBackend) throws -> TLSIdentity {
+        let key = try crypto.generateKey(.p256)
+        let der = try CertificateBuilder.make(subjectPublicKeyInfo: key.subjectPublicKeyInfo, names: names.map(SubjectAlternativeName.init),
                                               notBefore: now.addingTimeInterval(-60), notAfter: now.addingTimeInterval(90 * 86_400),
                                               issuerName: "PhotonHTTP placeholder", issuerKey: key)
-        return try InMemoryIdentity.viaPKCS12(privateKey: key, chain: [der])
+        return try crypto.makeTLSIdentity(key: key, chain: [der])
     }
 
     static func seconds(_ duration: Duration) -> Double {

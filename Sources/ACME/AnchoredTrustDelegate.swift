@@ -1,5 +1,9 @@
+#if canImport(Security)
 public import Foundation
 import Security
+
+// Security.framework trust evaluation, macOS only (#0164). FoundationNetworking on Linux does
+// not deliver server-trust challenges; see "Porting to Linux" in docs/spikes/acme-spike.md.
 
 /// A `URLSession` delegate that trusts server certificates issued by `anchors` only, inside
 /// this process (#0147). For Pebble's test CA (#0148) and any private ACME CA: no trust
@@ -46,3 +50,4 @@ public final class AnchoredTrustDelegate: NSObject, URLSessionDelegate, Sendable
         return (.useCredential, URLCredential(trust: trust))
     }
 }
+#endif

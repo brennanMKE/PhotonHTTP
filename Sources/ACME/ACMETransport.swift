@@ -1,4 +1,7 @@
 public import Foundation
+#if canImport(FoundationNetworking)
+public import FoundationNetworking
+#endif
 
 /// One HTTP request of the ACME client.
 public struct ACMEHTTPRequest: Sendable, Hashable {
@@ -53,17 +56,35 @@ public protocol ACMETransport: Sendable {
 public final class URLSessionACMETransport: ACMETransport {
     let session: URLSession
     let timeout: TimeInterval
+    /// Anchors were given on a platform without Security.framework trust evaluation.
+    let unsupportedAnchors: Bool
 
     /// - Parameters:
     ///   - anchors: DER roots to trust instead of the system's (Pebble's CA in tests).
     ///   - timeout: per-request timeout.
     public init(anchors: [[UInt8]] = [], timeout: Duration = .seconds(30)) {
-        let configuration = AnchoredTrustDelegate.ephemeralConfiguration()
         let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+        self.timeout = seconds
+        #if canImport(Security)
+        let configuration = AnchoredTrustDelegate.ephemeralConfiguration()
         configuration.timeoutIntervalForRequest = seconds
         configuration.timeoutIntervalForResource = seconds * 2
-        self.timeout = seconds
+        unsupportedAnchors = false
         session = URLSession(configuration: configuration, delegate: AnchoredTrustDelegate(anchors: anchors), delegateQueue: nil)
+        #else
+        // FoundationNetworking (libcurl) never asks the delegate about server trust, so
+        // in-process anchors cannot be honoured; fail closed instead of trusting the system
+        // roots for a private CA (#0164, docs/spikes/acme-spike.md "Porting to Linux").
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = seconds
+        configuration.timeoutIntervalForResource = seconds * 2
+        unsupportedAnchors = !anchors.isEmpty
+        session = URLSession(configuration: configuration)
+        #endif
     }
 
     deinit {
@@ -72,6 +93,9 @@ public final class URLSessionACMETransport: ACMETransport {
     }
 
     public func send(_ request: ACMEHTTPRequest) async throws -> ACMEHTTPResponse {
+        guard !unsupportedAnchors else {
+            throw ACMEError.transport("custom trust anchors are not supported by this platform's URLSession")
+        }
         guard let url = URL(string: request.url), url.scheme == "https" || url.scheme == "http" else {
             throw ACMEError.transport("bad URL \(request.url)")
         }

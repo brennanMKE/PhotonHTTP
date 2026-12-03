@@ -1,7 +1,10 @@
+#if canImport(Security) && canImport(CryptoKit) && canImport(CommonCrypto)
 public import CryptoKit
 import Foundation
 public import NetworkTransport
 public import Security
+
+// Part of the macOS crypto backend (#0164); ``AppleACMECrypto`` calls it.
 
 /// Turns a P-256 key and a DER certificate chain into a ``TLSIdentity`` without openssl and
 /// without the keychain (#0147).
@@ -41,10 +44,20 @@ public enum InMemoryIdentity {
         chain: [[UInt8]],
         layout: PKCS12.Layout = .default
     ) throws(Failure) -> TLSIdentity {
+        try viaPKCS12(privateKeyPKCS8: ECKeyEncoding.pkcs8(privateKey), chain: chain, layout: layout)
+    }
+
+    /// ``viaPKCS12(privateKey:chain:layout:)`` for any key `SecPKCS12Import` takes (P-256 or
+    /// RSA), given as DER PKCS#8. The macOS crypto backend builds every identity here (#0164).
+    public static func viaPKCS12(
+        privateKeyPKCS8: [UInt8],
+        chain: [[UInt8]],
+        layout: PKCS12.Layout = .default
+    ) throws(Failure) -> TLSIdentity {
         guard !chain.isEmpty else { throw .emptyChain }
         let password = Base64URL.encode(PKCS12.randomBytes(18))
         let bundle: [UInt8]
-        do { bundle = try PKCS12.make(privateKey: privateKey, certificates: chain, password: password, layout: layout) }
+        do { bundle = try PKCS12.make(privateKeyPKCS8: privateKeyPKCS8, certificates: chain, password: password, layout: layout) }
         catch { throw .pkcs12(error) }
         let imported: TLSIdentity
         do { imported = try TLSIdentity(pkcs12: bundle, password: password) }
@@ -79,3 +92,4 @@ public enum InMemoryIdentity {
         return identity
     }
 }
+#endif

@@ -1,4 +1,3 @@
-public import CryptoKit
 import Foundation
 
 /// base64url without padding (RFC 7515 §2).
@@ -24,11 +23,6 @@ public enum JWK: Sendable, Hashable {
     /// An RSA key; modulus and exponent base64url-encoded.
     case rsa(n: String, e: String)
 
-    public init(_ key: P256.Signing.PublicKey) {
-        let point = [UInt8](key.x963Representation)   // 0x04 || X || Y
-        self = .ec(crv: "P-256", x: Base64URL.encode(point[1...32]), y: Base64URL.encode(point[33...64]))
-    }
-
     /// The JSON object with only the required members in lexicographic order and no
     /// whitespace (RFC 7638 §3.2–3.3). Member values are base64url or fixed tokens, so they
     /// need no JSON escaping.
@@ -39,14 +33,15 @@ public enum JWK: Sendable, Hashable {
         }
     }
 
-    /// The RFC 7638 SHA-256 thumbprint, base64url-encoded.
+    /// The RFC 7638 SHA-256 thumbprint, base64url-encoded. SHA-256 comes from the platform's
+    /// crypto backend (#0164).
     public var thumbprint: String {
-        Base64URL.encode(SHA256.hash(data: Array(canonicalJSON.utf8)))
+        Base64URL.encode(ACMECrypto.platform.sha256(Array(canonicalJSON.utf8)))
     }
 }
 
 /// JWS for ACME requests (RFC 8555 §6.2): flattened JSON serialization, ES256 with the
-/// signature as raw `r || s` (RFC 7518 §3.4), not DER.
+/// signature as raw `r || s` (RFC 7518 §3.4), not DER, or RS256.
 public enum JWS {
     /// Who signs: the account key embedded as `jwk` (newAccount, revokeCert by key) or the
     /// account URL as `kid` (everything else).
@@ -55,43 +50,33 @@ public enum JWS {
         case kid(String)
     }
 
-    /// The flattened JWS JSON body of an ACME POST. `payload` nil is POST-as-GET (empty
-    /// payload string, RFC 8555 §6.3).
+    /// The flattened JWS JSON body of an ACME POST, signed by `key` (`alg` is `ES256` or
+    /// `RS256` by its algorithm). `payload` nil is POST-as-GET (empty payload string,
+    /// RFC 8555 §6.3).
     public static func sign(
         payload: [UInt8]?,
         url: String,
         nonce: String?,
         keyIdentifier: KeyIdentifier,
-        key: P256.Signing.PrivateKey
+        key: any ACMESigningKey
     ) throws -> [UInt8] {
-        var header = #"{"alg":"ES256","#
+        var header = #"{"alg":"\#(key.algorithm.jwsAlgorithm)","#
         switch keyIdentifier {
-        case .jwk: header += #""jwk":\#(JWK(key.publicKey).canonicalJSON),"#
+        case .jwk: header += #""jwk":\#(key.jwk.canonicalJSON),"#
         case .kid(let kid): header += #""kid":\#(jsonString(kid)),"#
         }
         if let nonce { header += #""nonce":\#(jsonString(nonce)),"# }
         header += #""url":\#(jsonString(url))}"#
         let protected = Base64URL.encode(Array(header.utf8))
         let payloadText = payload.map { Base64URL.encode($0) } ?? ""
-        let signature = try signES256(Array("\(protected).\(payloadText)".utf8), key: key)
+        let signature = try key.jwsSignature(for: Array("\(protected).\(payloadText)".utf8))
         let body = #"{"protected":"\#(protected)","payload":"\#(payloadText)","signature":"\#(Base64URL.encode(signature))"}"#
         return Array(body.utf8)
     }
 
-    /// An ES256 signature over `signingInput` as 64 raw bytes `r || s`.
-    public static func signES256(_ signingInput: [UInt8], key: P256.Signing.PrivateKey) throws -> [UInt8] {
-        [UInt8](try key.signature(for: signingInput).rawRepresentation)
-    }
-
-    /// Verifies a raw `r || s` ES256 signature.
-    public static func verifyES256(_ signature: [UInt8], signingInput: [UInt8], key: P256.Signing.PublicKey) -> Bool {
-        guard let parsed = try? P256.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
-        return key.isValidSignature(parsed, for: signingInput)
-    }
-
     /// The RFC 8555 §8.1 key authorization: `token "." thumbprint`.
-    public static func keyAuthorization(token: String, accountKey: P256.Signing.PublicKey) -> String {
-        "\(token).\(JWK(accountKey).thumbprint)"
+    public static func keyAuthorization(token: String, accountKey: JWK) -> String {
+        "\(token).\(accountKey.thumbprint)"
     }
 
     /// A JSON string literal with the escapes RFC 8259 requires.

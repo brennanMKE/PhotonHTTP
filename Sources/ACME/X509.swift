@@ -1,4 +1,3 @@
-public import CryptoKit
 public import Foundation
 
 /// A subject alternative name: a DNS name or an IP address (#0147).
@@ -55,14 +54,15 @@ enum X509 {
     static let ecdsaWithSHA256 = DER.algorithm(OID.ecdsaWithSHA256)
 }
 
-/// Builds and signs X.509 v3 certificates with a P-256 key (#0147). Used by the spike's tests
-/// to make certificates without a CA, and by #0151 for the self-signed placeholder served
-/// until the first ACME certificate arrives.
+/// Builds and signs X.509 v3 certificates (#0147). Used by the spike's tests to make
+/// certificates without a CA, and by #0151 for the self-signed placeholder served until the
+/// first ACME certificate arrives. Signing goes through the crypto seam (#0164).
 public enum CertificateBuilder {
-    /// A server certificate for `names`, signed by `issuerKey` (the subject's own key when
-    /// self-signed). `isCA` makes a CA certificate (basicConstraints CA:TRUE, keyCertSign).
+    /// A server certificate for `names` whose public key is `subjectPublicKeyInfo` (DER),
+    /// signed by `issuerKey` (the subject's own key when self-signed). `isCA` makes a CA
+    /// certificate (basicConstraints CA:TRUE, keyCertSign).
     public static func make(
-        subjectKey: P256.Signing.PublicKey,
+        subjectPublicKeyInfo: [UInt8],
         names: [SubjectAlternativeName],
         commonName: String? = nil,
         notBefore: Date,
@@ -70,9 +70,10 @@ public enum CertificateBuilder {
         serial: [UInt8]? = nil,
         isCA: Bool = false,
         issuerName: String? = nil,
-        issuerKey: P256.Signing.PrivateKey,
+        issuerKey: any ACMESigningKey,
         authorityKeyIdentifier: [UInt8]? = nil
     ) throws -> [UInt8] {
+        let signatureAlgorithm = issuerKey.algorithm.x509SignatureAlgorithm
         var serialBytes = serial ?? (0..<16).map { _ in UInt8.random(in: 0...255) }
         serialBytes[0] &= 0x7F   // positive, 16 bytes at most (RFC 5280 §4.1.2.2)
         if serialBytes.allSatisfy({ $0 == 0 }) { serialBytes[serialBytes.count - 1] = 1 }
@@ -99,15 +100,15 @@ public enum CertificateBuilder {
         let tbs = DER.sequence([
             DER.explicit(0, DER.integer(2)),   // v3
             DER.unsignedInteger(serialBytes),
-            X509.ecdsaWithSHA256,
+            signatureAlgorithm,
             X509.name(commonName: issuerName ?? subjectCN),
             DER.sequence([DER.time(notBefore), DER.time(notAfter)]),
             X509.name(commonName: subjectCN),
-            ECKeyEncoding.subjectPublicKeyInfo(subjectKey),
+            subjectPublicKeyInfo,
             DER.explicit(3, DER.sequence(extensions)),
         ])
-        let signature = try ECKeyEncoding.sign(tbs, with: issuerKey)
-        return DER.sequence([tbs, X509.ecdsaWithSHA256, DER.bitString(signature)])
+        let signature = try issuerKey.x509Signature(for: tbs)
+        return DER.sequence([tbs, signatureAlgorithm, DER.bitString(signature)])
     }
 }
 
