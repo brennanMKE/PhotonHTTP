@@ -110,6 +110,30 @@ public struct TLSIdentity: Sendable {
         try self.init(leaf: leaf, key: key, chain: Array(certificates.dropFirst()))
     }
 
+    /// A private key in DER (PKCS#8, or a traditional SEC1/PKCS#1 key) and the certificate
+    /// chain in DER, leaf first: what the ACME certificate manager produces (#0164).
+    public init(privateKeyDER: [UInt8], chainDER: [[UInt8]]) throws(TLSIdentityError) {
+        ERR_clear_error()
+        let key: OpaquePointer? = privateKeyDER.withUnsafeBufferPointer { buffer in
+            var cursor: UnsafePointer<UInt8>? = buffer.baseAddress
+            return d2i_AutoPrivateKey(nil, &cursor, buffer.count)
+        }
+        guard let key else { throw .importFailed(Self.lastError("not a DER private key")) }
+        defer { EVP_PKEY_free(key) }
+        var certificates: [OpaquePointer] = []
+        defer { for certificate in certificates { X509_free(certificate) } }
+        for der in chainDER {
+            let certificate: OpaquePointer? = der.withUnsafeBufferPointer { buffer in
+                var cursor: UnsafePointer<UInt8>? = buffer.baseAddress
+                return d2i_X509(nil, &cursor, buffer.count)
+            }
+            guard let certificate else { throw .importFailed(Self.lastError("not a DER certificate")) }
+            certificates.append(certificate)
+        }
+        guard let leaf = certificates.first else { throw .noIdentity }
+        try self.init(leaf: leaf, key: key, chain: Array(certificates.dropFirst()))
+    }
+
     /// Builds the `SSL_CTX`. `leaf`, `key` and `chain` stay owned by the caller.
     init(leaf: OpaquePointer, key: OpaquePointer, chain: [OpaquePointer]) throws(TLSIdentityError) {
         let leafDER = Self.der(leaf)

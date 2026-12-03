@@ -116,3 +116,34 @@ import Testing
     }
 }
 #endif
+
+#if os(Linux) && OpenSSL
+import NetworkTransport
+
+/// The identity constructors on Linux (#0159): PEM files, PEM bytes, and DER key + chain
+/// (the ACME manager's form, #0164) give the same certificate.
+@Suite struct LinuxTLSIdentityTests {
+    @Test(.enabled(if: LinuxTLSTests.available, "needs openssl"), .timeLimit(.minutes(1)))
+    func pemAndDERLoadTheSameCertificate() async throws {
+        let site = try LinuxTLSTests.Site()
+        try await site.makeCertificate(commonName: "der")
+        let certPath = site.directory.appending(path: "cert.pem").path
+        let keyPath = site.directory.appending(path: "key.pem").path
+        let fromFiles = try TLSIdentity(pemCertificatePath: certPath, keyPath: keyPath)
+
+        let keyDERPath = site.directory.appending(path: "key.der").path
+        let certDERPath = site.directory.appending(path: "cert.der").path
+        _ = try await ChildProcess.run(LinuxTLSTests.openssl, ["pkcs8", "-topk8", "-nocrypt", "-in", keyPath, "-outform", "DER", "-out", keyDERPath])
+        _ = try await ChildProcess.run(LinuxTLSTests.openssl, ["x509", "-in", certPath, "-outform", "DER", "-out", certDERPath])
+        let fromDER = try TLSIdentity(privateKeyDER: [UInt8](Data(contentsOf: URL(fileURLWithPath: keyDERPath))),
+                                      chainDER: [[UInt8](Data(contentsOf: URL(fileURLWithPath: certDERPath)))])
+        #expect(fromDER.certificateDER == fromFiles.certificateDER)
+
+        let combined = try Data(contentsOf: URL(fileURLWithPath: certPath)) + Data(contentsOf: URL(fileURLWithPath: keyPath))
+        let fromBundle = try TLSIdentity(pkcs12: [UInt8](combined), password: "")
+        #expect(fromBundle.certificateDER == fromFiles.certificateDER)
+
+        #expect(throws: TLSIdentityError.self) { try TLSIdentity(privateKeyDER: [1, 2, 3], chainDER: []) }
+    }
+}
+#endif
