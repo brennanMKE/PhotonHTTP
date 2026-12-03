@@ -1,4 +1,4 @@
-#if !canImport(Network)
+#if !canImport(Network) && !canImport(COpenSSL)
 import Synchronization
 
 // Linux (M19 phase 1, #0156): no TLS yet. These stand-ins keep the `photon` executable's TLS

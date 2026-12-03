@@ -383,7 +383,16 @@ enum ServerMain {
         guard settings.tls != nil, let path = settings.resolvedIdentityPath,
               let password = try settings.tlsPassword(environment: environment) else { return nil }
         do {
+            if let keyPath = settings.resolvedKeyPath {
+                #if canImport(Network)
+                throw ConfigFileError(key: "tls.key", "\"tls.key\" (a PEM certificate and key) is supported on Linux; on macOS use a PKCS#12 \"identity\" (docs/guide/tls.md)")
+                #else
+                return try TLSIdentity(pemCertificatePath: path, keyPath: keyPath, password: password)
+                #endif
+            }
             return try TLSIdentity(pkcs12Path: path, password: password)
+        } catch let error as ConfigFileError {
+            throw error
         } catch {
             throw ConfigFileError(key: "tls.identity", "cannot load TLS identity \(path): \(error)")
         }
@@ -437,9 +446,22 @@ enum ServerMain {
         }
         guard let tls = settings.tls, let identity else { return listeners }
         #if !canImport(Network)
-        // Unreachable today: loadIdentity already failed (TLSIdentityError.unavailable, #0159).
+        #if OpenSSL
+        // Linux (#0159): TLS over the system OpenSSL on the epoll transport; ALPN picks h2 or
+        // http/1.1 as on macOS. No HTTP/3 yet (#0162).
+        listeners.append(ServerListener.byteStream(name: "https") { bind in
+            try TLSSocketListener(configuration: .init(host: host, port: tls.port, tcp: tcp),
+                                  tls: TLSConfiguration(identityStore: identity, alpn: bind.alpnTokens))
+        }.restartable(address: at(tls.port), identity: "https"))
+        if settings.http3 != nil {
+            throw ConfigFileError(key: "http3", "\"http3\" is not available on Linux yet (M19 #0162); remove it")
+        }
+        return listeners
+        #else
+        // Unreachable: loadIdentity already failed (TLSIdentityError.unavailable).
         _ = (tls, identity)
         throw ConfigFileError(key: "tls", TLSIdentityError.unavailable.description)
+        #endif
         #else
         listeners.append(ServerListener.byteStream(name: "https") { bind in
             try TCPListener(configuration: .init(host: host, port: tls.port, tcp: tcp),

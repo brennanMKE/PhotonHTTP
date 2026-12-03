@@ -34,7 +34,7 @@ var libraries: [Library] = [
     Library("HTTPCore"),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),
-    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem"], testDependencies: ["HTTPTestSupport"]),
+    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL"], testDependencies: ["HTTPTestSupport"]),
     // Header compression shared by HPACK and QPACK
     Library("HeaderCompression"),
     Library("HPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
@@ -76,6 +76,9 @@ func dependencies(_ names: [String]) -> [Target.Dependency] {
     #endif
     return names.map { name -> Target.Dependency in
         // System-library shims that only exist off Apple platforms (M19, #0154).
+        // TLS on Linux over the system OpenSSL (#0159); the trait lets static (musl) builds,
+        // which have no libssl, leave it out.
+        if name == "COpenSSL" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
         if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
         // Apple-only features (ACME, M18): sources check `canImport(ACME)`.
         if name == "ACME" { return .target(name: name, condition: .when(platforms: [.macOS])) }
@@ -111,6 +114,9 @@ targets += [
     .systemLibrary(name: "CZlib", path: "Sources/CZlib"),
     // epoll, eventfd and sendfile headers on Linux (the Glibc module does not export them).
     .systemLibrary(name: "CLinuxSystem", path: "Sources/CLinuxSystem"),
+    // OpenSSL 3 on Linux (#0159): apt libssl-dev. Not a package dependency.
+    .systemLibrary(name: "COpenSSL", path: "Sources/COpenSSL", pkgConfig: "openssl",
+                   providers: [.apt(["libssl-dev"])]),
     .executableTarget(
         name: "Photon",
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport"] + acmeDependency + [
@@ -145,7 +151,8 @@ let package = Package(
     traits: [
         .trait(name: "HTTP2", description: "Include HTTP/2 (HPACK, HTTP2) in the server executable."),
         .trait(name: "HTTP3", description: "Include HTTP/3 (QPACK, HTTP3) in the server executable."),
-        .default(enabledTraits: ["HTTP2", "HTTP3"]),
+        .trait(name: "OpenSSL", description: "TLS on Linux over the system OpenSSL (libssl-dev); off for static musl builds."),
+        .default(enabledTraits: ["HTTP2", "HTTP3", "OpenSSL"]),
     ],
     dependencies: [],
     targets: targets,

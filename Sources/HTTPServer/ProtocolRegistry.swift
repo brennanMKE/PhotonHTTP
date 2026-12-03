@@ -96,6 +96,17 @@ public struct ProtocolRegistry: Sendable {
     public func serve<T: ByteStreamTransport, H: HTTPHandler>(
         _ transport: T, handler: H, context: ConnectionContext
     ) async {
+        var context = context
+        if let handshaking = transport as? any HandshakingTransport {
+            // TLS that is not done in the listener (Linux, #0159): ALPN is known only after it.
+            do {
+                try await handshaking.handshake()
+            } catch {
+                await transport.close(.protocolError)
+                return
+            }
+            context.info = transport.info   // now with the negotiated ALPN and TLS version
+        }
         let info = transport.info
         let empty = ByteBuffer()
         switch select(alpn: info.negotiatedALPN, secure: info.isSecure, preface: empty) {
