@@ -3,8 +3,8 @@
 #
 #   scripts/linux/build-ubuntu.sh [x86_64|aarch64] [release|debug]
 #
-# The result runs on stock Ubuntu 24.04 (and Debian 13): it links the distribution's
-# libssl.so.3/libcrypto.so.3, libcurl.so.4, zlib and glibc, and carries the Swift runtime inside
+# The result runs on stock Ubuntu 24.04 (and Debian 13): it contains OpenSSL 3.5 (built from
+# source, static) and links the distribution's libcurl.so.4, zlib and glibc, and carries the Swift runtime inside
 # (--static-swift-stdlib), so the host needs no Swift and no extra packages.
 #
 # How (one-time, cached under .build/linux-sdk; no sudo, no Docker, no profile edits):
@@ -99,10 +99,14 @@ fi
 [ -e "$SYSROOT/usr/include/openssl/ssl.h" ] || { echo "OpenSSL headers missing in the sysroot" >&2; exit 1; }
 
 # 3. Build (default traits: HTTP2, HTTP3, OpenSSL).
-# pkg-config must describe the Ubuntu OpenSSL in the sysroot, never the Mac's (Homebrew's).
-export PKG_CONFIG_PATH="$SYSROOT/usr/lib/$MULTIARCH/pkgconfig"
+# OpenSSL 3.5, built from source and linked statically (HTTPS, and QUIC for HTTP/3: Ubuntu
+# 24.04's 3.0 has no QUIC TLS API). pkg-config must describe it, never the sysroot's or the
+# Mac's (Homebrew's) OpenSSL.
+OPENSSL_PREFIX="$ROOT/.build/openssl/$MULTIARCH"
+TOOLCHAIN="$TOOLCHAIN" "$ROOT/scripts/linux/build-openssl.sh" "$ARCH" "$SYSROOT" "$OPENSSL_PREFIX" >/dev/null
+export PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
-export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
+unset PKG_CONFIG_SYSROOT_DIR
 SDK_ID=$("$SWIFT" sdk list --swift-sdks-path "$SDKS" 2>/dev/null | grep -F "$SDK_NAME" | head -1 || true)
 [ -n "$SDK_ID" ] || SDK_ID="$SDK_NAME"
 echo "==> building photon ($CONF, $ARCH, Swift SDK $SDK_ID)"
@@ -120,9 +124,16 @@ GLIBC=$("$OBJDUMP" -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
 echo "highest glibc symbol version: $GLIBC (Ubuntu 24.04 has 2.39)"
 for lib in $("$OBJDUMP" -p "$BIN" | awk '/NEEDED/ {print $2}'); do
   case "$lib" in
-    libssl.so.3|libcrypto.so.3|libcurl.so.4|libz.so.1|libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|ld-linux*|libdl.so.2|libpthread.so.0|librt.so.1|libutil.so.1) ;;
+    libcurl.so.4|libssl.so.3|libcrypto.so.3|libz.so.1|libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|ld-linux*|libdl.so.2|libpthread.so.0|librt.so.1|libutil.so.1) ;;
     *) echo "warning: $lib is not in a stock Ubuntu 24.04 install" >&2 ;;
   esac
 done
-"$OBJDUMP" -p "$BIN" | grep -q 'NEEDED.*libssl.so.3' || { echo "error: photon does not link OpenSSL (no TLS)" >&2; exit 1; }
+# OpenSSL is linked in, not loaded: look for its version string, and make sure none of its
+# symbols are exported (libcurl.so.4, for URLSession, loads the system's OpenSSL 3.0 beside it).
+OPENSSL_VERSION_TEXT=$(grep -ao "OpenSSL 3\.5\.[0-9]*" "$BIN" | head -1 || true)
+[ -n "$OPENSSL_VERSION_TEXT" ] || { echo "error: photon does not contain OpenSSL 3.5 (no TLS)" >&2; exit 1; }
+echo "TLS: $OPENSSL_VERSION_TEXT, linked statically"
+if "$TOOLCHAIN/usr/bin/llvm-nm" -D --defined-only "$BIN" | grep -qE " T (SSL_|EVP_|OPENSSL_)"; then
+  echo "error: photon exports OpenSSL symbols" >&2; exit 1
+fi
 echo "$BIN"
