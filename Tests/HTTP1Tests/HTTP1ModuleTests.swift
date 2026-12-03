@@ -7,6 +7,6 @@ import HTTP1
     }
 
     @Test func dependenciesMatchRoadmapLayering() {
-        #expect(HTTP1Module.dependencies == ["HTTPCore"])
+        #expect(HTTP1Module.dependencies == ["HTTPCore", "HTTP1Wire"])
     }
 }

@@ -1,4 +1,4 @@
-public import HTTPCore
+public import HTTPWire
 
 /// The HTTP version of a request line. Only HTTP/1.0 and HTTP/1.1 are accepted; any other
 /// well-formed `HTTP/x.y` is answered with 505 (RFC 9112 §2.3).
@@ -87,15 +87,6 @@ public struct HTTP1RequestHead: Sendable, Hashable {
         self.queryHasPercent = queryHasPercent
         self.framing = framing
         self.length = length
-    }
-
-    /// The request a handler sees, borrowing `storage` (whose buffer this head was parsed
-    /// from and whose field index holds its fields, see ``HTTP1Parser/parseHead(into:)``).
-    @inlinable
-    public func request(in storage: HTTPRequestStorage) -> HTTPRequest {
-        HTTPRequest(method: method, scheme: scheme, authority: authority, path: path,
-                    query: query, headers: storage.fieldsView,
-                    version: version == .http1_1 ? .http1_1 : .http1_0)
     }
 }
 

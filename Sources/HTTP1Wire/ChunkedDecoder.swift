@@ -1,4 +1,4 @@
-public import HTTPCore
+public import HTTPWire
 
 /// Limits for ``ChunkedDecoder``.
 public struct ChunkedDecoderLimits: Sendable, Hashable {

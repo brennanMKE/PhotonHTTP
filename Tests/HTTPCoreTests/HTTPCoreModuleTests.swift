@@ -7,6 +7,6 @@ import HTTPCore
     }
 
     @Test func dependenciesMatchRoadmapLayering() {
-        #expect(HTTPCoreModule.dependencies == [])
+        #expect(HTTPCoreModule.dependencies == ["HTTPWire"])
     }
 }

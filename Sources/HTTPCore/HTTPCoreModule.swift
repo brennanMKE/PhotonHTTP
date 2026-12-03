@@ -6,5 +6,5 @@ public enum HTTPCoreModule {
     public static let name = "HTTPCore"
 
     /// Direct dependencies; referencing them checks the target graph at compile time.
-    public static let dependencies: [String] = []
+    public static let dependencies: [String] = ["HTTPWire"]
 }
