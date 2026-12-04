@@ -17,6 +17,8 @@ Every change merged to `main` must pass both. Milestone-end comprehensive runs a
 
 ## Code rules
 
+The performance principles behind these rules are in `docs/PERFORMANCE.md`; review request-path changes against its checklist.
+
 - Swift 6 language mode, strict concurrency, macOS 15+, **zero package dependencies**.
 - No Combine. No `DispatchQueue` except inside `NetworkTransport` (Network.framework requires a queue) and signal sources in the executable.
 - No actors on the request path. Shared mutable connection state uses `Mutex` (Synchronization) with non-suspending critical sections.
