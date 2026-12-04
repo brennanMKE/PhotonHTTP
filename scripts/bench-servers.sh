@@ -138,7 +138,7 @@ start_nginx() {
   esac
   cat > "$d/nginx.conf" <<EOF
 daemon off;
-worker_processes auto;
+worker_processes $NGINX_WORKERS;
 pid $d/nginx.pid;
 error_log $d/logs/error.log error;
 events { worker_connections 4096; }
@@ -204,6 +204,9 @@ EOF
 
 NGINX_VERSION="$("$NGINX" -v 2>&1 | sed 's/.*nginx\///; s/ .*//')"
 NGINX_REUSEPORT=""; [ "$OS" = Darwin ] || NGINX_REUSEPORT=reuseport
+# Without reuseport (Linux only) the kernel spreads a QUIC connection's packets over all workers,
+# which cannot decrypt each other's packets, so HTTP/3 on macOS needs a single nginx worker.
+NGINX_WORKERS=auto; [ "$PROTO" = h3 ] && [ "$OS" = Darwin ] && NGINX_WORKERS=1
 for s in $SERVERS; do
   p=$(free_port); eval "P_$s=$p"
   case $s in

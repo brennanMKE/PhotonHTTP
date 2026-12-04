@@ -19,17 +19,19 @@ and `scripts/bench-servers-report.py`; the raw medians are in `compare-protocols
   stalls about 40 ms on every small HTTP/2 response: 360–390 req/s at c=16, p50 41–44 ms. With
   `sendfile off` it is normal, but its 100 KiB case drops (Pi 17.6k → 11.2k). Both are shown.
 
-**HTTP/3** (Photon, nginx, Vapor 5 — Apache and Vapor 4 have none; Pi and droplet only):
-- **nginx is far ahead on Linux:** on the Pi 38.6k req/s on small files vs Photon 5.9k and
-  Vapor 5 1.7k; on the droplet 17.2k vs 7.7k and 1.6k. With 8 streams per connection nginx
+**HTTP/3** (Photon, nginx, Vapor 5 — Apache and Vapor 4 have none):
+- **nginx is far ahead on every machine.** Mac mini: nginx 44.9k req/s on small files, Vapor 5
+  11.6k, Photon 8.3k; with 8 streams per connection nginx 74k, Photon 9.4k. Photon's rate
+  barely moves with concurrency (7.9k–9.4k from c=16 to 128 in flight), and Vapor 5 beats it on
+  the Mac, so the bottleneck is not Linux-only — #0176.
+- **Linux:** nginx serves 38.6k req/s on small files on the Pi vs Photon 5.9k and Vapor 5
+  1.7k; on the droplet 17.2k vs 7.7k and 1.6k. With 8 streams per connection nginx
   reaches 99k on the Pi, Photon 7.9k.
 - **Photon's 100 KiB case on the Pi is 367 req/s with a 221 ms p99** (nginx 2,220, Vapor 5 579) — #0176.
-- **Not run on the Mac:** oha needs to be built with its `http3` feature (no release binary has
-  it), which needs Rust, and Rust is not installed on the Mac.
 
 **Memory** (RSS after each case; for nginx and Apache, summed over their processes): Photon
 14–28 MB on the Mac over HTTP/2 (15 MB over HTTP/1.1), 22–45 MB on Linux over HTTP/2 and
-34–68 MB over HTTP/3. nginx 11–61 MB; Apache 39–201 MB over HTTP/2; Vapor 5 30–64 MB over HTTP/3.
+34–68 MB over HTTP/3 (27–54 MB on the Mac). nginx 11–61 MB; Apache 39–201 MB over HTTP/2; Vapor 5 30–64 MB over HTTP/3.
 
 ## Method
 
@@ -48,10 +50,13 @@ Differences:
   nginx was run twice, `sendfile on` (as for HTTP/1.1) and `off`, reported as two rows.
 - **h3:** one self-signed P-256 certificate for all (`scripts/make-test-identity.sh`; PEM for
   nginx and Vapor, PKCS#12 for Photon), TLS 1.3, client `--insecure`. Photon `"tls"` +
-  `"http3": true` (ngtcp2 over OpenSSL 3.5 on Linux); nginx `listen … quic reuseport`,
+  `"http3": true` (Network.framework QUIC on macOS, ngtcp2 over OpenSSL 3.5 on Linux); nginx `listen … quic reuseport`,
   `http3 on`; Vapor 5.0.0-beta.5 with its `UnstableHTTP3` trait (`Benchmarks/vapor5-h3`,
-  swift-nio-quic). Load from oha 1.17.0 built on the Pi with `--features http3` (aarch64, and
-  cross-compiled for x86_64).
+  swift-nio-quic). Load from oha 1.17.0 built with `--features http3` (no release binary has
+  it): on the Mac natively, on the Pi for aarch64 and cross-compiled for x86_64.
+- **nginx on macOS for h3 runs one worker** (`worker_processes 1`). Without `reuseport`, which
+  steers each QUIC connection to one worker only on Linux, macOS spreads a connection's packets
+  over all workers, which cannot decrypt each other's (`bad decrypt`, 0% success with `auto`).
 - **nginx versions for h3:** the Pi's Debian 1.26.3 has HTTP/3. Ubuntu 24.04's 1.24.0 does not,
   so the droplet used nginx.org's mainline 1.31.10 package, unpacked into a folder (not
   installed); its h2c rows use Ubuntu's 1.24.0.
@@ -148,6 +153,29 @@ Spread over 10% between runs: Photon 14 B c=64 (16%), Photon 14 B c=16×8 stream
 
 
 ## HTTP/3
+
+### Mac mini
+
+- Machine: arm64 | Apple M4 Pro | 12 cores | 64 GB | macOS 27.0
+- Versions: nginx 1.31.9 | apache 2.4.71 | oha 1.17.0
+- Load average before / after: 3.87 3.09 2.48 / 4.30 4.01 3.29
+- Runs: 10s x 3, median by req/s
+
+Requests per second (higher is better); the fastest server in each column is in bold.
+
+| Server | 14 B c=16 | 14 B c=64 | 626 B c=16 | 100 KiB c=16 | 14 B c=16×8 streams | RSS MB |
+|---|---:|---:|---:|---:|---:|---:|
+| Photon | 8,265 | 7,864 | 8,281 | 2,139 | 9,404 | 54.4 |
+| Vapor 5 | 11,565 | 11,507 | 11,543 | 2,050 | 12,220 | 61.0 |
+| nginx | **44,918** | **47,316** | **47,453** | **2,970** | **74,173** | 29.4 (2 procs) |
+
+Latency in ms, 14 B c=16 and 14 B c=16×8 streams:
+
+| Server | 14 B c=16 p50 | p99 | p99.9 | 14 B c=16×8 streams p50 | p99 | p99.9 |
+|---|---:|---:|---:|---:|---:|---:|
+| Photon | 1.917 | 2.368 | 2.839 | 13.564 | 15.181 | 17.548 |
+| Vapor 5 | 1.376 | 2.194 | 2.517 | 10.478 | 11.562 | 11.979 |
+| nginx | 0.351 | 0.434 | 0.531 | 1.706 | 1.906 | 2.039 |
 
 ### Raspberry Pi 5 (yoyo)
 
