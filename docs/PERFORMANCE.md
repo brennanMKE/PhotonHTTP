@@ -1,6 +1,6 @@
 # Performance principles
 
-These are the rules Photon follows for speed. They apply to every target on the request path: transports, protocol codecs, HTTP/1.1, HTTP/2, HTTP/3, QUIC and the components that run per request. `docs/ROADMAP.md` §7 maps them to specific code, and `CLAUDE.md` turns the most important ones into hard rules.
+These are the rules Photon follows for speed. They apply to every target on the request path: transports, protocol codecs, HTTP/1.1, HTTP/2, HTTP/3, QUIC and the components that run per request. `docs/ROADMAP.md` §7 maps them to specific code, and `AGENTS.md` turns the most important ones into hard rules.
 
 ## The one idea behind everything
 

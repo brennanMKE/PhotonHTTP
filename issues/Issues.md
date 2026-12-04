@@ -1,6 +1,6 @@
 # SwiftWebServer
 
-SwiftWebServer is a dependency-free, modular HTTP/1.1 + HTTP/2 + HTTP/3 server for macOS 15+ written in Swift 6 with Swift Concurrency and Network.framework. It serves static files from `Root/Public`. The design and milestone plan is `docs/ROADMAP.md`; code rules are in `CLAUDE.md`. Bugs, conformance gaps, security problems, performance work, and feature work for every protocol track all belong here.
+SwiftWebServer is a dependency-free, modular HTTP/1.1 + HTTP/2 + HTTP/3 server for macOS 15+ written in Swift 6 with Swift Concurrency and Network.framework. It serves static files from `Root/Public`. The design and milestone plan is `docs/ROADMAP.md`; code rules are in `AGENTS.md`. Bugs, conformance gaps, security problems, performance work, and feature work for every protocol track all belong here.
 
 This file is the local guide for managing issues in this project. The companion Mac app (Issues.app) watches the `issues/` folder and renders the current state. Markdown files (and `project.json`) are the source of truth — there is no generated artifact or index to keep in sync.
 
@@ -185,10 +185,10 @@ A subagent starts with fresh context, so its first job is loading the project's 
 
 1. **Orient in the project.** Read these in order, every time:
    - **`issues/Issues.md`** (this file) — status vocabulary, module conventions, build/verify command, commit conventions, project-specific rules. **Authoritative for issue-tracking workflow.**
-   - **`CLAUDE.md`** at the repo root, if it exists — project-wide guidance, code conventions, restricted areas, build/test commands. **Treat its instructions as binding.**
+   - **`AGENTS.md`** at the repo root, if it exists — project-wide guidance, code conventions, restricted areas, build/test commands. **Treat its instructions as binding.**
    - **`issues/NNNN.md`** — the issue you're working on, in full, including attachments in `issues/NNNN/`.
 
-   If the two project guides disagree, prefer `CLAUDE.md` for code/repo conventions and this file for issue-tracking specifics.
+   If the two project guides disagree, prefer `AGENTS.md` for code/repo conventions and this file for issue-tracking specifics.
 
 2. **Set status to `in-progress`** in the markdown — working copy only, no commit. The Mac app picks it up immediately.
 3. **Make the code changes** required to fix the bug.
@@ -341,7 +341,7 @@ Older issues may still carry pre-roadmap module names (`Lifecycle`, `Connection`
 
 Work proceeds in milestone order from `docs/ROADMAP.md` §8. **Milestone order wins over issue number order**: the issue number is only a filing order. Within a milestone, pick the lowest-numbered `open` issue whose **Blocked by** issues (in its `## Relation` section) are all resolved.
 
-Tracks A (HTTP/3), B (HTTP/2) and C (WebSockets) are independent of each other and can run in parallel once their dependencies are met: Tracks A and B after M5 (Track A also needs a GO from the QUIC spike, #0071), Track C after M3. M6 components can be picked up any time after M4. Parallel work happens in git worktrees per `CLAUDE.md`.
+Tracks A (HTTP/3), B (HTTP/2) and C (WebSockets) are independent of each other and can run in parallel once their dependencies are met: Tracks A and B after M5 (Track A also needs a GO from the QUIC spike, #0071), Track C after M3. M6 components can be picked up any time after M4. Parallel work happens in git worktrees per `AGENTS.md`.
 
 Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` with a **Superseded by** line in their Relation block. Don't work them directly; work the superseding issue, whose acceptance tests include the legacy repro steps. The owner closes the legacy issue.
 
@@ -371,4 +371,4 @@ Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` 
 
 ## Design rules
 
-Design rules live in `CLAUDE.md` (code rules, binding) and `docs/ROADMAP.md` (architecture, state machines, performance discipline, milestone plan). `docs/HTTP2.md` is superseded except for its default limits table and DoS list, which Track B still uses.
+Design rules live in `AGENTS.md` (code rules, binding) and `docs/ROADMAP.md` (architecture, state machines, performance discipline, milestone plan). `docs/HTTP2.md` is superseded except for its default limits table and DoS list, which Track B still uses.

@@ -34,7 +34,7 @@ import Synchronization
 ///
 /// The state, viability and receive handlers are installed before `start(queue:)` (#0010).
 /// Every connection runs on its own serial `DispatchQueue` (the one place `DispatchQueue` is
-/// allowed, CLAUDE.md). Continuations live in a `Mutex` and are taken out under the lock before
+/// allowed, AGENTS.md). Continuations live in a `Mutex` and are taken out under the lock before
 /// they are resumed, so each is resumed exactly once whichever of the NW callback, a state
 /// change, ``close(_:)`` or task cancellation gets there first.
 ///
