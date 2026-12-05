@@ -57,10 +57,14 @@ This plan: rewrite first with old bugs as tests; spike QUIC first with a go/no-g
 
 ```
 Sources/
-  HTTPCore/          no Network import. ByteBuffer, HTTPFields, request/response types, HTTPHandler,
+  HTTPWire/          ByteBuffer, HTTPFields, methods, statuses. No async, Foundation or libc: also builds
+                     for Embedded Swift (scripts/check-embedded.sh). Re-exported by HTTPCore
+  HTTP1Wire/         parser, chunked decoder, connection state machine; same rules. Re-exported by HTTP1
+  MCUServer/         optional: single-threaded HTTP/1.1 server for microcontrollers (docs/guide/mcu.md)
+  HTTPCore/          no Network import. Request/response types, HTTPHandler,
                      HTTPMiddleware, transport protocols, limits, BoundedAsyncQueue, date cache,
                      pseudo-header validation (shared by h2/h3)
-  HTTP1/             parser, serializer, chunked codec, connection state machine, runner
+  HTTP1/             serializer, chunked encoder, runner
   HTTPServer/        Server, ServerConfiguration, lifecycle state machine, protocol registry
   NetworkTransport/  NWListener/NWConnection adapters: TCP, TLS (+ALPN), QUIC
   HeaderCompression/ prefix integers, Huffman (shared by HPACK and QPACK)

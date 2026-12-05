@@ -62,15 +62,16 @@ public enum HTTPFieldValidation {
         fields.withFieldStorage { index, arena in validationError(index, arena) }
     }
 
-    /// The first invalid field or reason phrase of `response`, or `nil`. Only custom reason
-    /// phrases are scanned: registered ones are literals known to be valid.
+    /// The first invalid reason phrase or field of a response with `status` and `headers`, or
+    /// `nil`. Only custom reason phrases are scanned: registered ones are literals known to be
+    /// valid.
     @inlinable
-    public static func validationError(_ response: HTTPResponse) -> HTTPFieldValidationError? {
-        if response.status.customReason != nil {
-            let reasonValid = response.status.withReasonPhrase { isValidValue($0) }
+    public static func validationError(status: HTTPStatus, headers: HTTPFields) -> HTTPFieldValidationError? {
+        if status.customReason != nil {
+            let reasonValid = status.withReasonPhrase { isValidValue($0) }
             if !reasonValid { return .invalidReasonPhrase }
         }
-        return validationError(response.headers)
+        return validationError(headers)
     }
 
     /// True when `name` is a non-empty RFC 9110 token.

@@ -8,5 +8,5 @@ public enum HTTP1Module {
     public static let name = "HTTP1"
 
     /// Direct dependencies; referencing them checks the target graph at compile time.
-    public static let dependencies: [String] = [HTTPCoreModule.name]
+    public static let dependencies: [String] = [HTTPCoreModule.name, "HTTP1Wire"]
 }

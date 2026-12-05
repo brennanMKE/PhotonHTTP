@@ -1,4 +1,5 @@
 public import struct Foundation.Data
+public import HTTPWire
 
 /// `Data` conversion for transport edges only (for example `NWConnection` receive and send).
 /// Never use `Data` on the request path.
@@ -11,9 +12,7 @@ extension ByteBuffer {
 
     /// Appends a copy of `data`.
     public mutating func append(contentsOf data: Data) {
-        data.withUnsafeBytes { raw in
-            appendBytes(raw.assumingMemoryBound(to: UInt8.self))
-        }
+        data.withUnsafeBytes { append(contentsOf: $0.bytes) }
     }
 
     /// A copy of the readable bytes as `Data`.

@@ -16,6 +16,7 @@ for static and dynamic websites, and how each protocol (HTTP/1.1, HTTP/3, WebSoc
 | [TLS](tls.md) | Identities in memory (no keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely, troubleshooting |
 | [Static websites](static-sites.md) | StaticFiles, error pages, compression, caching and conditional requests, Range, virtual hosts, authentication |
 | [Dynamic websites](dynamic-sites.md) | In-process Swift with Router and WebSockets; reverse proxy to local apps (Go example, Laya decision server); Apache `mod_proxy` mapping; production checklist |
+| [Microcontrollers](mcu.md) | `MCUServer`, a small single-threaded HTTP/1.1 server that builds for Embedded Swift: what works, limits, memory, what a board still needs |
 | [Performance notes](performance.md) | What the benchmarks say, with links to the records |
 
 Quick start, from the repository root:

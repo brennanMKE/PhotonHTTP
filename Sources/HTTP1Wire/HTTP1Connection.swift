@@ -1,4 +1,4 @@
-public import HTTPCore
+public import HTTPWire
 
 /// The HTTP/1.1 connection state machine (docs/ROADMAP.md §5.4): which exchange the
 /// connection is in, whether it persists after the current response (RFC 9112 §9.3), and what
@@ -256,29 +256,36 @@ public struct HTTP1Connection: Sendable, Hashable {
         case close(CloseReason)
     }
 
-    public private(set) var state: State
+    @inlinable public var state: State { _state }
     /// True once ``Event/shutdown`` arrived: every later response says `close`.
-    public private(set) var isDraining: Bool
+    @inlinable public var isDraining: Bool { _isDraining }
     /// Request heads accepted so far.
-    public private(set) var requestCount: Int
+    @inlinable public var requestCount: Int { _requestCount }
     /// The largest request body accepted. A larger `Content-Length` gets `413` before the
     /// handler runs; a chunked body is checked as it is read.
     public let maxBodySize: Int
 
+    // Stored separately so that `handle` can be inlined into the runners in other modules
+    // (HTTP1, MCUServer) while the state stays read-only to them.
+    @usableFromInline var _state: State
+    @usableFromInline var _isDraining: Bool
+    @usableFromInline var _requestCount: Int
+
     public init(maxBodySize: Int = .max) {
         precondition(maxBodySize >= 0, "maxBodySize must not be negative")
-        state = .idle
-        isDraining = false
-        requestCount = 0
+        _state = .idle
+        _isDraining = false
+        _requestCount = 0
         self.maxBodySize = maxBodySize
     }
 
+    @inlinable
     public mutating func handle(_ event: Event) -> Action {
         switch event {
         case .needMoreBytes(let headStarted):
             switch state {
             case .idle, .readingHead:
-                state = headStarted ? .readingHead : .idle
+                _state = headStarted ? .readingHead : .idle
                 return .proceed
             default:
                 return unexpected(event)
@@ -287,20 +294,20 @@ public struct HTTP1Connection: Sendable, Hashable {
         case .head(let summary):
             switch state {
             case .idle, .readingHead:
-                requestCount &+= 1
+                _requestCount &+= 1
                 let persistence: HTTP1ResponseContext.Persistence =
                     summary.wantsPersistence && !isDraining ? .keepAlive : .close
                 if summary.expectation == .unsupported {
                     // The body (if any) is not read, so it cannot be skipped: close.
-                    state = .closing(.normal)
+                    _state = .closing(.normal)
                     return .writeError(.expectationFailed, errorContext(summary))
                 }
                 if case .contentLength(let length) = summary.framing, length > UInt64(maxBodySize) {
-                    state = .closing(.normal)
+                    _state = .closing(.normal)
                     return .writeError(.contentTooLarge, errorContext(summary))
                 }
                 let hasBody = summary.hasBody
-                state = .handling(Exchange(method: summary.method, version: summary.version, persistence: persistence,
+                _state = .handling(Exchange(method: summary.method, version: summary.version, persistence: persistence,
                                            hasBody: hasBody, expectsContinue: hasBody && summary.expectation == .continue))
                 return .callHandler
             default:
@@ -310,7 +317,7 @@ public struct HTTP1Connection: Sendable, Hashable {
         case .parseError(let error):
             switch state {
             case .idle, .readingHead:
-                state = .closing(.protocolError)
+                _state = .closing(.protocolError)
                 return .writeError(error.status, HTTP1ResponseContext(requestMethod: .get, persistence: .close))
             default:
                 return unexpected(event)
@@ -327,26 +334,26 @@ public struct HTTP1Connection: Sendable, Hashable {
             case .tunnel:
                 exchange.isTunnel = true
             }
-            state = .writing(exchange)
+            _state = .writing(exchange)
             return .writeResponse(HTTP1ResponseContext(requestMethod: exchange.method, persistence: exchange.persistence,
                                                        requestVersion: exchange.version))
 
         case .closeRequested:
             guard case .handling(var exchange) = state else { return unexpected(event) }
             exchange.persistence = .close
-            state = .handling(exchange)
+            _state = .handling(exchange)
             return .proceed
 
         case .handlerFailed:
             guard case .handling(let exchange) = state else { return unexpected(event) }
-            state = .closing(.normal)
+            _state = .closing(.normal)
             return .writeError(.internalServerError,
                                HTTP1ResponseContext(requestMethod: exchange.method, persistence: .close,
                                                     requestVersion: exchange.version))
 
         case .bodyFailed(let failure):
             guard case .handling(let exchange) = state, exchange.hasBody else { return unexpected(event) }
-            state = .closing(.normal)
+            _state = .closing(.normal)
             return .writeError(failure.status,
                                HTTP1ResponseContext(requestMethod: exchange.method, persistence: .close,
                                                     requestVersion: exchange.version))
@@ -354,36 +361,36 @@ public struct HTTP1Connection: Sendable, Hashable {
         case .bodyUnread(let drainable):
             guard case .handling(var exchange) = state, exchange.hasBody else { return unexpected(event) }
             if drainable {
-                state = .readingBody(exchange)
+                _state = .readingBody(exchange)
                 return .drainBody
             }
             exchange.persistence = .close
-            state = .handling(exchange)
+            _state = .handling(exchange)
             return .proceed
 
         case .bodyDrained(let complete):
             guard case .readingBody(var exchange) = state else { return unexpected(event) }
             if !complete { exchange.persistence = .close }
-            state = .handling(exchange)
+            _state = .handling(exchange)
             return .proceed
 
         case .responseBodyFailed:
             guard case .writing = state else { return unexpected(event) }
-            state = .closing(.abort)
+            _state = .closing(.abort)
             return .close(.abort)
 
         case .responseWritten:
             switch state {
             case .writing(let exchange):
                 if exchange.isTunnel {
-                    state = .tunnelled
+                    _state = .tunnelled
                     return .startTunnel
                 }
                 if exchange.persistence == .close {
-                    state = .closing(.normal)
+                    _state = .closing(.normal)
                     return .close(.normal)
                 }
-                state = .idle
+                _state = .idle
                 return .proceed
             case .closing(let reason):
                 return .close(reason)
@@ -399,20 +406,20 @@ public struct HTTP1Connection: Sendable, Hashable {
             case .tunnelled:
                 return unexpected(event)
             default:
-                state = .closing(.normal)
+                _state = .closing(.normal)
                 return .close(.normal)
             }
 
         case .receiveFailed, .sendFailed:
-            state = .closing(.abort)
+            _state = .closing(.abort)
             return .close(.abort)
 
         case .shutdown:
-            isDraining = true
+            _isDraining = true
             switch state {
             case .idle, .readingHead:
                 // No request in flight (part of a head is not one): close without answering.
-                state = .closing(.shutdown)
+                _state = .closing(.shutdown)
                 return .close(.shutdown)
             case .closing(let reason):
                 return .close(reason)
@@ -431,9 +438,10 @@ public struct HTTP1Connection: Sendable, Hashable {
 
     /// An event that cannot happen in the current state is a runner bug: debug builds trap,
     /// release builds end the connection.
+    @usableFromInline
     mutating func unexpected(_ event: Event) -> Action {
         assertionFailure("HTTP1Connection: \(event) in state \(state)")
-        state = .closing(.protocolError)
+        _state = .closing(.protocolError)
         return .close(.protocolError)
     }
 }

@@ -1,4 +1,4 @@
-public import HTTPCore
+public import HTTPWire
 
 /// Incremental HTTP/1.1 request-head parser: a value-type byte state machine
 /// (docs/ROADMAP.md §5.3, §5.4).
@@ -48,21 +48,26 @@ public struct HTTP1Parser: Sendable {
     /// The limits. Changing them while a head is in progress applies to the rest of it.
     public var limits: HTTP1ParserLimits
     /// The last complete head. Valid after ``HTTP1ParseResult/complete`` until the next call.
-    public private(set) var head: HTTP1RequestHead
+    @inlinable public var head: HTTP1RequestHead { _head }
     /// The fields of the last complete head, in order, pointing into the buffer. Cleared
     /// (keeping capacity) when the next head starts.
-    public private(set) var fields: HTTPFieldIndex
+    @inlinable public var fields: HTTPFieldIndex { _fields }
 
-    enum State: UInt8 {
+    // Stored separately so that other modules read them without a call that copies the struct.
+    @usableFromInline var _head: HTTP1RequestHead
+    @usableFromInline var _fields: HTTPFieldIndex
+
+    @usableFromInline
+    enum State: UInt8, Sendable {
         case start, leadingLF, method, target, version, requestLineLF
         case lineStart, name, valueOWS, value, fieldLF, finalLF
     }
 
-    var state: State = .start
+    @usableFromInline var state: State = .start
     /// Absolute buffer index of the head's first byte.
     var headStart = 0
     // Offsets below are relative to headStart.
-    var position = 0
+    @usableFromInline var position = 0
     var lineStart = 0
     var tokenStart = 0
     var nameStart = 0
@@ -76,12 +81,12 @@ public struct HTTP1Parser: Sendable {
 
     public init(limits: HTTP1ParserLimits = HTTP1ParserLimits(), fieldCapacity: Int = 32) {
         self.limits = limits
-        head = HTTP1RequestHead()
-        fields = HTTPFieldIndex(minimumCapacity: fieldCapacity)
+        _head = HTTP1RequestHead()
+        _fields = HTTPFieldIndex(minimumCapacity: fieldCapacity)
     }
 
     /// True when part of a head has been scanned but it is not complete.
-    public var isInProgress: Bool { state != .start || position != 0 }
+    @inlinable public var isInProgress: Bool { state != .start || position != 0 }
 
     /// Abandons any head in progress.
     public mutating func reset() {
@@ -93,7 +98,7 @@ public struct HTTP1Parser: Sendable {
     /// ``HTTPRequestStorage`` without copying. The parser clears whatever index it holds when
     /// the next head starts.
     public mutating func exchangeFields(with other: inout HTTPFieldIndex) {
-        swap(&fields, &other)
+        swap(&_fields, &other)
     }
 
     /// Parses into `storage`: its buffer is the receive buffer, and on
@@ -112,10 +117,10 @@ public struct HTTP1Parser: Sendable {
     public mutating func parseHead(_ buffer: inout ByteBuffer) -> HTTP1ParseResult {
         if state == .start && position == 0 {
             headStart = buffer.readerIndex
-            fields.removeAll(keepingCapacity: true)
+            _fields.removeAll(keepingCapacity: true)
             hostCount = 0
             queryStart = -1
-            head = HTTP1RequestHead()
+            _head = HTTP1RequestHead()
         } else {
             precondition(buffer.readerIndex == headStart,
                          "HTTP1Parser: the buffer's readerIndex moved while a head was in progress")
@@ -140,7 +145,7 @@ public struct HTTP1Parser: Sendable {
             if let error = finishHead(buffer) {
                 return .error(error)
             }
-            head.length = length
+            _head.length = length
             buffer.moveReaderIndex(forwardBy: length)
             return .complete
         }
@@ -186,7 +191,7 @@ public struct HTTP1Parser: Sendable {
                 // `GET ` as one 4-byte compare; any other method takes the loop.
                 if i == tokenStart && i &+ 4 <= end && maxLine >= 4
                     && bytes.bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: i, as: UInt32.self) == UInt32(littleEndian: 0x2054_4547) {
-                    head.method = .get
+                    _head.method = .get
                     i &+= 4
                     tokenStart = i
                     state = .target
@@ -199,7 +204,7 @@ public struct HTTP1Parser: Sendable {
                         guard i > tokenStart,
                               let method = HTTPMethod(bytes.extracting(tokenStart..<i))
                         else { return .error(.invalidMethod) }
-                        head.method = method
+                        _head.method = method
                         i &+= 1
                         tokenStart = i
                         state = .target
@@ -237,7 +242,7 @@ public struct HTTP1Parser: Sendable {
                     }
                     guard b &- 0x21 < 0x5E else { return .error(.invalidRequestTarget) }
                     if b == UInt8(ascii: "%") {
-                        if queryStart < 0 { head.pathHasPercent = true } else { head.queryHasPercent = true }
+                        if queryStart < 0 { _head.pathHasPercent = true } else { _head.queryHasPercent = true }
                     } else if b == UInt8(ascii: "?") && queryStart < 0 {
                         queryStart = i
                     }
@@ -256,7 +261,7 @@ public struct HTTP1Parser: Sendable {
                     && bytes[unchecked: i &+ 8] == cr {
                     let w = UInt64(littleEndian: bytes.bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: i, as: UInt64.self))
                     if w == Self.http11 || w == Self.http10 {
-                        head.version = w == Self.http11 ? .http1_1 : .http1_0
+                        _head.version = w == Self.http11 ? .http1_1 : .http1_0
                         i &+= 9
                         state = .requestLineLF
                         break
@@ -290,7 +295,7 @@ public struct HTTP1Parser: Sendable {
                     return .error(.bareLineFeed)
                 } else if b == sp || b == ht {
                     return .error(.obsoleteLineFolding)
-                } else if fields.count >= limits.maxHeaderCount {
+                } else if _fields.count >= limits.maxHeaderCount {
                     return .error(.tooManyFields)
                 } else {
                     tokenStart = i
@@ -372,7 +377,7 @@ public struct HTTP1Parser: Sendable {
                     valueEnd &-= 1
                 }
                 let base = headStart
-                fields.append(fieldName,
+                _fields.append(fieldName,
                               nameView: ByteView(offset: base &+ nameStart, length: nameEnd &- nameStart),
                               valueView: ByteView(offset: base &+ valueStart, length: valueEnd &- valueStart))
                 i &+= 1
@@ -442,10 +447,10 @@ public struct HTTP1Parser: Sendable {
         guard token[5] == UInt8(ascii: "1") else { return .unsupportedVersion }
         switch token[7] {
         case UInt8(ascii: "1"):
-            head.version = .http1_1
+            _head.version = .http1_1
             return nil
         case UInt8(ascii: "0"):
-            head.version = .http1_0
+            _head.version = .http1_0
             return nil
         default: return .unsupportedVersion
         }
@@ -456,10 +461,10 @@ public struct HTTP1Parser: Sendable {
         let start = tokenStart
         let base = headStart
         func view(_ lo: Int, _ hi: Int) -> ByteView { ByteView(offset: base &+ lo, length: hi &- lo) }
-        head.target = view(start, end)
+        _head.target = view(start, end)
         let first = bytes[start]
 
-        if head.method == .connect {
+        if _head.method == .connect {
             // authority-form: host ":" port, nothing else (RFC 9112 §3.2.3).
             var lastColon = -1
             for i in start..<end {
@@ -472,21 +477,21 @@ public struct HTTP1Parser: Sendable {
             let portLength = end &- lastColon &- 1
             guard lastColon > start, portLength >= 1, portLength <= 5 else { return .invalidRequestTarget }
             for i in (lastColon &+ 1)..<end where !ASCII.isDigit(bytes[i]) { return .invalidRequestTarget }
-            head.targetForm = .authority
-            head.authority = view(start, end)
+            _head.targetForm = .authority
+            _head.authority = view(start, end)
             return nil
         }
 
         if first == UInt8(ascii: "/") {
-            head.targetForm = .origin
+            _head.targetForm = .origin
             splitPathAndQuery(from: start, end: end)
             return nil
         }
 
         if first == UInt8(ascii: "*") {
-            guard end &- start == 1, head.method == .options else { return .invalidRequestTarget }
-            head.targetForm = .asterisk
-            head.path = view(start, end)
+            guard end &- start == 1, _head.method == .options else { return .invalidRequestTarget }
+            _head.targetForm = .asterisk
+            _head.path = view(start, end)
             return nil
         }
 
@@ -505,9 +510,9 @@ public struct HTTP1Parser: Sendable {
             i &+= 1
         }
         guard i > authorityStart else { return .invalidRequestTarget }
-        head.targetForm = .absolute
-        head.scheme = view(start, schemeEnd)
-        head.authority = view(authorityStart, i)
+        _head.targetForm = .absolute
+        _head.scheme = view(start, schemeEnd)
+        _head.authority = view(authorityStart, i)
         splitPathAndQuery(from: i, end: end)
         return nil
     }
@@ -516,11 +521,11 @@ public struct HTTP1Parser: Sendable {
     mutating func splitPathAndQuery(from start: Int, end: Int) {
         let base = headStart
         if queryStart >= start {
-            head.path = ByteView(offset: base &+ start, length: queryStart &- start)
-            head.query = ByteView(offset: base &+ queryStart &+ 1, length: end &- queryStart &- 1)
+            _head.path = ByteView(offset: base &+ start, length: queryStart &- start)
+            _head.query = ByteView(offset: base &+ queryStart &+ 1, length: end &- queryStart &- 1)
         } else {
-            head.path = ByteView(offset: base &+ start, length: end &- start)
-            head.query = .empty
+            _head.path = ByteView(offset: base &+ start, length: end &- start)
+            _head.query = .empty
         }
     }
 
@@ -529,25 +534,25 @@ public struct HTTP1Parser: Sendable {
     /// Version, `Host` and framing checks (RFC 9112 §3.2, §6.1, §6.3).
     mutating func finishHead(_ buffer: ByteBuffer) -> HTTP1ParseError? {
         if hostCount > 1 { return .multipleHost }
-        if hostCount == 0 && head.version == .http1_1 { return .missingHost }
+        if hostCount == 0 && _head.version == .http1_1 { return .missingHost }
 
-        let hasTransferEncoding = fields.contains(.transferEncoding)
-        let hasContentLength = fields.contains(.contentLength)
+        let hasTransferEncoding = _fields.contains(.transferEncoding)
+        let hasContentLength = _fields.contains(.contentLength)
         if !hasTransferEncoding && !hasContentLength {
-            head.framing = .none
+            _head.framing = .none
             return nil
         }
         // Digit loop for the common case: one Content-Length field holding one number.
-        if !hasTransferEncoding, let first = fields.firstIndex(of: .contentLength),
-           fields.firstIndex(of: .contentLength, from: first &+ 1) == nil,
+        if !hasTransferEncoding, let first = _fields.firstIndex(of: .contentLength),
+           _fields.firstIndex(of: .contentLength, from: first &+ 1) == nil,
            let length = fields[first].valueView.decimalValue(in: buffer) {
-            head.framing = .contentLength(length)
+            _head.framing = .contentLength(length)
             return nil
         }
         let parsed = ParsedFields(index: fields, buffer: buffer)
         if hasTransferEncoding {
-            if fields.contains(.contentLength) { return .transferEncodingWithContentLength }
-            if head.version == .http1_0 { return .invalidTransferEncoding }
+            if _fields.contains(.contentLength) { return .transferEncodingWithContentLength }
+            if _head.version == .http1_0 { return .invalidTransferEncoding }
             // Codings e1, ..., en: en must be chunked and chunked must not repeat (400);
             // any other coding is one we do not implement (501).
             var elements = 0
@@ -560,12 +565,12 @@ public struct HTTP1Parser: Sendable {
             }
             guard lastIsChunked, chunkedCount == 1 else { return .invalidTransferEncoding }
             if elements > 1 { return .unsupportedTransferCoding }
-            head.framing = .chunked
+            _head.framing = .chunked
             return nil
         }
         switch parsed.contentLength() {
-        case .absent: head.framing = .none
-        case .value(let length): head.framing = .contentLength(length)
+        case .absent: _head.framing = .none
+        case .value(let length): _head.framing = .contentLength(length)
         case .invalid: return .invalidContentLength
         case .conflicting: return .conflictingContentLength
         }
