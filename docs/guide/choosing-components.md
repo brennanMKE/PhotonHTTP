@@ -33,7 +33,8 @@ column (transitively).
 | `Auth` | HTTPCore | `Authenticator`: Basic (PBKDF2), HS256 JWT, static bearer tokens, failure limiter | Protected paths |
 | `AccessLog` | HTTPCore | `AccessLog` (Common, Combined, JSON lines; buffered, never blocks a request) and `MetricsEndpoint` (Prometheus) | Request logs or metrics |
 | `Router` | HTTPCore | `Router` with `GET`/`POST`/… route DSL, `:params`, wildcards, groups; allocation-free matching | In-process Swift endpoints |
-| `Proxy` | HTTPCore, HTTP1, NetworkTransport | `ReverseProxy` middleware: mounts, pooled upstream client, timeouts, retries, health, WebSocket tunnelling | Forwarding paths to local apps |
+| `HTTPClient` | HTTPCore, HTTP1, NetworkTransport | `HTTPClient`, `HTTPClientConnection`: HTTP/1.1 requests over TCP, TLS (Apple platforms) or a Unix socket; keep-alive, streaming bodies, timeouts, upgrades | Your code calls an HTTP server, such as a local one on a Unix socket |
+| `Proxy` | HTTPCore, HTTP1, NetworkTransport, HTTPClient | `ReverseProxy` middleware: mounts, pooled upstream client, timeouts, retries, health, WebSocket tunnelling | Forwarding paths to local apps |
 | `ConfigFile` | HTTPCore, HTTP1, HTTPServer, StaticFiles, Compression, VirtualHosts, Auth, Proxy, AccessLog | `ConfigFile.load`, `ServerSettings`, `makeHandler()`: the `http-config.json` schema | You want the JSON config in your own binary |
 | `HTTPTestSupport` | HTTPCore, HTTP1 | In-memory transports and a reference parser for tests | Your tests |
 
@@ -373,3 +374,52 @@ try await server.run()
   so the end of `server.run()`, removes the socket file if it is still the one it created.
 - The path must fit `sockaddr_un`: under 104 bytes on macOS, 108 on Linux.
 - Mix it with TCP listeners through `ServerListener.byteStream(listener, name: "unix")`.
+
+### Calling a server: `HTTPClient`
+
+`HTTPClient` (its own target and product) makes HTTP/1.1 requests from Swift where
+`URLSession` cannot go, a Unix socket, and works over TCP and TLS too. It has no
+dependencies beyond Photon's own targets.
+
+```swift
+import HTTPClient
+import HTTPCore
+
+let client = HTTPClient(endpoint: .unix(path: folder + "/myapp.sock"))
+// .tcp(host: "127.0.0.1", port: 8080)
+// .tls(host: "example.com", port: 443, configuration: TLSClientConfiguration())   // Apple platforms
+
+let status = try await client.send(HTTPClientRequest(path: "/status"))
+print(status.status.code, status.body.readableBytes)
+
+var headers = HTTPFields()
+headers.append(.contentType, "application/json")
+let created = try await client.send(HTTPClientRequest(method: .post, path: "/jobs", headers: headers,
+                                                      body: .bytes(ByteBuffer(bytes: Array(json.utf8)))))
+
+// Stream a large or endless response instead of collecting it.
+try await client.stream(HTTPClientRequest(path: "/log")) { head, body in
+    for try await chunk in body { consume(chunk) }
+}
+await client.close()
+```
+
+- One `HTTPClient` serves concurrent requests: each takes an idle keep-alive connection or
+  opens one, and returns it after a complete exchange (`maxIdleConnections`, default 4). A
+  request that fails on a reused connection the server had closed is sent once more on a new
+  connection when that is safe (idempotent method, body not streamed).
+- `HTTPClientConnection.connect(to:)` gives one dedicated connection; its `info` has the
+  server's `peerCredentials` on a Unix socket, so a client can check the server's uid.
+- Request bodies: `.empty`, `.bytes(ByteBuffer)` (Content-Length) or
+  `.stream(length:writer:)` (chunked when the length is `nil`). Responses: Content-Length,
+  chunked or close-delimited, whole (`send`, up to `maxResponseBodySize`) or streamed
+  (`stream`; a body left unread closes that connection instead of reusing it).
+- `HTTPClientConfiguration` timeouts: `connectTimeout`, `responseTimeout` (sending the
+  request until the response head), `readTimeout` (each body read). Errors are
+  `HTTPClientError` (`.responseTimeout`, `.closedEarly`, `.responseTooLarge`, …) or the
+  transport's `TransportError`.
+- TCP hosts are numeric addresses or `localhost`; Apple platforms also resolve names. TLS
+  is Network.framework's (`TLSClientConfiguration`: pinned certificate, SNI, ALPN, client
+  identity) and so Apple-only for now.
+- The reverse proxy's upstream client parses responses with the same
+  `HTTPResponseHeadParser`.

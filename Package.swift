@@ -50,7 +50,9 @@ var libraries: [Library] = [
     Library("Auth", dependencies: ["HTTPCore"], testDependencies: ["Router"]),
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
     Library("Router", dependencies: ["HTTPCore"]),
-    Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),
+    Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport", "HTTPClient"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),
+    // HTTP/1.1 client over TCP, TLS and Unix sockets (#0179)
+    Library("HTTPClient", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport"], testDependencies: ["HTTPTestSupport", "HTTPServer", "Router"]),
     Library("ConfigFile", dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "StaticFiles", "Compression", "VirtualHosts", "Auth", "Proxy", "AccessLog", "ACME"]),
     // Test support
     Library("HTTPTestSupport", dependencies: ["HTTPCore", "HTTP1"]),
