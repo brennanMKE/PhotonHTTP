@@ -127,6 +127,13 @@ public enum WebSocketHandshake {
         acceptValue(forKey: Array(key.utf8))
     }
 
+    /// A client's `Sec-WebSocket-Key`: the base64 of 16 random bytes (RFC 6455 §4.1), from
+    /// the system's secure random generator.
+    public static func makeKey() -> String {
+        var generator = SystemRandomNumberGenerator()
+        return Base64.encode((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+
     /// The tokens of every `Sec-WebSocket-Protocol` field, in order.
     public static func offeredSubprotocols(_ request: HTTPRequest) -> [String] {
         var tokens: [String] = []

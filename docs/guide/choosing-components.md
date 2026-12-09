@@ -26,7 +26,7 @@ column (transitively).
 | `QPACK` | HeaderCompression, HTTPCore | HTTP/3 header compression | Pulled in by HTTP3 |
 | `HTTP2` | HPACK, HTTPCore | HTTP/2 over TLS (ALPN `h2`) or h2c prior knowledge; flow control, priorities, abuse limits | You serve HTTPS and want HTTP/2 |
 | `HTTP3` | QPACK, HTTPCore | HTTP/3 over a `QUICListener`, plus the `AltSvc` middleware | You serve HTTPS and want HTTP/3 |
-| `WebSockets` | HTTPCore, Compression | `WebSocketUpgrade` middleware and `WebSocket` sessions; permessage-deflate; over h1, h2 and h3 | In-process WebSocket endpoints |
+| `WebSockets` | HTTPCore, Compression, HTTPClient | `WebSocketUpgrade` middleware and `WebSocket` sessions; permessage-deflate; over h1, h2 and h3; the `WebSocket.connect` client over TCP, TLS and Unix sockets | In-process WebSocket endpoints, or a WebSocket client |
 | `StaticFiles` | HTTPCore, Compression | `StaticFiles` (files, index, MIME, ETags, conditional requests, Range, `sendfile`, small-file cache) and `ErrorPages` | You serve files, or want HTML error pages |
 | `Compression` | HTTPCore | `Compression` middleware: br, gzip, deflate negotiation; streamed for large bodies | Text responses over slow links |
 | `VirtualHosts` | HTTPCore | `VirtualHosts`: a handler chain per `Host` name, wildcards, default site | Several sites on one server |

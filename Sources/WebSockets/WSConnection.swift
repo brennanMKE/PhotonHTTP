@@ -48,12 +48,16 @@ public struct WSConnection: Sendable {
         public var maxMessageSize: Int
         /// RSV bits a negotiated extension gives meaning to (none without extensions).
         public var allowedReservedBits: UInt8
+        /// The client end of the connection (#0180): frames from the server must not be
+        /// masked (1002 otherwise). False (the server end) requires masked frames.
+        public var isClient: Bool
 
         public init(maxFrameSize: Int = 16 * 1024 * 1024, maxMessageSize: Int = 16 * 1024 * 1024,
-                    allowedReservedBits: UInt8 = 0) {
+                    allowedReservedBits: UInt8 = 0, isClient: Bool = false) {
             self.maxFrameSize = maxFrameSize
             self.maxMessageSize = maxMessageSize
             self.allowedReservedBits = allowedReservedBits
+            self.isClient = isClient
         }
     }
 
@@ -163,7 +167,7 @@ public struct WSConnection: Sendable {
         let reserved = configuration.allowedReservedBits | (inflater != nil ? 0x40 : 0)
         parser = WSFrameParser(configuration: .init(
             maxFrameSize: configuration.maxFrameSize, allowedReservedBits: reserved,
-            expectsMaskedFrames: true))
+            expectsMaskedFrames: !configuration.isClient))
     }
 
     /// Compressed input may run slightly past the inflated limit (deflate's stored blocks cost

@@ -580,6 +580,44 @@ component is `ReverseProxy` with a `ProxyMount` whose `websocket` is `true`, and
 `ProxyTunnelConfiguration` exposes the handshake, idle and half-close timeouts and
 `allowedUpgradeProtocols` for non-WebSocket upgrades.
 
+## A WebSocket client
+
+`WebSocket.connect(to:path:headers:subprotocols:configuration:httpConfiguration:_:)` opens a
+WebSocket from Swift over TCP, TLS (Apple platforms) or a Unix socket, the endpoints of
+[`HTTPClient`](choosing-components.md#calling-a-server-httpclient), which `URLSession` cannot
+reach. The session is the same `WebSocket` API in the client role: frames it sends are
+masked, and `messages`, `send`, `ping`, keepalive and `close` behave as on the server.
+
+```swift
+import HTTPClient
+import WebSockets
+
+let last = try await WebSocket.connect(to: .unix(path: socketPath), path: "/events",
+                                       subprotocols: ["events.v1"]) { socket in
+    try await socket.send(text: "subscribe")
+    var last: WebSocketMessage?
+    for await message in socket.messages { last = message }   // ends when either side closes
+    return last
+}
+```
+
+- `connect` returns what the closure returns once the connection has closed. When the
+  closure returns while the connection is open, the session closes it with 1000 and waits for
+  the server's Close; when it throws, the session closes with 1011 and `connect` rethrows.
+- The handshake sends a random `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`, the offered
+  `subprotocols` and your `headers` (`Origin`, `Authorization`, …), and requires `101` with
+  the right `Sec-WebSocket-Accept`. Another status throws
+  `HTTPClientError.upgradeRefused(status:)`; a bad `101` (wrong accept value, a subprotocol or
+  extension that was not offered) throws `WebSocketClientError.invalidHandshakeResponse`.
+  `socket.subprotocol` is the server's choice.
+- permessage-deflate is not offered by the client.
+- Over a Unix socket the server's handler sees the client's uid in
+  `request.connection.peerCredentials`, and the client sees the server's in
+  `socket.connectionInfo.peerCredentials`.
+- The lower-level pieces: `HTTPClientConnection.upgrade(_:)` returns the `101` head and an
+  `HTTPUpgradedConnection` (a `ByteStreamTransport`), and `WebSocketHandshake.makeKey()` /
+  `acceptValue(forKey:)` compute the handshake values.
+
 ## Testing
 
 Follow [AGENTS.md](../../AGENTS.md) on the owner's Mac: bind tests to `127.0.0.1` port 0 and

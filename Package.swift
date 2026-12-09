@@ -42,7 +42,7 @@ var libraries: [Library] = [
     // Optional protocols
     Library("HTTP2", dependencies: ["HPACK", "HTTPCore"], testDependencies: ["HTTPTestSupport", "HTTPServer", "HTTP1", "NetworkTransport", "WebSockets", "Proxy"]),
     Library("HTTP3", dependencies: ["QPACK", "HTTPCore"], testDependencies: ["HTTPTestSupport", "NetworkTransport", "WebSockets", "Proxy", "HTTPServer", "HTTP1"]),
-    Library("WebSockets", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTPTestSupport", "HTTP1", "HTTPServer", "NetworkTransport"]),
+    Library("WebSockets", dependencies: ["HTTPCore", "Compression", "HTTPClient"], testDependencies: ["HTTPTestSupport", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPClient"]),
     // Optional components
     Library("StaticFiles", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTP1"]),
     Library("Compression", dependencies: ["HTTPCore", "CZlib"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport", "NetworkTransport", "StaticFiles"]),

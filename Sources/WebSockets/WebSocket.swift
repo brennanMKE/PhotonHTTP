@@ -80,7 +80,9 @@ public struct WebSocketConfiguration: Sendable, Hashable {
     }
 }
 
-/// One server-side WebSocket connection (RFC 6455).
+/// One WebSocket connection (RFC 6455): the server end, from ``WebSocketUpgrade``, or the
+/// client end, from ``connect(to:path:headers:subprotocols:configuration:httpConfiguration:_:)``
+/// (#0180).
 ///
 /// Received messages arrive through ``messages``, an `AsyncSequence` that ends when the
 /// connection closes. Reading is demand-driven: the session buffers at most
@@ -147,19 +149,23 @@ public final class WebSocket: Sendable {
     /// Compresses outgoing data messages; used only by the writer task.
     let deflater: PerMessageDeflate.Deflater?
 
+    /// The client end (#0180): outgoing frames are masked, incoming ones must not be.
+    let isClient: Bool
+
     init(subprotocol: String?, connectionInfo: ConnectionInfo, configuration: WebSocketConfiguration,
          compression: PerMessageDeflate.Parameters? = nil, deflater: PerMessageDeflate.Deflater? = nil,
-         inflater: PerMessageDeflate.Inflater? = nil) {
+         inflater: PerMessageDeflate.Inflater? = nil, isClient: Bool = false) {
         self.subprotocol = subprotocol
         self.connectionInfo = connectionInfo
         self.configuration = configuration
         self.compression = compression
         self.deflater = deflater
+        self.isClient = isClient
         inbound = BoundedAsyncQueue(capacity: configuration.inboundMessageCapacity)
         outbound = BoundedAsyncQueue(capacity: configuration.outboundFrameCapacity)
         shared = Mutex(Shared(connection: WSConnection(configuration: .init(
-            maxFrameSize: configuration.maxFrameSize, maxMessageSize: configuration.maxMessageSize),
-            inflater: inflater)))
+            maxFrameSize: configuration.maxFrameSize, maxMessageSize: configuration.maxMessageSize,
+            isClient: isClient), inflater: inflater)))
     }
 
     /// Compressed messages received so far.
@@ -332,6 +338,21 @@ public final class WebSocket: Sendable {
         shutdown: ShutdownSignal? = nil,
         handler: @escaping @Sendable (WebSocket) async throws -> Void
     ) async {
+        _ = await runSession(over: transport, subprotocol: subprotocol, configuration: configuration,
+                             compression: compression, shutdown: shutdown, isClient: false, handler: handler)
+    }
+
+    /// ``run(over:subprotocol:configuration:compression:shutdown:handler:)`` for either end;
+    /// returns the error `handler` threw, if any (#0180).
+    static func runSession<T: ByteStreamTransport>(
+        over transport: T,
+        subprotocol: String?,
+        configuration: WebSocketConfiguration,
+        compression: PerMessageDeflate.Parameters?,
+        shutdown: ShutdownSignal?,
+        isClient: Bool,
+        handler: @escaping @Sendable (WebSocket) async throws -> Void
+    ) async -> (any Error)? {
         var deflater: PerMessageDeflate.Deflater?
         var inflater: PerMessageDeflate.Inflater?
         if let compression {
@@ -344,11 +365,12 @@ public final class WebSocket: Sendable {
                                           into: &frame)
                 try? await transport.send(frame, endOfStream: true)
                 await transport.close(.normal)
-                return
+                return nil
             }
         }
         let socket = WebSocket(subprotocol: subprotocol, connectionInfo: transport.info, configuration: configuration,
-                               compression: compression, deflater: deflater, inflater: inflater)
+                               compression: compression, deflater: deflater, inflater: inflater, isClient: isClient)
+        let handlerError = Mutex<(any Error)?>(nil)
         await withTaskGroup(of: Role.self) { group in
             group.addTask { await socket.readLoop(transport); return .reader }
             group.addTask { await socket.writeLoop(transport); return .writer }
@@ -370,6 +392,7 @@ public final class WebSocket: Sendable {
                     try await handler(socket)
                     try? await socket.close(code: .normalClosure)
                 } catch {
+                    handlerError.withLock { $0 = error }
                     try? await socket.close(code: .internalServerError)
                 }
                 socket.abandonInbound()
@@ -384,6 +407,7 @@ public final class WebSocket: Sendable {
             }
         }
         await transport.close(.normal)
+        return handlerError.withLock { $0 }
     }
 
     /// The application stopped reading: drop what is buffered and whatever arrives later, so
@@ -504,6 +528,22 @@ public final class WebSocket: Sendable {
             if closeSent { continue }
             closeSent = item.opcode == .close
             frame.clear()
+            if isClient {
+                // A client masks every frame with a fresh key (RFC 6455 §5.3): copy the payload
+                // through the mask. The client never negotiates permessage-deflate.
+                let key = UInt32.random(in: .min ... .max)
+                WSFrameWriter.appendHeader(opcode: item.opcode, payloadLength: item.payload.readableBytes,
+                                           maskKey: key, into: &frame)
+                WSMasking.appendMasked(item.payload, key: key, offset: 0, into: &frame)
+                do {
+                    try await transport.send(frame, endOfStream: item.endOfStream)
+                } catch {
+                    await abandonWrites(transport)
+                    return
+                }
+                if frame.capacity > 256 * 1024 { frame = ByteBuffer(capacity: 256) }
+                continue
+            }
             if let deflater, !item.opcode.isControl,
                let length = deflater.compress(item.payload, into: &compressed) {
                 // permessage-deflate: one frame with RSV1, the deflate data without its tail.
