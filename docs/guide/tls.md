@@ -316,6 +316,122 @@ Encrypt, and it can fail; it has returned an HTTP 500 for us. Retry later, and k
 previous `.p12` in place until a new one is made. The name is reachable only on your tailnet,
 so the server can bind the Tailscale address or stay on loopback behind `tailscale serve`.
 
+### A private CA on your network (step-ca)
+
+Let's Encrypt only signs public names it can reach from the internet. For a server on a
+private network (`nas.home.arpa`, `10.0.0.5`) that still needs encrypted traffic, run your own
+certificate authority and let Photon get certificates from it with the [built-in ACME
+client](acme.md), the same way it would from Let's Encrypt. [step-ca](https://smallstep.com/docs/step-ca/)
+from Smallstep is a small, open-source CA with an ACME endpoint.
+
+The pieces:
+
+| Piece | Role |
+|---|---|
+| step-ca | Signs certificates. Runs on one always-on machine on the network |
+| Root certificate (`root_ca.crt`) | Installed once on every client device, so they trust what the CA signs. Photon gets it in `caCertificates` to trust the CA's own HTTPS |
+| Root key | Signs the intermediate. Keep it offline after setup |
+| Intermediate key | Signs the certificates day to day. Stays on the CA machine |
+| Photon | Orders, renews and swaps its certificate over HTTP-01, with no restart |
+
+#### 1. Run the CA
+
+Install the `step` CLI and `step-ca` ([installation](https://smallstep.com/docs/step-ca/installation/)),
+or run the `smallstep/step-ca` Docker image. On Home Assistant, the community app
+[homeassistant-addon-step-ca](https://github.com/hobbypunk90/homeassistant-addon-step-ca)
+packages it; it isn't an official app. Then create the CA and an ACME provisioner:
+
+```bash
+step ca init --name "Home CA" --dns ca.home.arpa --address :9000 --provisioner admin
+step ca provisioner add acme --type ACME
+step-ca $(step path)/config/ca.json
+```
+
+- `--dns` is the name clients use to reach the CA. It must resolve on your network: add it
+  to your router's DNS, Pi-hole or AdGuard Home. Don't rely on `.local` (mDNS) names: the
+  CA, running in a container, often can't resolve them.
+- The ACME directory URL is `https://ca.home.arpa:9000/acme/acme/directory` (the second
+  `acme` is the provisioner's name).
+- step-ca issues 24-hour certificates by default. Photon renews at a third of the lifetime,
+  so a CA outage of more than about 16 hours lets certificates expire. Unless you want very
+  short lifetimes, lengthen them:
+
+  ```bash
+  step ca provisioner update acme --x509-default-dur=720h --x509-max-dur=2160h
+  ```
+
+- The root certificate is `$(step path)/certs/root_ca.crt`. Copy it to the machine running
+  Photon, for example next to the config file as `home-ca.pem`.
+
+#### 2. Point Photon at it
+
+```json
+{
+  "host": "0.0.0.0",
+  "port": 80,
+  "hosts": ["nas.home.arpa"],
+  "tls": {
+    "port": 443,
+    "acme": {
+      "directory": "https://ca.home.arpa:9000/acme/acme/directory",
+      "caCertificates": "home-ca.pem",
+      "agreeToTerms": true,
+      "redirectHTTP": true
+    }
+  }
+}
+```
+
+- `caCertificates` makes Photon trust your root for the CA's HTTPS, in memory only. Nothing
+  is added to the keychain or the system's trust settings.
+- The [requirements](acme.md#requirements) for Let's Encrypt apply, but on your own network
+  instead of the internet:
+  - Each name must resolve, through your network's DNS, to the machine running Photon.
+  - The CA must reach that machine on **port 80**. step-ca, like every ACME CA, fetches the
+    HTTP-01 challenge on port 80 only.
+  - Binding a LAN address with a freshly built, unsigned binary may raise the macOS firewall
+    prompt ([details](running-on-a-mac.md#binding-to-all-interfaces-and-the-firewall-prompt)).
+- IP addresses work as names too (`"domains": ["10.0.0.5"]`). Photon orders them as IP
+  identifiers, which step-ca supports.
+- `photon check` validates the config and reads the `caCertificates` file.
+- `photon cert status` shows the certificate and its renewal time; `photon cert renew` renews
+  it now.
+
+#### 3. Trust the root on clients
+
+Every device that connects must trust `root_ca.crt` once. These steps are for people setting
+up their own devices; Photon never does any of them:
+
+| Client | How |
+|---|---|
+| macOS | Open `root_ca.crt` in Keychain Access, add it to the System keychain, and set "When using this certificate" to Always Trust |
+| iOS, iPadOS | Install it as a profile, then turn on full trust under Settings › General › About › Certificate Trust Settings |
+| Android | Install it under Security › Encryption & credentials. Apps only trust user-installed roots when they opt in, so check each app |
+| Firefox | Import it in Settings › Privacy & Security › Certificates, or set `security.enterprise_roots.enabled` to use the system's roots |
+| Linux | Copy it to `/usr/local/share/ca-certificates/` and run `update-ca-certificates` (Debian, Ubuntu) |
+| `curl`, scripts | `curl --cacert root_ca.crt https://nas.home.arpa/` |
+| Swift clients | `URLSession` and Photon's `HTTPClient` (`TLSClientConfiguration`) use the system's roots, so install the root first. `TLSClientConfiguration` has no custom trust anchor yet |
+
+#### Protect the CA
+
+Anyone who holds the root or intermediate key can issue a certificate that every one of
+your devices trusts, for any name, including your bank's. Treat the CA like a password
+manager:
+
+- **Take the root key offline.** `step ca init` writes `secrets/root_ca_key`. step-ca only
+  needs the intermediate key to run. Move the root key to encrypted storage off the CA machine,
+  such as an encrypted USB drive, or a password manager attachment with its password kept
+  somewhere separate. You need it again only to replace the intermediate.
+- **Check where backups go.** Backups of the CA machine contain the intermediate key and the
+  password that unlocks it (`secrets/password` unless you supplied your own). Keep them
+  encrypted and somewhere you control. On Home Assistant, every backup includes the step-ca
+  app's data.
+- **Limit names (optional).** A `policy` in `ca.json` can restrict the CA to names under
+  `home.arpa` and your subnets, so even a stolen intermediate key can't sign `example.com`.
+  See [step-ca's certificate issuance policies](https://smallstep.com/docs/step-ca/policies/).
+- **Plan for downtime.** Certificates keep working while the CA is down; only renewals fail,
+  and Photon retries them. Choose lifetimes long enough to cover an outage of your CA machine.
+
 ### Converting PEM to PKCS#12
 
 ```bash

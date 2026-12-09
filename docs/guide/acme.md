@@ -214,7 +214,8 @@ There is no control socket.
   of the file.
 - **A private CA or Pebble.** `"caCertificates": "ca.pem"` trusts the roots in that PEM file,
   in memory only, for the directory's HTTPS. Without it the system's roots are used. The
-  certificate the CA issues is served as is; clients must trust that CA.
+  certificate the CA issues is served as is; clients must trust that CA. [A private CA on your network](tls.md#a-private-ca-on-your-network-step-ca)
+  walks through step-ca.
 
 ## Reference
 
