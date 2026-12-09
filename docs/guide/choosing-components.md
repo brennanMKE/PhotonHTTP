@@ -20,7 +20,7 @@ column (transitively).
 | `HTTPCore` | – | `ByteBuffer`, `HTTPFields`, `HTTPRequest`/`HTTPResponse`, `HTTPHandler`/`HTTPMiddleware`, `MiddlewareBuilder`, `RequestContext`, transport protocols, `BoundedAsyncQueue` | Always (everything uses it) |
 | `HTTP1` | HTTPCore | HTTP/1.1 parser, serializer, chunked codec, connection runner (`HTTP1`, `HTTP1Configuration`, `HTTP1Timeouts`) | Always: every TCP server speaks HTTP/1.1 |
 | `HTTPServer` | HTTPCore, HTTP1 | `Server`, `ServerConfiguration`, `ServerListener`, protocol registry, lifecycle and drain | Always |
-| `NetworkTransport` | HTTPCore | `BSDSocketListener` (POSIX + kqueue), `TCPListener` (Network.framework, optional TLS), `QUICListener`, `TLSIdentity`, `TLSConfiguration` | Always (you need a listener) |
+| `NetworkTransport` | HTTPCore | `BSDSocketListener` (POSIX + kqueue), `UnixSocketListener` (Unix-domain socket with peer credentials), `TCPListener` (Network.framework, optional TLS), `QUICListener`, `TLSIdentity`, `TLSConfiguration` | Always (you need a listener) |
 | `HeaderCompression` | – | Prefix integers and Huffman shared by HPACK and QPACK | Pulled in by HPACK/QPACK |
 | `HPACK` | HeaderCompression, HTTPCore | HTTP/2 header compression | Pulled in by HTTP2 |
 | `QPACK` | HeaderCompression, HTTPCore | HTTP/3 header compression | Pulled in by HTTP3 |
@@ -321,3 +321,55 @@ let server = Server(listeners: [listener], protocols: [HTTP1()]) {
 
 Each `VirtualHost` takes any handler, including a whole `MiddlewareBuilder` chain
 (`VirtualHost("a.test") { Compression(); filesA }`).
+
+### A local server on a Unix socket
+
+For a server that only processes of the same Mac (or Linux host) should reach, listen on a
+Unix-domain socket instead of a port. `UnixSocketListener` (NetworkTransport) is a listener
+like any other, so HTTP/1.1, the whole middleware chain and WebSocket upgrades work
+unchanged, with no port to pick, no firewall prompt and no other users on the network.
+
+```swift
+import HTTP1
+import HTTPServer
+import NetworkTransport
+import Router
+import WebSockets
+
+// The folder decides who can connect: make it yours alone (0700).
+let folder = NSHomeDirectory() + "/Library/Application Support/MyApp"
+try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+let listener = try UnixSocketListener(path: folder + "/myapp.sock")
+
+let router = try Router {
+    GET("/status") { _, context in
+        // Who is on the other end, from the kernel: getpeereid / SO_PEERCRED.
+        guard context.connection.peerCredentials?.uid == getuid() else {
+            return HTTPResponse(status: .forbidden)
+        }
+        return HTTPResponse(body: .bytes(ByteBuffer("ok")))
+    }
+}
+let server = Server(listeners: [listener], protocols: [HTTP1()]) {
+    WebSocketUpgrade(path: "/events") { socket, request in
+        guard request.connection.peerCredentials?.uid == getuid() else { return }
+        for await message in socket.messages { try await socket.send(message) }
+    }
+    router
+}
+try await server.run()
+```
+
+- `ConnectionInfo.peerCredentials` (`PeerCredentials`: `uid`, `gid`, and `pid` where the
+  platform reports it) is read once per connection when it is accepted; it is `nil` on TCP,
+  TLS and QUIC connections. The same value is `context.connection` in Router handlers,
+  `request.connection` in `WebSocketUpgrade` handlers and `socket.connectionInfo`.
+- A Unix connection's `localAddress` is `TransportAddress(unixPath:)` (`description`
+  `unix:/path`, `host` empty, `port` 0); its `remoteAddress` is `nil`.
+- `listen()` replaces a socket file left behind by a listener that exited without closing,
+  but fails with `EADDRINUSE` when a process is still accepting on it or when the path is
+  anything else (a file, a folder, a symbolic link; links are never followed). `close()`, and
+  so the end of `server.run()`, removes the socket file if it is still the one it created.
+- The path must fit `sockaddr_un`: under 104 bytes on macOS, 108 on Linux.
+- Mix it with TCP listeners through `ServerListener.byteStream(listener, name: "unix")`.

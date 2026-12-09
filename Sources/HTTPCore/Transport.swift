@@ -160,20 +160,55 @@ public enum CloseReason: Sendable, Hashable {
     public var isAbortive: Bool { self == .abort }
 }
 
-/// A host and port, rendered once per connection (not on the request path).
+/// A host and port, or a Unix-domain socket path, rendered once per connection (not on the
+/// request path).
 public struct TransportAddress: Sendable, Hashable, CustomStringConvertible {
-    /// A numeric IP address (`127.0.0.1`, `::1`) or, for test transports, any name.
+    /// A numeric IP address (`127.0.0.1`, `::1`) or, for test transports, any name. Empty for
+    /// a Unix-domain socket address.
     public var host: String
+    /// The port; 0 for a Unix-domain socket address.
     public var port: UInt16
+    /// The socket's path when this is a Unix-domain socket address (#0178), else `nil`.
+    public var unixPath: String?
 
     public init(host: String, port: UInt16) {
         self.host = host
         self.port = port
+        self.unixPath = nil
     }
 
-    /// `host:port`, with IPv6 hosts bracketed (`[::1]:8080`).
+    /// The address of a Unix-domain socket at `path` (#0178): ``host`` is empty and ``port``
+    /// is 0.
+    public init(unixPath path: String) {
+        self.host = ""
+        self.port = 0
+        self.unixPath = path
+    }
+
+    /// `host:port`, with IPv6 hosts bracketed (`[::1]:8080`), or `unix:<path>`.
     public var description: String {
-        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        if let unixPath { return "unix:\(unixPath)" }
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+}
+
+/// The credentials of the process on the other end of a Unix-domain socket (#0178), recorded
+/// by the kernel when the connection was made: `getpeereid` and `LOCAL_PEERPID` on macOS,
+/// `SO_PEERCRED` on Linux. The peer cannot forge them, so a handler can authorize a local
+/// client by its user ID.
+public struct PeerCredentials: Sendable, Hashable {
+    /// The peer's effective user ID.
+    public var uid: UInt32
+    /// The peer's effective group ID.
+    public var gid: UInt32
+    /// The peer's process ID, when the platform reports it. Informational: a PID can be
+    /// reused once its process exits.
+    public var pid: Int32?
+
+    public init(uid: UInt32, gid: UInt32, pid: Int32? = nil) {
+        self.uid = uid
+        self.gid = gid
+        self.pid = pid
     }
 }
 
@@ -200,6 +235,11 @@ public struct ConnectionInfo: Sendable, Hashable {
     /// Filled by the macOS TCP+TLS transport. The QUIC (HTTP/3) and Linux TLS transports
     /// have no client authentication yet and leave it `nil`.
     public var peerCertificateChain: [[UInt8]]?
+    /// The user, group and process on the other end of a Unix-domain socket connection
+    /// (#0178), read from the kernel once, when the connection is accepted (or made). `nil`
+    /// for TCP, TLS and QUIC connections. Authorize a local client with
+    /// `peerCredentials?.uid == getuid()`.
+    public var peerCredentials: PeerCredentials?
 
     public init(
         localAddress: TransportAddress? = nil,
@@ -207,8 +247,10 @@ public struct ConnectionInfo: Sendable, Hashable {
         isSecure: Bool = false,
         negotiatedALPN: String? = nil,
         tlsVersion: TLSVersion? = nil,
-        peerCertificateChain: [[UInt8]]? = nil
+        peerCertificateChain: [[UInt8]]? = nil,
+        peerCredentials: PeerCredentials? = nil
     ) {
+        self.peerCredentials = peerCredentials
         self.localAddress = localAddress
         self.remoteAddress = remoteAddress
         self.isSecure = isSecure
