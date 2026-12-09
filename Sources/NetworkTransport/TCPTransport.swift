@@ -462,6 +462,9 @@ extension TCPTransport {
                     info.isSecure = true
                     info.negotiatedALPN = sec_protocol_metadata_get_negotiated_protocol(metadata).map { String(cString: $0) }
                     info.tlsVersion = TLSVersion(rawValue: sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata).rawValue)
+                    // #0177: the chain the peer presented (for mTLS, the one the verify block
+                    // accepted), read once here so handlers see it with no per-request cost.
+                    info.peerCertificateChain = peerCertificateChain(of: metadata)
                 }
                 let (waiter, settled) = state.withLock { state in
                     guard case .setup = state.phase else { return (nil, nil) as (UnsafeContinuation<Void, any Error>?, (@Sendable (TransportError?) -> Void)?) }

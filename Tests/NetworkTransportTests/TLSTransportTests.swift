@@ -201,6 +201,111 @@ import Testing
         #expect(seen.withLock { $0 } == 0)
     }
 
+    // MARK: Peer certificate chain (#0177)
+
+    /// A client identity of its own (`.test-identity/NAME/`), loaded in memory only.
+    static func clientIdentity(_ name: String) throws -> TLSIdentity {
+        let material = try TestIdentity.load(name: name)
+        return try TLSIdentity(pkcs12: material.pkcs12, password: TestIdentity.password)
+    }
+
+    /// Two clients with different certificates each show up in `info.peerCertificateChain`
+    /// with their own leaf, the same chain the verify block accepted.
+    @Test(.timeLimit(.minutes(1)))
+    func mutualTLSReportsEachClientsCertificateChain() async throws {
+        let (identity, serverCertificate) = try quicTestIdentity()
+        let clientA = try Self.clientIdentity("mtls-client-a")
+        let clientB = try Self.clientIdentity("mtls-client-b")
+        #expect(clientA.certificateDER != clientB.certificateDER)
+        let verified = Mutex<[[[UInt8]]]>([])
+        let tls = TLSConfiguration(identity: identity, clientAuthentication: .init(required: true) { chain in
+            verified.withLock { $0.append(chain) }
+            return true
+        })
+        let listener = try await Self.makeListener(tls)
+        defer { Task { await listener.close() } }
+        var connections = listener.connections.makeAsyncIterator()
+
+        for client in [clientA, clientB] {
+            var configuration = try Self.client()
+            configuration.identity = client
+            let transport = try await TCPTransport.connect(host: "127.0.0.1", port: listener.port, tls: configuration)
+            guard let server = try await connections.next() else { throw TransportError.closed }
+            let chain = try #require(server.info.peerCertificateChain)
+            #expect(chain.first == client.certificateDER)
+            #expect(verified.withLock { $0.last } == chain)
+            // The client side reports the server's chain.
+            #expect(transport.info.peerCertificateChain?.first == serverCertificate)
+            await transport.close(.normal)
+            await server.close(.normal)
+        }
+        #expect(verified.withLock { $0.count } == 2)
+    }
+
+    /// No client certificate means no chain: neither when the server does not ask for one nor
+    /// when it asks but does not require one.
+    @Test(.timeLimit(.minutes(1)))
+    func tlsWithoutClientCertificateHasNoPeerChain() async throws {
+        let (identity, _) = try quicTestIdentity()
+        let configurations = [
+            TLSConfiguration(identity: identity),
+            TLSConfiguration(identity: identity, clientAuthentication: .init(required: false) { _ in true }),
+        ]
+        for tls in configurations {
+            let listener = try await Self.makeListener(tls)
+            async let accepted = Self.accept(listener)
+            let client = try await TCPTransport.connect(host: "127.0.0.1", port: listener.port, tls: try Self.client())
+            let server = try await accepted
+            #expect(server.info.isSecure)
+            #expect(server.info.peerCertificateChain == nil)
+            await client.close(.normal)
+            await server.close(.normal)
+            await listener.close()
+        }
+    }
+
+    /// On macOS `required: false` does not make the server ask for a certificate at all
+    /// (Security.framework's `sec_protocol_options_set_peer_authentication_optional` is
+    /// unavailable there), so a client's identity is never sent, the verify block never runs
+    /// and there is no chain. If this starts failing, a macOS release began requesting
+    /// optional client certificates: update the ``TLSConfiguration/ClientAuthentication``
+    /// docs.
+    @Test(.timeLimit(.minutes(1)))
+    func optionalClientAuthenticationRequestsNoCertificateOnMacOS() async throws {
+        let (identity, _) = try quicTestIdentity()
+        let verified = Mutex(0)
+        let tls = TLSConfiguration(identity: identity, clientAuthentication: .init(required: false) { _ in
+            verified.withLock { $0 += 1 }
+            return true
+        })
+        let listener = try await Self.makeListener(tls)
+        defer { Task { await listener.close() } }
+        async let accepted = Self.accept(listener)
+        var configuration = try Self.client()
+        configuration.identity = try Self.clientIdentity("mtls-client-a")
+        let client = try await TCPTransport.connect(host: "127.0.0.1", port: listener.port, tls: configuration)
+        let server = try await accepted
+        #expect(server.info.peerCertificateChain == nil)
+        #expect(verified.withLock { $0 } == 0)
+        await client.close(.normal)
+        await server.close(.normal)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cleartextHasNoPeerChain() async throws {
+        let listener = try TCPListener(configuration: .init(host: "127.0.0.1", port: 0))
+        try await listener.start()
+        defer { Task { await listener.close() } }
+        async let accepted = Self.accept(listener)
+        let client = try await TCPTransport.connect(host: "127.0.0.1", port: listener.port)
+        let server = try await accepted
+        #expect(!server.info.isSecure)
+        #expect(server.info.peerCertificateChain == nil)
+        #expect(client.info.peerCertificateChain == nil)
+        await client.close(.normal)
+        await server.close(.normal)
+    }
+
     // MARK: End of stream (#0118)
 
     /// Network.framework cannot half-close a TLS connection: a final-message send puts neither

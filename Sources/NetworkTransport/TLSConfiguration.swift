@@ -17,11 +17,15 @@ import Security
 public struct TLSConfiguration: Sendable {
     /// Verifies client certificates (mutual TLS). Off unless set.
     public struct ClientAuthentication: Sendable {
-        /// Whether a client must present a certificate. When false, a client without one is
-        /// accepted and ``verify`` runs only for clients that send one.
+        /// Whether a client must present a certificate. On macOS, false means the server does
+        /// not ask for one at all (Security.framework has no "request but don't require"
+        /// option there), so no client certificate is sent, ``verify`` does not run and
+        /// `ConnectionInfo.peerCertificateChain` stays `nil`. Use `true` for mutual TLS.
         public var required: Bool
         /// Decides whether to accept a client's certificate chain (DER, leaf first). Called on
-        /// a Network.framework queue during the handshake; must not block.
+        /// a Network.framework queue during the handshake; must not block. The chain it
+        /// accepts is the connection's `ConnectionInfo.peerCertificateChain` (#0177), which
+        /// handlers read from `RequestContext.connection`.
         public var verify: @Sendable (_ chainDER: [[UInt8]]) -> Bool
 
         public init(required: Bool = true, verify: @escaping @Sendable (_ chainDER: [[UInt8]]) -> Bool) {
@@ -143,19 +147,39 @@ public struct TLSClientConfiguration: Sendable, Hashable {
     public var minimumVersion: TLSVersion
     /// The highest TLS version offered, or `nil` for the system's highest.
     public var maximumVersion: TLSVersion?
+    /// The certificate and key presented when the server asks for one (mutual TLS, #0177);
+    /// `nil` presents none. Compared and hashed by its leaf certificate.
+    public var identity: TLSIdentity?
 
     public init(
         alpn: [String] = ["http/1.1"],
         pinnedCertificate: [UInt8]? = nil,
         serverName: String? = nil,
         minimumVersion: TLSVersion = .v1_2,
-        maximumVersion: TLSVersion? = nil
+        maximumVersion: TLSVersion? = nil,
+        identity: TLSIdentity? = nil
     ) {
         self.alpn = alpn
         self.pinnedCertificate = pinnedCertificate
         self.serverName = serverName
         self.minimumVersion = minimumVersion
         self.maximumVersion = maximumVersion
+        self.identity = identity
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.alpn == rhs.alpn && lhs.pinnedCertificate == rhs.pinnedCertificate && lhs.serverName == rhs.serverName
+            && lhs.minimumVersion == rhs.minimumVersion && lhs.maximumVersion == rhs.maximumVersion
+            && lhs.identity?.certificateDER == rhs.identity?.certificateDER
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(alpn)
+        hasher.combine(pinnedCertificate)
+        hasher.combine(serverName)
+        hasher.combine(minimumVersion)
+        hasher.combine(maximumVersion)
+        hasher.combine(identity?.certificateDER)
     }
 
     func makeOptions() throws(TLSConfigurationError) -> NWProtocolTLS.Options {
@@ -176,6 +200,9 @@ public struct TLSClientConfiguration: Sendable, Hashable {
             sec_protocol_options_set_verify_block(options, { _, trust, complete in
                 complete(certificateChain(of: trust).first == expected)
             }, DispatchQueue.global())
+        }
+        if let identity {
+            sec_protocol_options_set_local_identity(options, identity.networkIdentity)
         }
         return tls
     }
@@ -229,5 +256,17 @@ func certificateChain(of trust: sec_trust_t) -> [[UInt8]] {
     let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
     guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate] else { return [] }
     return chain.map { [UInt8](SecCertificateCopyData($0) as Data) }
+}
+
+/// The DER bytes of the certificates the peer presented in a finished handshake, leaf first,
+/// or `nil` when it presented none (#0177). Reads the connection's metadata only; no trust
+/// evaluation, no keychain access.
+func peerCertificateChain(of metadata: sec_protocol_metadata_t) -> [[UInt8]]? {
+    var chain: [[UInt8]] = []
+    _ = sec_protocol_metadata_access_peer_certificate_chain(metadata) { certificate in
+        let reference = sec_certificate_copy_ref(certificate).takeRetainedValue()
+        chain.append([UInt8](SecCertificateCopyData(reference) as Data))
+    }
+    return chain.isEmpty ? nil : chain
 }
 #endif

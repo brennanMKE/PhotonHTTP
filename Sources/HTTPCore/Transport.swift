@@ -188,19 +188,33 @@ public struct ConnectionInfo: Sendable, Hashable {
     public var negotiatedALPN: String?
     /// The TLS version agreed in the handshake, or `nil` for cleartext connections.
     public var tlsVersion: TLSVersion?
+    /// The certificates the peer presented in the TLS handshake, DER-encoded, leaf first
+    /// (#0177). On a server connection with client authentication (mutual TLS) this is the
+    /// client's chain, exactly the one `TLSConfiguration.ClientAuthentication.verify` accepted;
+    /// pin a client by hashing the leaf's public key. On a client connection it is the
+    /// server's chain. `nil` for cleartext connections and for
+    /// TLS connections whose peer sent no certificate.
+    ///
+    /// Read from the connection's own TLS state once, when the handshake finishes; it never
+    /// comes from request headers, and copying it per request is a reference-count retain.
+    /// Filled by the macOS TCP+TLS transport. The QUIC (HTTP/3) and Linux TLS transports
+    /// have no client authentication yet and leave it `nil`.
+    public var peerCertificateChain: [[UInt8]]?
 
     public init(
         localAddress: TransportAddress? = nil,
         remoteAddress: TransportAddress? = nil,
         isSecure: Bool = false,
         negotiatedALPN: String? = nil,
-        tlsVersion: TLSVersion? = nil
+        tlsVersion: TLSVersion? = nil,
+        peerCertificateChain: [[UInt8]]? = nil
     ) {
         self.localAddress = localAddress
         self.remoteAddress = remoteAddress
         self.isSecure = isSecure
         self.negotiatedALPN = negotiatedALPN
         self.tlsVersion = tlsVersion
+        self.peerCertificateChain = peerCertificateChain
     }
 }
 

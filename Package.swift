@@ -122,7 +122,7 @@ targets += [
         swiftSettings: modernSwiftSettings),
     .testTarget(
         name: "IntegrationTests",
-        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPTestSupport", "HTTP3"],
+        dependencies: ["HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPTestSupport", "HTTP3", "Router", "WebSockets"],
         swiftSettings: modernSwiftSettings),
 ]
 
