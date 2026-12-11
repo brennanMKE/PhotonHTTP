@@ -155,6 +155,9 @@ public struct TLSIdentity: Sendable {
         _ = SSL_CTX_set_options(ctx, photon_options_server())
         _ = photon_ssl_ctx_set_mode(ctx, photon_mode_partial_write())
         photon_ssl_ctx_enable_alpn(ctx)
+        // Client certificates go to the connection's verifier, if it has one (#0181). Runs only
+        // on connections that ask for a certificate (SSL_set_verify in TLSSocketTransport).
+        SSL_CTX_set_cert_verify_callback(ctx, { store, _ in verifyClientCertificate(store) }, nil)
         self.certificateDER = leafDER
         self.intermediatesDER = chainDER
         self.context = context
@@ -193,6 +196,62 @@ public struct TLSIdentity: Sendable {
         ERR_error_string_n(code, &buffer, buffer.count)
         return "\(fallback) (\(String(cString: buffer)))"
     }
+}
+
+/// The app's ``TLSConfiguration/ClientAuthentication/verify`` for one connection, found by
+/// OpenSSL's certificate callback through the `SSL`'s ex_data (#0181). Owned by the
+/// ``OpenSSLConnection`` whose `SSL` points to it, so it outlives every callback.
+final class ClientCertificateVerifier: Sendable {
+    let verify: @Sendable ([[UInt8]]) -> Bool
+
+    init(_ verify: @escaping @Sendable ([[UInt8]]) -> Bool) {
+        self.verify = verify
+    }
+
+    /// The `SSL` ex_data slot holding a connection's verifier.
+    static let index: Int32 = photon_ssl_new_ex_index()
+}
+
+/// OpenSSL's certificate verification for every ``TLSIdentity`` context (#0181), replacing
+/// `X509_verify_cert`: a connection with a ``ClientCertificateVerifier`` hands the peer's chain
+/// (leaf first) to the app and does no CA, hostname or expiry check of its own. Without one,
+/// OpenSSL's default verification runs.
+func verifyClientCertificate(_ store: OpaquePointer?) -> Int32 {
+    guard let store else { return 0 }
+    guard let ssl = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()),
+          let slot = SSL_get_ex_data(OpaquePointer(ssl), ClientCertificateVerifier.index) else {
+        return X509_verify_cert(store)
+    }
+    let verifier = Unmanaged<ClientCertificateVerifier>.fromOpaque(slot).takeUnretainedValue()
+    var chain: [[UInt8]] = []
+    if let leaf = X509_STORE_CTX_get0_cert(store) { chain.append(TLSIdentity.der(leaf)) }
+    let sent = X509_STORE_CTX_get0_untrusted(store)   // the peer's chain as sent, leaf included
+    for index in 0..<photon_x509_stack_count(sent) {
+        guard let certificate = photon_x509_stack_value(sent, index) else { continue }
+        let der = TLSIdentity.der(certificate)
+        if der != chain.first { chain.append(der) }
+    }
+    if !chain.isEmpty, verifier.verify(chain) {
+        X509_STORE_CTX_set_error(store, X509_V_OK)
+        return 1
+    }
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED)
+    return 0
+}
+
+/// The certificates the peer presented in a finished handshake (DER, leaf first), or `nil` when
+/// it presented none (#0181). On a server `SSL_get_peer_cert_chain` leaves out the leaf.
+func peerCertificateChain(of ssl: OpaquePointer) -> [[UInt8]]? {
+    guard let leaf = SSL_get0_peer_certificate(ssl) else { return nil }
+    let leafDER = TLSIdentity.der(leaf)
+    var chain = [leafDER]
+    let rest = SSL_get_peer_cert_chain(ssl)
+    for index in 0..<photon_x509_stack_count(rest) {
+        guard let certificate = photon_x509_stack_value(rest, index) else { continue }
+        let der = TLSIdentity.der(certificate)
+        if der != leafDER { chain.append(der) }
+    }
+    return chain
 }
 
 /// The identity the TLS listeners present, replaceable while they run (#0140): each new
@@ -242,6 +301,32 @@ public enum TLSIdentityError: Error, Sendable, Hashable, CustomStringConvertible
 
 /// Server-side TLS settings for a ``TLSSocketListener`` on Linux.
 public struct TLSConfiguration: Sendable {
+    /// Verifies client certificates (mutual TLS, #0181). Off unless set. The same API as on
+    /// macOS.
+    ///
+    /// OpenSSL's own certificate checks are skipped entirely: no CA, hostname, expiry or
+    /// key-usage checks, so a self-signed client certificate reaches ``verify``, which alone
+    /// decides. Pin clients by hashing the leaf's public key.
+    public struct ClientAuthentication: Sendable {
+        /// Whether a client must present a certificate. `true`: a client without one fails the
+        /// handshake. `false`: the server asks for a certificate, a client may send none (the
+        /// connection then has no `peerCertificateChain` and ``verify`` does not run), and one
+        /// it does send must pass ``verify``. (On macOS `false` does not ask at all.)
+        public var required: Bool
+        /// Decides whether to accept a client's certificate chain (DER, leaf first, as the client
+        /// sent it). Called during the handshake, on the connection's task, while OpenSSL holds
+        /// the connection: must not block. Returning `false` fails the handshake with a
+        /// `bad_certificate` alert. The chain it accepts is the connection's
+        /// `ConnectionInfo.peerCertificateChain`, which handlers read from
+        /// `RequestContext.connection`.
+        public var verify: @Sendable (_ chainDER: [[UInt8]]) -> Bool
+
+        public init(required: Bool = true, verify: @escaping @Sendable (_ chainDER: [[UInt8]]) -> Bool) {
+            self.required = required
+            self.verify = verify
+        }
+    }
+
     /// Where each handshake takes its identity from.
     public var identityStore: TLSIdentityStore
     /// The identity new handshakes present.
@@ -252,6 +337,8 @@ public struct TLSConfiguration: Sendable {
     public var maximumVersion: TLSVersion?
     /// ALPN tokens, in the server's preference order.
     public var alpn: [String]
+    /// Client certificate checking; `nil` (the default) asks for no client certificate.
+    public var clientAuthentication: ClientAuthentication?
     /// A connection that has not finished its handshake by then is closed.
     public var handshakeTimeout: Duration
 
@@ -260,10 +347,12 @@ public struct TLSConfiguration: Sendable {
         minimumVersion: TLSVersion = .v1_2,
         maximumVersion: TLSVersion? = nil,
         alpn: [String] = ["http/1.1"],
+        clientAuthentication: ClientAuthentication? = nil,
         handshakeTimeout: Duration = .seconds(10)
     ) {
         self.init(identityStore: TLSIdentityStore(identity), minimumVersion: minimumVersion,
-                  maximumVersion: maximumVersion, alpn: alpn, handshakeTimeout: handshakeTimeout)
+                  maximumVersion: maximumVersion, alpn: alpn, clientAuthentication: clientAuthentication,
+                  handshakeTimeout: handshakeTimeout)
     }
 
     public init(
@@ -271,6 +360,7 @@ public struct TLSConfiguration: Sendable {
         minimumVersion: TLSVersion = .v1_2,
         maximumVersion: TLSVersion? = nil,
         alpn: [String] = ["http/1.1"],
+        clientAuthentication: ClientAuthentication? = nil,
         handshakeTimeout: Duration = .seconds(10)
     ) {
         precondition(handshakeTimeout > .zero, "handshakeTimeout must be positive")
@@ -278,6 +368,7 @@ public struct TLSConfiguration: Sendable {
         self.minimumVersion = minimumVersion
         self.maximumVersion = maximumVersion
         self.alpn = alpn
+        self.clientAuthentication = clientAuthentication
         self.handshakeTimeout = handshakeTimeout
     }
 

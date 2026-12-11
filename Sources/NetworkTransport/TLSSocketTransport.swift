@@ -105,9 +105,13 @@ extension TLSSocketListener: PortSharingListener {
 final class OpenSSLConnection: @unchecked Sendable {
     // @unchecked: used only under TLSSocketTransport's lock.
     let pointer: OpaquePointer
+    /// The client-certificate verifier the `SSL`'s ex_data points to (#0181); released after
+    /// the `SSL` is freed.
+    let verifier: ClientCertificateVerifier?
 
-    init(_ pointer: OpaquePointer) {
+    init(_ pointer: OpaquePointer, verifier: ClientCertificateVerifier? = nil) {
         self.pointer = pointer
+        self.verifier = verifier
     }
 
     deinit {
@@ -131,6 +135,7 @@ public final class TLSSocketTransport: HandshakingTransport {
         var connection: OpenSSLConnection?
         var negotiatedALPN: String?
         var version: TLSVersion?
+        var peerCertificateChain: [[UInt8]]?
         var inputEnded = false
         var outputShutdown = false
     }
@@ -144,11 +149,12 @@ public final class TLSSocketTransport: HandshakingTransport {
     }
 
     public var info: ConnectionInfo {
-        let (alpn, version) = state.withLock { ($0.negotiatedALPN, $0.version) }
+        let (alpn, version, chain) = state.withLock { ($0.negotiatedALPN, $0.version, $0.peerCertificateChain) }
         var info = base.info
         info.isSecure = true
         info.negotiatedALPN = alpn
         info.tlsVersion = version
+        info.peerCertificateChain = chain
         return info
     }
 
@@ -223,13 +229,24 @@ public final class TLSSocketTransport: HandshakingTransport {
 
     private func runHandshake() async throws {
         let identity = tls.identityStore.identity
+        let clientAuthentication = tls.clientAuthentication
         let created = state.withLock { state -> Bool in
             guard state.connection == nil else { return true }
             guard let fd = base.core.acquire() else { return false }
             defer { base.core.release() }
             guard let ssl = SSL_new(identity.context.pointer) else { return false }
-            let connection = OpenSSLConnection(ssl)
+            let verifier = clientAuthentication.map { ClientCertificateVerifier($0.verify) }
+            let connection = OpenSSLConnection(ssl, verifier: verifier)
             guard SSL_set_fd(ssl, fd) == 1 else { return false }
+            if let clientAuthentication, let verifier {
+                // Mutual TLS (#0181): ask for a certificate; the context's certificate callback
+                // hands it to `verifier` instead of checking it against a CA.
+                guard SSL_set_ex_data(ssl, ClientCertificateVerifier.index, Unmanaged.passUnretained(verifier).toOpaque()) == 1 else {
+                    return false
+                }
+                let mode = SSL_VERIFY_PEER | (clientAuthentication.required ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0)
+                SSL_set_verify(ssl, Int32(mode), nil)
+            }
             SSL_set_accept_state(ssl)
             _ = photon_ssl_set_min_version(ssl, Int32(tls.minimumVersion.rawValue))
             if let maximum = tls.maximumVersion { _ = photon_ssl_set_max_version(ssl, Int32(maximum.rawValue)) }
@@ -250,6 +267,9 @@ public final class TLSSocketTransport: HandshakingTransport {
                         state.negotiatedALPN = String(decoding: UnsafeBufferPointer(start: data, count: Int(length)), as: UTF8.self)
                     }
                     state.version = TLSVersion(rawValue: UInt16(truncatingIfNeeded: SSL_version(ssl)))
+                    if state.connection?.verifier != nil {
+                        state.peerCertificateChain = peerCertificateChain(of: ssl)
+                    }
                 }
                 return
             case .wantRead: try await wait(.read)

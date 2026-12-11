@@ -63,4 +63,9 @@ static inline int photon_ssl_set_alpn_list(SSL *ssl, const photon_alpn_list *lis
     return SSL_set_ex_data(ssl, 0, (void *)list);
 }
 
+// Client certificates (mutual TLS, #0181): an ex_data slot on each SSL for the app's verifier.
+static inline int photon_ssl_new_ex_index(void) {
+    return SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+}
+
 #endif

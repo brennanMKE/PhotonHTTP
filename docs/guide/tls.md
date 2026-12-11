@@ -186,16 +186,20 @@ struct ShowTLS: HTTPMiddleware {
   by `Host`, whatever SNI the client sent.
 - **Client certificates (mutual TLS)** are Swift-only. `TLSConfiguration.ClientAuthentication`
   has `required` (default `true`) and a `verify` closure that receives the client's chain as DER
-  (leaf first) and returns whether to accept it. It runs on a Network.framework queue during the
-  handshake, so it must not block. A required certificate that is missing fails the handshake
-  (with TLS 1.3 the client may see this only as the connection ending after it thinks it is
-  connected). On macOS `required: false` does not ask the client for a certificate at all, so
-  use `true` for mutual TLS. The chain `verify` accepted reaches handlers as
+  (leaf first) and returns whether to accept it. It runs during the handshake (on a
+  Network.framework queue on macOS, on the connection's task on Linux), so it must not block.
+  No CA, hostname or expiry check runs before it: a self-signed client certificate reaches
+  `verify`, which alone decides, so pin clients by their public key. A required certificate that
+  is missing, or one `verify` refuses, fails the handshake (with TLS 1.3 the client may see this
+  only as the connection ending after it thinks it is connected). On macOS `required: false`
+  does not ask the client for a certificate at all, so use `true` for mutual TLS; on Linux
+  `required: false` asks, and a client may send none (its connection then has no chain). The
+  chain `verify` accepted reaches handlers as
   `ConnectionInfo.peerCertificateChain` (DER, leaf first; #0177): `context.connection` in
   handlers and Router routes, `request.connection` and `socket.connectionInfo` in a
   `WebSocketUpgrade` handler. It is `nil` on cleartext and on TLS without a client certificate.
-  Client certificates exist only on macOS TCP+TLS: HTTP/3 (QUIC) and Linux TLS do not ask for
-  them, and their `peerCertificateChain` is always `nil`.
+  Client certificates work on macOS TCP+TLS and on Linux TLS (OpenSSL, #0181). HTTP/3 (QUIC)
+  does not ask for them, and its `peerCertificateChain` is always `nil`.
 
   ```swift
   let tls = TLSConfiguration(identity: identity, clientAuthentication: .init(required: true) { chain in

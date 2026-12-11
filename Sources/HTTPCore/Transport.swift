@@ -232,8 +232,8 @@ public struct ConnectionInfo: Sendable, Hashable {
     ///
     /// Read from the connection's own TLS state once, when the handshake finishes; it never
     /// comes from request headers, and copying it per request is a reference-count retain.
-    /// Filled by the macOS TCP+TLS transport. The QUIC (HTTP/3) and Linux TLS transports
-    /// have no client authentication yet and leave it `nil`.
+    /// Filled by the macOS TCP+TLS transport and the Linux TLS transport (OpenSSL, #0181). The
+    /// QUIC (HTTP/3) transports have no client authentication yet and leave it `nil`.
     public var peerCertificateChain: [[UInt8]]?
     /// The user, group and process on the other end of a Unix-domain socket connection
     /// (#0178), read from the kernel once, when the connection is accepted (or made). `nil`
