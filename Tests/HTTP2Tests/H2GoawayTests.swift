@@ -166,21 +166,30 @@ struct H2GoawayTests {
     }
 
     /// An idle connection shuts down gracefully; a running stream defers it.
+    ///
+    /// The idle timeout leaves room for a loaded host (#0184): with 100 ms, a server that had not
+    /// yet read the request when the timer fired rightly found the connection idle and sent
+    /// GOAWAY before the response. The test waits until the handler runs, so the stream is open,
+    /// then outlasts the timeout.
     @Test func idleTimeoutShutsDownGracefully() async throws {
+        let entered = Gate()
         let gate = Gate()
         let handler = ClosureHandler { _ in
+            entered.open()
             await gate.wait()
             return HTTPResponse(status: .ok)
         }
-        let config = HTTP2Configuration(shutdownPingTimeout: .milliseconds(10), idleTimeout: .milliseconds(100))
+        let idle = Duration.milliseconds(400)
+        let config = HTTP2Configuration(shutdownPingTimeout: .milliseconds(10), idleTimeout: idle)
         try await withH2Connection(configuration: config, handler: handler) { client in
             try await client.handshake()
             try await client.send(F.headers(1, block: client.requests.get("/")))
-            try await Task.sleep(for: .milliseconds(250))
+            await entered.wait()
+            try await Task.sleep(for: idle + .milliseconds(150))
             let start = ContinuousClock.now
             gate.open()
             let frames = try await client.framesUntilClosed()
-            #expect(ContinuousClock.now - start >= .milliseconds(90))
+            #expect(ContinuousClock.now - start >= idle * 0.9)
             let goaways = frames.filter(\.isGoaway)
             #expect(goaways == [.goaway(last: Self.maxStream, .noError, debug: ""), .goaway(last: 1, .noError, debug: "")],
                     "\(frames)")
