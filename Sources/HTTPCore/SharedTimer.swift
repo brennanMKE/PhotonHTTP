@@ -169,8 +169,8 @@ final class TimerSweeper: @unchecked Sendable {
 
     private func startThread() {
         let context = Unmanaged.passRetained(self).toOpaque()
-        #if canImport(Darwin)
-        var thread: pthread_t?
+        #if canImport(Darwin) || canImport(Musl)
+        var thread: pthread_t?   // a pointer type here (#0182); an integer on glibc
         #else
         var thread = pthread_t()
         #endif
@@ -184,7 +184,7 @@ final class TimerSweeper: @unchecked Sendable {
             return nil
         }, context)
         precondition(result == 0, "SharedTimer could not start its thread (\(result))")
-        #if canImport(Darwin)
+        #if canImport(Darwin) || canImport(Musl)
         pthread_detach(thread!)
         #else
         pthread_detach(thread)
