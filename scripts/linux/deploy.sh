@@ -15,7 +15,7 @@ BIN="${PHOTON_BIN:-$(scripts/linux/build-static.sh aarch64 release photon | tail
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST")
 "${SSH[@]}" 'mkdir -p ~/photon/bin'
 scp -q -o BatchMode=yes "$BIN" "$HOST:photon/bin/photon.new"
-"${SSH[@]}" 'mv ~/photon/bin/photon.new ~/photon/bin/photon && ~/photon/bin/photon --version 2>/dev/null || true; ls -l ~/photon/bin/photon'
+"${SSH[@]}" 'mv ~/photon/bin/photon.new ~/photon/bin/photon && ls -l ~/photon/bin/photon && sha256sum ~/photon/bin/photon'
 if [ "${1:-}" = "--run" ]; then
   ROOT="${2:?root}"; PORT="${3:?port}"; SECS="${4:?seconds}"
   "${SSH[@]}" "timeout --signal=TERM ${SECS}s ~/photon/bin/photon --host 127.0.0.1 --port $PORT --root $ROOT"

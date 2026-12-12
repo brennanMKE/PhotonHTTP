@@ -467,7 +467,9 @@ enum ServerMain {
         #endif
 
         if let http3 = settings.http3 {
-            #if HTTP3
+            // QUIC needs Network.framework or OpenSSL 3.5 (#0162); a static musl build has
+            // neither, so with the HTTP3 trait it falls through to the error below (#0183).
+            #if HTTP3 && (canImport(Network) || OpenSSL)
             let tlsIndex = listeners.count - 1
             // After GOAWAY and the last response, wait for the client to close (curl does at
             // once) for up to the drain timeout instead of the default 1 s: CONNECTION_CLOSE
@@ -483,7 +485,7 @@ enum ServerMain {
             }.restartable(address: at(http3.port ?? tls.port), identity: "h3"))
             #else
             _ = http3
-            throw ConfigFileError(key: "http3", "\"http3\": this build has no HTTP/3 (package trait HTTP3 is off)")
+            throw ConfigFileError(key: "http3", "\"http3\": this build has no HTTP/3 (package trait HTTP3 is off, or no OpenSSL, as in the static musl build)")
             #endif
         }
         return listeners
