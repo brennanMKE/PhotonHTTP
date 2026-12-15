@@ -39,43 +39,170 @@ class KQueueTarget: @unchecked Sendable {
     func eventFired(filter: Int16) {}
 }
 
+/// The run queue of a loop's `TaskExecutor` (#0173, #0192), shared by the kqueue and epoll
+/// backends.
+///
+/// A job enqueued **on the loop's own thread** (a continuation resumed by a readiness event,
+/// a task the connection itself starts) goes on a thread-confined list: no lock, no atomic, no
+/// wake-up. Only a job enqueued from **another thread** (a connection task the acceptor starts,
+/// a timer, shutdown) takes the remote list's lock and may wake the loop. So the request path
+/// of a connection that runs on its loop touches nothing another loop touches.
+///
+/// Waking uses a store/load pair on two flags (`sleeping`, `remotePending`): the loop sets
+/// `sleeping` and then checks `remotePending` before it blocks; an enqueuer sets
+/// `remotePending` and then clears `sleeping`, waking the loop if it was set. With sequentially
+/// consistent ordering one of the two sees the other, so no job is left behind a blocked wait.
+/// The loop thread reads the flags only once per round and takes the lock only when
+/// `remotePending` is set.
+final class LoopRunQueue: @unchecked Sendable {
+    // @unchecked: `local` and `running` are touched only by the loop thread (`index`);
+    // `remote` is under its lock; the flags are atomics.
+    let index: Int
+    private var local: [UnownedJob] = []
+    private var running: [UnownedJob] = []
+    private let remote = SharedMutex<[UnownedJob]>([])
+    private let remotePending = Atomic<Bool>(false)
+    private let sleeping = Atomic<Bool>(false)
+
+    init(index: Int) {
+        self.index = index
+        local.reserveCapacity(256)
+        running.reserveCapacity(256)
+    }
+
+    /// True on the loop's thread (registered as ``WorkerThread`` `index`).
+    @inline(__always)
+    var isLoopThread: Bool { WorkerThread.current == index }
+
+    /// Queues `job`. Returns true when the caller must wake the loop.
+    @inline(__always)
+    func enqueue(_ job: UnownedJob) -> Bool {
+        if isLoopThread {
+            local.append(job)
+            return false
+        }
+        remote.withLock { $0.append(job) }
+        remotePending.store(true, ordering: .sequentiallyConsistent)
+        return sleeping.exchange(false, ordering: .sequentiallyConsistent)
+    }
+
+    /// Loop thread, before it waits for events: whether it may block. False when jobs are
+    /// queued (the wait then only collects events that are already ready).
+    func prepareToBlock() -> Bool {
+        guard local.isEmpty else { return false }
+        sleeping.store(true, ordering: .sequentiallyConsistent)
+        guard !remotePending.load(ordering: .sequentiallyConsistent) else {
+            sleeping.store(false, ordering: .relaxed)
+            return false
+        }
+        return true
+    }
+
+    /// Loop thread, after a blocking wait returned.
+    func didWake() {
+        sleeping.store(false, ordering: .relaxed)
+    }
+
+    /// Loop thread: runs what is queued now. Jobs these enqueue run in the next round, after
+    /// another look for events.
+    func runJobs(on executor: UnownedTaskExecutor) {
+        swap(&local, &running)
+        if remotePending.load(ordering: .relaxed),
+           remotePending.exchange(false, ordering: .acquiringAndReleasing) {
+            remote.withLock { jobs in
+                running.append(contentsOf: jobs)
+                jobs.removeAll(keepingCapacity: true)
+            }
+        }
+        guard !running.isEmpty else { return }
+        for job in running { job.runSynchronously(on: executor) }
+        running.removeAll(keepingCapacity: true)
+    }
+}
+
+/// The process-wide loops, one per core (at most ``WorkerThread/capacity``): connection tasks
+/// run on them (see "Task executor" on ``BSDEventLoop``), so they are the server's worker
+/// threads, like nginx's workers. Created on first use; they live as long as the process.
+private let loops: [BSDEventLoop] = {
+    #if !canImport(Darwin)
+    signal(SIGPIPE, SIG_IGN)
+    #endif
+    let count = max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity))
+    return (0..<count).map { BSDEventLoop(index: $0) }
+}()
+private let nextLoopIndex = Atomic<Int>(0)
+
+extension BSDEventLoop {
+    /// The next loop, round-robin (a new socket's owner).
+    static func next() -> BSDEventLoop {
+        let index = nextLoopIndex.add(1, ordering: .relaxed).oldValue
+        return loops[index % loops.count]
+    }
+
+    /// The number of loops.
+    static var count: Int { loops.count }
+}
+
 #if canImport(Darwin)
-/// A kqueue and the thread that waits on it (#0113).
+/// A kqueue and the thread that waits on it (#0113), and that thread's `TaskExecutor` (#0192).
 ///
 /// Waits are **one-shot** (`EV_ONESHOT`): a transport arms one when a non-blocking `read`,
 /// `write`, `accept` or `connect` reports `EAGAIN`, and the event resumes the task that is
-/// waiting, which then retries the system call. Nothing is read or written on the loop's
-/// thread, so the loop never buffers bytes and demand stays with the caller.
+/// waiting, which then retries the system call. Nothing is read or written by the loop itself,
+/// so the loop never buffers bytes and demand stays with the caller.
 ///
 /// Ownership: arming retains the target and stores it as the event's `udata`. Exactly one of
 /// two things releases it: the loop, when the event fires (a fired one-shot event is removed
 /// from the kqueue), or ``disarm(fd:filter:target:)``, when `EV_DELETE` removes a wait that has
 /// not fired. A target therefore cannot be freed while the kernel can still return it.
 ///
-/// The loop threads live as long as the process, like Network.framework's own threads. This is
-/// the one place in the package that creates threads; it needs no `DispatchQueue`.
-final class BSDEventLoop: Sendable {
+/// ## Task executor (#0192, the macOS port of #0173)
+///
+/// The loop is also a `TaskExecutor`, with the same contract as the epoll loop: a connection's
+/// task runs with a preference for its socket's loop (``BSDSocketTransport/preferredTaskExecutor``),
+/// so a readiness event resumes it on this thread right after the batch of events, instead of
+/// on a thread of the global pool. One loop per core. Jobs from other threads wake the loop
+/// with an `EVFILT_USER` event.
+///
+/// The loop threads live as long as the process. This is the one place in the package that
+/// creates threads; it needs no `DispatchQueue`.
+final class BSDEventLoop: TaskExecutor, Sendable {
     let kq: Int32
+    private let runQueue: LoopRunQueue
 
-    private init(index: Int) {
+    /// The `EVFILT_USER` identifier that wakes the loop (its `udata` is nil).
+    private static let wakeIdent: UInt = 1
+
+    fileprivate init(index: Int) {
         kq = kqueue()
         precondition(kq >= 0, "kqueue() failed: errno \(errno)")
+        runQueue = LoopRunQueue(index: index)
+        var wake = kevent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER), flags: UInt16(EV_ADD | EV_CLEAR),
+                          fflags: 0, data: 0, udata: nil)
+        precondition(kevent(kq, &wake, 1, nil, 0, nil) == 0, "kevent(EVFILT_USER) failed: errno \(errno)")
         let kq = self.kq
-        let thread = Thread {
+        let thread = Thread { [self] in   // the loops live as long as the process
             var events = [Darwin.kevent](repeating: Darwin.kevent(), count: 128)
+            let runQueue = self.runQueue
+            let executor = self.asUnownedTaskExecutor()
+            WorkerThread.register(index)
             while true {
+                // Block only when no job is queued; otherwise just collect ready events.
+                let block = runQueue.prepareToBlock()
                 let count = events.withUnsafeMutableBufferPointer { buffer in
-                    waitForEvents(kq, buffer.baseAddress, Int32(buffer.count))
+                    waitForEvents(kq, buffer.baseAddress, Int32(buffer.count), block: block)
                 }
+                if block { runQueue.didWake() }
                 if count < 0 {
                     if errno == EINTR { continue }
                     fatalError("kevent() failed: errno \(errno)")
                 }
                 for i in 0..<Int(count) {
-                    guard let udata = events[i].udata else { continue }
+                    guard let udata = events[i].udata else { continue }   // the wake-up
                     let target = Unmanaged<KQueueTarget>.fromOpaque(udata).takeRetainedValue()
                     target.eventFired(filter: events[i].filter)
                 }
+                runQueue.runJobs(on: executor)
             }
         }
         thread.name = "sws.bsd.loop.\(index)"
@@ -117,23 +244,22 @@ final class BSDEventLoop: Sendable {
     /// Called just before `fd` is closed. kqueue drops a closed descriptor's events itself.
     func unregister(fd: Int32, target: KQueueTarget) {}
 
-    // MARK: Group
+    // MARK: TaskExecutor
 
-    /// The process-wide loops. Two are plenty: a loop only resumes continuations, and the
-    /// system calls run on the tasks that wait for them.
-    private static let shared: [BSDEventLoop] = (0..<2).map { BSDEventLoop(index: $0) }
-    private static let nextIndex = Atomic<Int>(0)
-
-    /// The next loop, round-robin.
-    static func next() -> BSDEventLoop {
-        let index = nextIndex.add(1, ordering: .relaxed).oldValue
-        return shared[index & 1]
+    func enqueue(_ job: consuming ExecutorJob) {
+        guard runQueue.enqueue(UnownedJob(job)) else { return }
+        var trigger = kevent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER), flags: 0,
+                             fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+        while kevent(kq, &trigger, 1, nil, 0, nil) < 0 && errno == EINTR {}
     }
 }
 
-/// `kevent(2)` used only to wait (no changes).
-private func waitForEvents(_ kq: Int32, _ list: UnsafeMutablePointer<Darwin.kevent>?, _ count: Int32) -> Int32 {
-    kevent(kq, nil, 0, list, count, nil)
+/// `kevent(2)` used only to wait (no changes): until an event arrives, or, with `block`
+/// false, only for events that are already pending.
+private func waitForEvents(_ kq: Int32, _ list: UnsafeMutablePointer<Darwin.kevent>?, _ count: Int32, block: Bool) -> Int32 {
+    if block { return kevent(kq, nil, 0, list, count, nil) }
+    var zero = timespec(tv_sec: 0, tv_nsec: 0)
+    return kevent(kq, nil, 0, list, count, &zero)
 }
 #else
 /// epoll flags as `UInt32` (Glibc imports them as an enum, Musl as integers).
@@ -160,7 +286,9 @@ private enum Epoll {
 /// Ownership: registering retains the target (`epoll_event.data.ptr`). ``unregister(fd:target:)``
 /// removes the descriptor before it is closed and queues the release for the loop thread, which
 /// performs it after the batch it is processing, so an event fetched before the removal can
-/// never reach a freed target. An `eventfd` wakes the loop for queued releases.
+/// never reach a freed target. On the loop thread itself (the usual case: the connection's task
+/// runs there) the release is queued without a lock or a wake-up (#0192); from another thread
+/// it takes a lock and an `eventfd` wakes the loop.
 ///
 /// `SIGPIPE` is ignored process-wide when the loops start: Linux has no `SO_NOSIGPIPE`, and
 /// `write(2)`/`sendfile(2)` on a reset connection would otherwise kill the server.
@@ -169,29 +297,34 @@ private enum Epoll {
 ///
 /// The loop is also a `TaskExecutor`. A connection's task runs with a preference for its
 /// socket's loop (``BSDSocketTransport/preferredTaskExecutor``), so when a readiness edge
-/// resumes it, the job lands in this loop's run queue and runs on the loop thread right after
-/// the batch of events, instead of being handed to a libdispatch worker. Each request then
-/// stays on one thread from `epoll_wait` to `write`: no worker wake-up (a futex and a context
-/// switch per request) and no cross-core cache misses. There is one loop per core, like nginx's
-/// workers. Jobs enqueued from other threads (timers, shutdown) wake the loop with the eventfd.
+/// resumes it, the job lands in this loop's run queue (``LoopRunQueue``, thread-confined for
+/// jobs from the loop's own thread) and runs on the loop thread right after the batch of
+/// events, instead of being handed to a libdispatch worker. Each request then stays on one
+/// thread from `epoll_wait` to `write`: no worker wake-up (a futex and a context switch per
+/// request) and no cross-core cache misses. There is one loop per core, like nginx's workers.
+/// Jobs enqueued from other threads (the acceptor, timers, shutdown) wake the loop with the
+/// eventfd.
 final class BSDEventLoop: TaskExecutor, Sendable {
     let epfd: Int32
     private let wakeFD: Int32
+    private let runQueue: LoopRunQueue
+    /// Releases queued from other threads, and a hint that there are some.
     private let pendingReleases = Mutex<[Unmanaged<KQueueTarget>]>([])
+    private let releasesPending = Atomic<Bool>(false)
+    /// Releases queued on the loop thread (thread-confined).
+    private let localReleases = LocalReleases()
 
-    private struct RunQueue: ~Copyable {
-        var jobs: [UnownedJob] = []
-        /// The loop thread is in (or about to enter) a blocking `epoll_wait`: an enqueue must
-        /// wake it.
-        var sleeping = false
+    private final class LocalReleases: @unchecked Sendable {
+        // @unchecked: touched only by the loop thread.
+        var list: [Unmanaged<KQueueTarget>] = []
     }
-    private let runQueue = SharedMutex(RunQueue())   // the acceptor and timers enqueue too
 
-    private init(index: Int) {
+    fileprivate init(index: Int) {
         epfd = epoll_create1(Int32(EPOLL_CLOEXEC))
         precondition(epfd >= 0, "epoll_create1() failed: errno \(errno)")
         wakeFD = eventfd(0, Int32(EFD_CLOEXEC | EFD_NONBLOCK))
         precondition(wakeFD >= 0, "eventfd() failed: errno \(errno)")
+        runQueue = LoopRunQueue(index: index)
         var wake = epoll_event()
         wake.events = Epoll.in_
         wake.data.ptr = nil
@@ -201,20 +334,18 @@ final class BSDEventLoop: TaskExecutor, Sendable {
             var events = [epoll_event](repeating: epoll_event(), count: 128)
             let readMask = Epoll.in_ | Epoll.rdhup | Epoll.hup | Epoll.err
             let writeMask = Epoll.out | Epoll.hup | Epoll.err
+            let runQueue = self.runQueue
+            let localReleases = self.localReleases
             let executor = self.asUnownedTaskExecutor()
-            var running: [UnownedJob] = []
+            var releases: [Unmanaged<KQueueTarget>] = []
             WorkerThread.register(index)
             while true {
                 // Block only when no job is queued; otherwise just collect ready events.
-                let timeout: Int32 = self.runQueue.withLock { queue in
-                    if !queue.jobs.isEmpty { return 0 }
-                    queue.sleeping = true
-                    return -1
-                }
+                let block = runQueue.prepareToBlock()
                 let count = events.withUnsafeMutableBufferPointer { buffer in
-                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), timeout)
+                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), block ? -1 : 0)
                 }
-                if timeout != 0 { self.runQueue.withLock { $0.sleeping = false } }
+                if block { runQueue.didWake() }
                 if count < 0 {
                     if errno == EINTR { continue }
                     fatalError("epoll_wait() failed: errno \(errno)")
@@ -232,17 +363,18 @@ final class BSDEventLoop: TaskExecutor, Sendable {
                 }
                 // Releases queued before this point belong to descriptors removed before the
                 // next `epoll_wait`, so no later batch can name them.
-                let releases = self.pendingReleases.withLock { list -> [Unmanaged<KQueueTarget>] in
-                    if list.isEmpty { return [] }
-                    defer { list.removeAll(keepingCapacity: true) }
-                    return list
+                swap(&releases, &localReleases.list)
+                if self.releasesPending.load(ordering: .relaxed),
+                   self.releasesPending.exchange(false, ordering: .acquiringAndReleasing) {
+                    self.pendingReleases.withLock { list in
+                        releases.append(contentsOf: list)
+                        list.removeAll(keepingCapacity: true)
+                    }
                 }
                 for target in releases { target.release() }
-                // Run what the events resumed (and what other threads queued). Jobs these
-                // enqueue run in the next round, after another look for events.
-                self.runQueue.withLock { queue in swap(&queue.jobs, &running) }
-                for job in running { job.runSynchronously(on: executor) }
-                running.removeAll(keepingCapacity: true)
+                releases.removeAll(keepingCapacity: true)
+                // Run what the events resumed (and what other threads queued).
+                runQueue.runJobs(on: executor)
             }
         }
         thread.name = "sws.epoll.loop.\(index)"
@@ -279,7 +411,14 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     func unregister(fd: Int32, target: KQueueTarget) {
         guard target.epollRegistered.exchange(false, ordering: .acquiringAndReleasing) else { return }
         _ = epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nil)
+        if runQueue.isLoopThread {
+            // Released after the next batch of events; this thread is the only one that
+            // fetches them.
+            localReleases.list.append(Unmanaged.passUnretained(target))
+            return
+        }
         pendingReleases.withLock { $0.append(Unmanaged.passUnretained(target)) }
+        releasesPending.store(true, ordering: .releasing)
         var one: UInt64 = 1
         _ = write(wakeFD, &one, 8)
     }
@@ -287,34 +426,9 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     // MARK: TaskExecutor
 
     func enqueue(_ job: consuming ExecutorJob) {
-        let job = UnownedJob(job)
-        let wake = runQueue.withLock { queue -> Bool in
-            queue.jobs.append(job)
-            guard queue.sleeping else { return false }
-            queue.sleeping = false
-            return true
-        }
-        if wake {
-            var one: UInt64 = 1
-            _ = write(wakeFD, &one, 8)
-        }
-    }
-
-    // MARK: Group
-
-    /// The process-wide loops, one per core: connection tasks run on them (see "Task
-    /// executor" above), so they are the server's worker threads.
-    private static let shared: [BSDEventLoop] = {
-        signal(SIGPIPE, SIG_IGN)
-        let count = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 64))
-        return (0..<count).map { BSDEventLoop(index: $0) }
-    }()
-    private static let nextIndex = Atomic<Int>(0)
-
-    /// The next loop, round-robin.
-    static func next() -> BSDEventLoop {
-        let index = nextIndex.add(1, ordering: .relaxed).oldValue
-        return shared[index % shared.count]
+        guard runQueue.enqueue(UnownedJob(job)) else { return }
+        var one: UInt64 = 1
+        _ = write(wakeFD, &one, 8)
     }
 }
 #endif

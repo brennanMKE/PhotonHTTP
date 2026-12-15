@@ -220,17 +220,42 @@ import Testing
         await listener.close()
     }
 
-    /// #0173: on Linux a connection's task prefers its epoll loop, so it runs on that loop's
-    /// thread (a registered ``WorkerThread``) and comes back to it after every wait: a read
-    /// resumed by readiness, a write, and a timer resumed from another thread. On Apple
-    /// platforms the transport has no preference.
+    /// #0192: there is one loop per core (not a fixed pair), so connections spread over
+    /// several worker threads, and each connection's task runs on the loop that owns it.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionsSpreadOverOneLoopPerCore() async throws {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let (listener, port) = try await Self.listener()
+        var iterator = listener.connections.makeAsyncIterator()
+        var clients: [BSDSocketTransport] = []
+        var workers = Set<Int>()
+        for _ in 0..<(4 * cores) {
+            clients.append(try await BSDSocketTransport.connect(host: "127.0.0.1", port: port))
+            let server = try #require(try await iterator.next())
+            let executor = try #require(server.preferredTaskExecutor)
+            let worker = await withTaskGroup(of: Int?.self) { group in
+                group.addTask(executorPreference: executor) { WorkerThread.current }
+                return await group.next()!
+            }
+            workers.insert(try #require(worker))
+            await server.close(.normal)
+        }
+        #expect(workers.allSatisfy { $0 < cores })
+        if cores >= 4 { #expect(workers.count >= 2, "workers: \(workers.sorted())") }
+        for client in clients { await client.close(.normal) }
+        await listener.close()
+    }
+
+    /// #0173 (epoll), #0192 (kqueue): a connection's task prefers its socket's event loop, so
+    /// it runs on that loop's thread (a registered ``WorkerThread``) and comes back to it after
+    /// every wait: a read resumed by readiness, a write, and a timer resumed from another
+    /// thread.
     @Test(.timeLimit(.minutes(1)))
     func connectionTaskStaysOnItsEventLoop() async throws {
         let (listener, port) = try await Self.listener()
         var iterator = listener.connections.makeAsyncIterator()
         let client = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
         let server = try #require(try await iterator.next())
-        #if os(Linux)
         let executor = try #require(server.preferredTaskExecutor)
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask(executorPreference: executor) {
@@ -263,10 +288,6 @@ import Testing
             }
             try await group.waitForAll()
         }
-        #else
-        #expect(server.preferredTaskExecutor == nil)
-        await server.close(.normal)
-        #endif
         #expect(WorkerThread.current == nil, "the test's own task is not on a loop")
         await client.close(.normal)
         await listener.close()

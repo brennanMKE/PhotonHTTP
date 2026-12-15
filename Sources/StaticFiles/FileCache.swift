@@ -21,7 +21,7 @@ import Synchronization
 ///
 /// A popular file lives in one shard, so every core serving it takes the same lock; on Linux
 /// arm64 a contended `Mutex` spins in `wfe` and was a third of the server's CPU time. A worker
-/// thread (``WorkerThread``, the epoll loops on Linux) therefore first looks in its own small
+/// thread (``WorkerThread``, the BSD transport's event loops) therefore first looks in its own small
 /// direct-mapped table, which only that thread touches, so a hit takes no lock. A front entry
 /// keeps the `validatedAt` of the shard entry it was copied from, so it is never served past
 /// the revalidation interval, exactly like the shard entry; it is refreshed from the shard

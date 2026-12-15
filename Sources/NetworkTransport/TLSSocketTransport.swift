@@ -148,6 +148,10 @@ public final class TLSSocketTransport: HandshakingTransport {
         self.alpn = alpn
     }
 
+    /// The event loop that owns the socket (#0173, #0192): the server runs the connection's
+    /// task there, so the handshake and every record resume on that loop's thread.
+    public var preferredTaskExecutor: (any TaskExecutor)? { base.preferredTaskExecutor }
+
     public var info: ConnectionInfo {
         let (alpn, version, chain) = state.withLock { ($0.negotiatedALPN, $0.version, $0.peerCertificateChain) }
         var info = base.info
