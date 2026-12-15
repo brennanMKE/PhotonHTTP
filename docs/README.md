@@ -8,6 +8,7 @@
 | [PROGRESS.md](PROGRESS.md) | Milestone status |
 | [ROADMAP.md](ROADMAP.md) | Current architecture and milestone plan (authoritative) |
 | [HTTP2.md](HTTP2.md) | Earlier HTTP/2 plan; superseded except its limits table and DoS list |
+| [BLOCKING-WORK.md](BLOCKING-WORK.md) | How to run blocking calls (file syscalls, C libraries, handler code) off the event loops: `runBlocking` and `BlockingPool` (#0205) |
 | [MIDDLEWARE.md](MIDDLEWARE.md) | Middleware builder, `RequestContext` and server components (#0083) |
 | [PROJECT.md](PROJECT.md) | Historical: original description of the deleted legacy server |
 | [TODO.md](TODO.md) | Historical: original to-do list; superseded by `issues/` |
