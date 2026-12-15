@@ -1,30 +1,65 @@
 // Round-robin upstream selection with passive and active health (#0122).
+import HTTPCore
 import Synchronization
 
-/// Picks a mount's upstream for each attempt and tracks upstream health. One per mount,
-/// shared by every connection; the critical sections are short and never suspend.
-final class UpstreamBalancer: Sendable {
-    struct Health: Sendable {
-        var consecutiveFailures = 0
-        /// Passively down until this instant.
-        var downUntil: ContinuousClock.Instant?
-        /// The last active check failed.
-        var activeDown = false
-    }
+/// Picks a mount's upstream for each attempt and tracks upstream health. One per mount.
+///
+/// No lock per request (#0194): health is a few atomics per upstream, read with plain loads
+/// and written only when it changes (a failure, the first success after failures, an active
+/// check that flips). The round-robin position is per worker thread (``WorkerThread``, the
+/// epoll loops on Linux), touched only by that thread, each starting at a different upstream;
+/// other threads (macOS until it has loop executors) share one atomic position.
+final class UpstreamBalancer: @unchecked Sendable {
+    // @unchecked: `health` is only accessed through its atomics; `rotation[i * stride]` only
+    // by worker thread `i`.
 
-    struct State: Sendable {
-        var next = 0
-        var health: [Health]
-    }
+    /// Words per upstream and per worker row (128 bytes: one row per cache line pair).
+    static let stride = 16
+    /// `health` word offsets.
+    private static let failures = 0, downUntil = 1, activeDown = 2
+    /// `downUntil` when the upstream is not passively down.
+    private static let notDown = Int64.min
 
     let count: Int
     let policy: UpstreamHealthPolicy
-    private let state: Mutex<State>
+    /// The instant `downUntil` counts nanoseconds from.
+    private let epoch = ContinuousClock.now
+    private let health: UnsafeMutablePointer<Atomic<Int64>>
+    private let rotation: UnsafeMutablePointer<Int>
+    private let sharedNext = Atomic<Int>(0)
 
     init(count: Int, policy: UpstreamHealthPolicy) {
         self.count = count
         self.policy = policy
-        self.state = Mutex(State(health: Array(repeating: Health(), count: count)))
+        let words = max(1, count) * Self.stride
+        health = UnsafeMutableRawPointer.allocate(byteCount: words * MemoryLayout<Atomic<Int64>>.stride, alignment: 128)
+            .bindMemory(to: Atomic<Int64>.self, capacity: words)
+        for i in 0..<words {
+            (health + i).initialize(to: Atomic(i % Self.stride == Self.downUntil ? Self.notDown : 0))
+        }
+        let rows = WorkerThread.capacity * Self.stride
+        rotation = UnsafeMutableRawPointer.allocate(byteCount: rows * MemoryLayout<Int>.stride, alignment: 128)
+            .bindMemory(to: Int.self, capacity: rows)
+        for worker in 0..<WorkerThread.capacity {
+            for word in 0..<Self.stride { (rotation + worker * Self.stride + word).initialize(to: worker) }
+        }
+    }
+
+    deinit {
+        health.deinitialize(count: max(1, count) * Self.stride)
+        health.deallocate()
+        rotation.deinitialize(count: WorkerThread.capacity * Self.stride)
+        rotation.deallocate()
+    }
+
+    @inline(__always)
+    private func word(_ index: Int, _ offset: Int) -> UnsafeMutablePointer<Atomic<Int64>> {
+        health + (index &* Self.stride &+ offset)
+    }
+
+    private func nanoseconds(_ instant: ContinuousClock.Instant) -> Int64 {
+        let (seconds, attoseconds) = (instant - epoch).components
+        return seconds &* 1_000_000_000 &+ attoseconds / 1_000_000_000
     }
 
     /// Indices to try for one request, in order: the healthy upstreams in round-robin order
@@ -32,48 +67,59 @@ final class UpstreamBalancer: Sendable {
     /// down upstream is better than certain failure).
     func order(now: ContinuousClock.Instant = .now) -> [Int] {
         guard count > 1 else { return count == 1 ? [0] : [] }
-        return state.withLock { state in
-            let start = state.next % count
-            state.next = (start + 1) % count
-            var healthy: [Int] = []
-            healthy.reserveCapacity(count)
-            for offset in 0..<count {
-                let index = (start + offset) % count
-                if Self.isUp(state.health[index], now: now) { healthy.append(index) }
-            }
-            if !healthy.isEmpty { return healthy }
-            return (0..<count).map { (start + $0) % count }
+        let start: Int
+        if let worker = WorkerThread.current {
+            let position = rotation + worker &* Self.stride
+            start = position.pointee % count
+            position.pointee = (start + 1) % count
+        } else {
+            let old = sharedNext.wrappingAdd(1, ordering: .relaxed).oldValue
+            start = (old % count + count) % count
         }
+        let time = nanoseconds(now)
+        var healthy: [Int] = []
+        healthy.reserveCapacity(count)
+        for offset in 0..<count {
+            let index = (start + offset) % count
+            if isUp(index, at: time) { healthy.append(index) }
+        }
+        if !healthy.isEmpty { return healthy }
+        return (0..<count).map { (start + $0) % count }
     }
 
     /// The upstream the next request would start with, without advancing the rotation (for
     /// upgrade checks that usually do not send anything).
     func peek(now: ContinuousClock.Instant = .now) -> Int? {
         guard count > 1 else { return count == 1 ? 0 : nil }
-        return state.withLock { state in
-            let start = state.next % count
-            for offset in 0..<count where Self.isUp(state.health[(start + offset) % count], now: now) {
-                return (start + offset) % count
-            }
-            return start
+        let next = WorkerThread.current.map { rotation[$0 &* Self.stride] } ?? sharedNext.load(ordering: .relaxed)
+        let start = (next % count + count) % count
+        let time = nanoseconds(now)
+        for offset in 0..<count where isUp((start + offset) % count, at: time) {
+            return (start + offset) % count
         }
+        return start
     }
 
     func isUp(_ index: Int, now: ContinuousClock.Instant = .now) -> Bool {
-        state.withLock { Self.isUp($0.health[index], now: now) }
+        isUp(index, at: nanoseconds(now))
     }
 
-    private static func isUp(_ health: Health, now: ContinuousClock.Instant) -> Bool {
-        if health.activeDown { return false }
-        if let until = health.downUntil, now < until { return false }
-        return true
+    private func isUp(_ index: Int, at time: Int64) -> Bool {
+        if word(index, Self.activeDown).pointee.load(ordering: .relaxed) != 0 { return false }
+        let until = word(index, Self.downUntil).pointee.load(ordering: .relaxed)
+        return until == Self.notDown || time >= until
+    }
+
+    /// Clears the passive failure count and cool-down, writing only what is set.
+    private func clearPassive(_ index: Int) {
+        let failures = word(index, Self.failures)
+        if failures.pointee.load(ordering: .relaxed) != 0 { failures.pointee.store(0, ordering: .relaxed) }
+        let until = word(index, Self.downUntil)
+        if until.pointee.load(ordering: .relaxed) != Self.notDown { until.pointee.store(Self.notDown, ordering: .relaxed) }
     }
 
     func recordSuccess(_ index: Int) {
-        state.withLock { state in
-            state.health[index].consecutiveFailures = 0
-            state.health[index].downUntil = nil
-        }
+        clearPassive(index)
     }
 
     /// Counts a failure; the `maxFailures`th in a row marks the upstream down for `cooldown`.
@@ -81,24 +127,17 @@ final class UpstreamBalancer: Sendable {
     /// cool-down.
     func recordFailure(_ index: Int, now: ContinuousClock.Instant = .now) {
         guard policy.maxFailures > 0 else { return }
-        let cooldown = policy.cooldown
-        let maxFailures = policy.maxFailures
-        state.withLock { state in
-            state.health[index].consecutiveFailures += 1
-            if state.health[index].consecutiveFailures >= maxFailures {
-                state.health[index].downUntil = now + cooldown
-            }
+        let failures = word(index, Self.failures).pointee.wrappingAdd(1, ordering: .relaxed).newValue
+        if failures >= Int64(policy.maxFailures) {
+            word(index, Self.downUntil).pointee.store(nanoseconds(now + policy.cooldown), ordering: .relaxed)
         }
     }
 
     /// The result of an active health check.
     func recordCheck(_ index: Int, healthy: Bool) {
-        state.withLock { state in
-            state.health[index].activeDown = !healthy
-            if healthy {
-                state.health[index].consecutiveFailures = 0
-                state.health[index].downUntil = nil
-            }
-        }
+        let down = word(index, Self.activeDown)
+        let value: Int64 = healthy ? 0 : 1
+        if down.pointee.load(ordering: .relaxed) != value { down.pointee.store(value, ordering: .relaxed) }
+        if healthy { clearPassive(index) }
     }
 }

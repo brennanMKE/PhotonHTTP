@@ -46,7 +46,9 @@ public struct CompressionConfiguration: Sendable, Equatable {
     public var chunkSize = 16 * 1024
 
     /// Most idle zlib encoders kept for reuse per coding. Each holds about 256 KiB; reuse
-    /// saves its allocation and initialization on every response.
+    /// saves its allocation and initialization on every response. Each worker thread keeps
+    /// its own (a quarter of this, at least 2) so reuse takes no shared lock (#0194); other
+    /// threads share up to this many.
     public var pooledEncoders = 16
 
     public init() {}
