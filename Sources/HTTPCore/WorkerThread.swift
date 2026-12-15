@@ -9,11 +9,12 @@ import Musl
 /// The index of the current thread among the server's worker threads, for state sharded per
 /// worker without locks (docs/PERFORMANCE.md §1, #0173).
 ///
-/// On Linux the BSD transport's epoll loops run the connection tasks (one loop per core), and
-/// each loop thread registers its index here. Code on the request path can then keep a private
-/// slot per worker, touched only by the thread that owns the index, instead of taking a shared
-/// lock on every request. Any other thread (the global executor's pool, a timer, macOS, where
-/// no thread registers) gets `nil` and uses the shared path.
+/// The BSD transport's event loops (epoll on Linux, kqueue on Apple platforms, #0192) run the
+/// connection tasks (one loop per core), and each loop thread registers its index here. Code on
+/// the request path can then keep a private slot per worker, touched only by the thread that
+/// owns the index, instead of taking a shared lock on every request. Any other thread (the
+/// global executor's pool, a timer, Network.framework's queues) gets `nil` and uses the shared
+/// path.
 public enum WorkerThread {
     /// Indices are below this.
     public static let capacity = 64

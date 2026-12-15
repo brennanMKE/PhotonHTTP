@@ -110,23 +110,34 @@ public struct CredentialStore: Sendable {
     // MARK: Verified-value cache
 
     /// Recently verified `Authorization` values, by keyed digest: 256 slots, direct-mapped.
-    final class VerifiedCache: Sendable {
-        struct Entry {
-            var digest: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-            var user: Int32 = -1
-            var expires: Int64 = 0
-        }
-
+    ///
+    /// Each slot is a seqlock (#0194): a lookup reads the slot's words and checks that its
+    /// sequence number was even and unchanged, so readers never block and never write shared
+    /// memory; a store makes the sequence odd, writes the words, and makes it even again. Two
+    /// stores racing for one slot do not wait either: the loser skips its store (the value is
+    /// verified again next time). Each slot is one 64-byte line of atomics.
+    final class VerifiedCache: @unchecked Sendable {
+        // @unchecked: `words` is only accessed through its atomics.
         static let slots = 256
+        /// Words per slot: sequence, digest (4), user, expiry, padding.
+        static let stride = 8
         /// A random per-process HMAC key: the table never holds anything derived from a
         /// credential without it.
         let key: [UInt8]
-        let entries: Mutex<[Entry]>
+        private let words: UnsafeMutablePointer<Atomic<UInt64>>
 
         init() {
             var generator = SystemRandomNumberGenerator()
             key = (0..<32).map { _ in UInt8.random(in: 0...255, using: &generator) }
-            entries = Mutex(Array(repeating: Entry(), count: Self.slots))
+            let count = Self.slots * Self.stride
+            words = UnsafeMutableRawPointer.allocate(byteCount: count * MemoryLayout<Atomic<UInt64>>.stride, alignment: 128)
+                .bindMemory(to: Atomic<UInt64>.self, capacity: count)
+            for i in 0..<count { (words + i).initialize(to: Atomic(0)) }
+        }
+
+        deinit {
+            words.deinitialize(count: Self.slots * Self.stride)
+            words.deallocate()
         }
 
         /// HMAC-SHA256 of `value` under the per-process key, as four words. Does not allocate.
@@ -138,18 +149,41 @@ public struct CredentialStore: Sendable {
             return words
         }
 
+        @inline(__always)
+        private func slot(_ digest: (UInt64, UInt64, UInt64, UInt64)) -> UnsafeMutablePointer<Atomic<UInt64>> {
+            words + Int(truncatingIfNeeded: digest.0 & UInt64(Self.slots - 1)) &* Self.stride
+        }
+
         func lookup(_ digest: (UInt64, UInt64, UInt64, UInt64), now: Int64) -> Int? {
-            let slot = Int(truncatingIfNeeded: digest.0 & UInt64(Self.slots - 1))
-            return entries.withLock { entries -> Int? in
-                let entry = entries[slot]
-                guard entry.user >= 0, entry.expires > now, entry.digest == digest else { return nil }
-                return Int(entry.user)
-            }
+            let slot = slot(digest)
+            let before = slot[0].load(ordering: .acquiring)
+            guard before & 1 == 0, before != 0 else { return nil }
+            let d0 = slot[1].load(ordering: .relaxed)
+            let d1 = slot[2].load(ordering: .relaxed)
+            let d2 = slot[3].load(ordering: .relaxed)
+            let d3 = slot[4].load(ordering: .relaxed)
+            let user = slot[5].load(ordering: .relaxed)
+            let expires = Int64(bitPattern: slot[6].load(ordering: .relaxed))
+            atomicMemoryFence(ordering: .acquiring)
+            guard slot[0].load(ordering: .relaxed) == before else { return nil }
+            guard expires > now, (d0, d1, d2, d3) == digest else { return nil }
+            return Int(truncatingIfNeeded: user)
         }
 
         func store(_ digest: (UInt64, UInt64, UInt64, UInt64), user: Int, expires: Int64) {
-            let slot = Int(truncatingIfNeeded: digest.0 & UInt64(Self.slots - 1))
-            entries.withLock { $0[slot] = Entry(digest: digest, user: Int32(user), expires: expires) }
+            let slot = slot(digest)
+            let sequence = slot[0].load(ordering: .relaxed)
+            guard sequence & 1 == 0,
+                  slot[0].compareExchange(expected: sequence, desired: sequence &+ 1, ordering: .acquiring).exchanged
+            else { return }
+            atomicMemoryFence(ordering: .releasing)
+            slot[1].store(digest.0, ordering: .relaxed)
+            slot[2].store(digest.1, ordering: .relaxed)
+            slot[3].store(digest.2, ordering: .relaxed)
+            slot[4].store(digest.3, ordering: .relaxed)
+            slot[5].store(UInt64(truncatingIfNeeded: user), ordering: .relaxed)
+            slot[6].store(UInt64(bitPattern: expires), ordering: .relaxed)
+            slot[0].store(sequence &+ 2, ordering: .releasing)
         }
     }
 }

@@ -59,8 +59,47 @@ struct UpstreamPoolState {
 
 /// The pools of one client, keyed by address. All critical sections are short and never
 /// suspend; continuations are resumed and connections closed outside the lock.
+///
+/// ## Per worker (#0194)
+///
+/// Like nginx's per-worker keepalive cache, a worker thread (``WorkerThread``, the epoll loops
+/// on Linux) keeps its own idle connections when the policy has no
+/// ``UpstreamPoolPolicy/maxConnections``: its row's lock is taken only by that thread and by the
+/// idle sweep (once a second or less), so checkout and checkin never wait on another
+/// connection. Such pools count no slots (there is no cap to enforce) and never queue.
+///
+/// A policy with ``UpstreamPoolPolicy/maxConnections`` needs one count per upstream, so it
+/// uses the shared row (with its wait queue), as does every thread that is not a worker
+/// (macOS until it has loop executors). ``UpstreamPoolPolicy/maxIdle`` applies per row.
 final class UpstreamPools: Sendable {
-    private let state = Mutex<(pools: [UpstreamAddress: UpstreamPoolState], nextWaiter: UInt64)>(([:], 0))
+    struct Pools {
+        var pools: [UpstreamAddress: UpstreamPoolState] = [:]
+        var nextWaiter: UInt64 = 0
+    }
+
+    final class Row: Sendable {
+        let state = Mutex(Pools())
+        // Keeps rows that other threads lock off this row's cache lines.
+        private let padding: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+                              UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    /// One row per ``WorkerThread`` index, then the shared row.
+    private let rows: [Row]
+    private let shared: Row
+
+    init() {
+        rows = (0...WorkerThread.capacity).map { _ in Row() }
+        shared = rows[WorkerThread.capacity]
+    }
+
+    /// The calling worker thread's row for an uncapped `policy`, else `nil` (use the shared
+    /// row with slot accounting).
+    @inline(__always)
+    private func workerRow(_ policy: UpstreamPoolPolicy) -> Row? {
+        guard policy.maxConnections == nil, let worker = WorkerThread.current else { return nil }
+        return rows[worker]
+    }
 
     enum Checkout {
         case grant(UpstreamPoolState.Grant)
@@ -72,14 +111,21 @@ final class UpstreamPools: Sendable {
     /// connections past `idleTimeout` are moved to `expired` for the caller to close.
     func checkout(_ address: UpstreamAddress, policy: UpstreamPoolPolicy, now: ContinuousClock.Instant,
                   expired: inout [UpstreamConnection]) -> Checkout {
-        state.withLock { state in
+        if let row = workerRow(policy) {
+            return row.state.withLock { state in
+                Self.checkout(&state.pools[address, default: UpstreamPoolState()], policy: policy, now: now,
+                              expired: &expired, counted: false)
+            }
+        }
+        return shared.state.withLock { state in
             Self.checkout(&state.pools[address, default: UpstreamPoolState()], policy: policy, now: now,
-                          expired: &expired)
+                          expired: &expired, counted: policy.maxConnections != nil)
         }
     }
 
     private static func checkout(_ pool: inout UpstreamPoolState, policy: UpstreamPoolPolicy,
-                                 now: ContinuousClock.Instant, expired: inout [UpstreamConnection]) -> Checkout {
+                                 now: ContinuousClock.Instant, expired: inout [UpstreamConnection],
+                                 counted: Bool = true) -> Checkout {
         if let last = pool.idle.last {
             // LIFO: when the newest idle connection is too old, so are all the others.
             if let limit = policy.idleTimeout, now - last.since > limit {
@@ -87,14 +133,14 @@ final class UpstreamPools: Sendable {
                 pool.idle.removeAll(keepingCapacity: true)
             } else {
                 pool.idle.removeLast()
-                pool.active += 1
+                if counted { pool.active += 1 }
                 return .grant(.connection(last.connection))
             }
         }
         if let max = policy.maxConnections, pool.open >= max {
             return pool.waiters.count < policy.maxQueue ? .wait : .full
         }
-        pool.active += 1
+        if counted { pool.active += 1 }
         return .grant(.slot)
     }
 
@@ -108,7 +154,7 @@ final class UpstreamPools: Sendable {
     }
 
     private func enqueue(_ address: UpstreamAddress, policy: UpstreamPoolPolicy) async throws -> UpstreamPoolState.Grant {
-        let id = state.withLock { state -> UInt64 in
+        let id = shared.state.withLock { state -> UInt64 in
             state.nextWaiter &+= 1
             return state.nextWaiter
         }
@@ -118,7 +164,7 @@ final class UpstreamPools: Sendable {
                 // Expired idle connections close when the last reference goes (the transport's
                 // deinit closes the socket), after the lock.
                 var expired: [UpstreamConnection] = []
-                let now = state.withLock { state -> Now in
+                let now = shared.state.withLock { state -> Now in
                     if Task.isCancelled { return .cancelled }
                     let result = Self.checkout(&state.pools[address, default: UpstreamPoolState()], policy: policy,
                                                now: .now, expired: &expired)
@@ -138,7 +184,7 @@ final class UpstreamPools: Sendable {
                 }
             }
         } onCancel: {
-            let waiter = state.withLock { state -> UpstreamPoolState.Waiter? in
+            let waiter = shared.state.withLock { state -> UpstreamPoolState.Waiter? in
                 guard let index = state.pools[address]?.waiters.firstIndex(where: { $0.id == id }) else { return nil }
                 return state.pools[address]!.waiters.remove(at: index)
             }
@@ -150,7 +196,20 @@ final class UpstreamPools: Sendable {
     /// idle list (when there is room). Returns the connection when the caller must close it.
     func checkin(_ connection: UpstreamConnection, _ address: UpstreamAddress, policy: UpstreamPoolPolicy,
                  now: ContinuousClock.Instant) -> UpstreamConnection? {
-        let (waiter, close) = state.withLock { state -> (UpstreamPoolState.Waiter?, Bool) in
+        if policy.maxConnections == nil {
+            // Uncapped: no slot to give back and nobody waiting; pool it in this thread's row.
+            let row = workerRow(policy) ?? shared
+            let keep = row.state.withLock { state -> Bool in
+                var pool = state.pools[address, default: UpstreamPoolState()]
+                defer { state.pools[address] = pool }
+                pool.idleTimeout = policy.idleTimeout
+                guard pool.idle.count < policy.maxIdle else { return false }
+                pool.idle.append(.init(connection: connection, since: now))
+                return true
+            }
+            return keep ? nil : connection
+        }
+        let (waiter, close) = shared.state.withLock { state -> (UpstreamPoolState.Waiter?, Bool) in
             guard var pool = state.pools[address] else { return (nil, true) }
             defer { state.pools[address] = pool }
             if !pool.waiters.isEmpty {
@@ -168,8 +227,10 @@ final class UpstreamPools: Sendable {
 
     /// Gives up the slot of a connection that was closed (or never opened): the first waiter
     /// may open a new one.
-    func releaseSlot(_ address: UpstreamAddress) {
-        let waiter = state.withLock { state -> UpstreamPoolState.Waiter? in
+    func releaseSlot(_ address: UpstreamAddress, policy: UpstreamPoolPolicy) {
+        // Uncapped pools count no slots.
+        guard policy.maxConnections != nil else { return }
+        let waiter = shared.state.withLock { state -> UpstreamPoolState.Waiter? in
             guard var pool = state.pools[address] else { return nil }
             defer { state.pools[address] = pool }
             if !pool.waiters.isEmpty { return pool.waiters.removeFirst() }
@@ -183,7 +244,7 @@ final class UpstreamPools: Sendable {
     func release(_ grant: UpstreamPoolState.Grant, _ address: UpstreamAddress, policy: UpstreamPoolPolicy) async {
         switch grant {
         case .slot:
-            releaseSlot(address)
+            releaseSlot(address, policy: policy)
         case .connection(let connection):
             if let close = checkin(connection, address, policy: policy, now: .now) { await close.close() }
         }
@@ -192,35 +253,48 @@ final class UpstreamPools: Sendable {
     /// Removes the idle connections past their pool's idle timeout or found closed by the
     /// upstream (a non-blocking peek each), or every idle connection with `all`.
     func takeIdle(all: Bool, now: ContinuousClock.Instant) -> [UpstreamConnection] {
-        state.withLock { state in
-            var out: [UpstreamConnection] = []
-            for address in state.pools.keys {
-                let limit = state.pools[address]!.idleTimeout
-                state.pools[address]!.idle.removeAll { entry in
-                    let evict = all || limit.map { now - entry.since > $0 } == true
-                        || !entry.connection.transport.isIdleAndOpen
-                    if evict { out.append(entry.connection) }
-                    return evict
+        var out: [UpstreamConnection] = []
+        for row in rows {
+            row.state.withLock { state in
+                for address in state.pools.keys {
+                    let limit = state.pools[address]!.idleTimeout
+                    state.pools[address]!.idle.removeAll { entry in
+                        let evict = all || limit.map { now - entry.since > $0 } == true
+                            || !entry.connection.transport.isIdleAndOpen
+                        if evict { out.append(entry.connection) }
+                        return evict
+                    }
                 }
             }
-            return out
         }
+        return out
     }
 
     /// The most recently pooled idle connection (for tests).
     func idleConnection(_ address: UpstreamAddress) -> UpstreamConnection? {
-        state.withLock { $0.pools[address]?.idle.last?.connection }
+        for row in rows.reversed() {
+            if let connection = row.state.withLock({ $0.pools[address]?.idle.last?.connection }) { return connection }
+        }
+        return nil
     }
 
+    /// Idle connections to `address`, over every row.
     func idleCount(_ address: UpstreamAddress) -> Int {
-        state.withLock { $0.pools[address]?.idle.count ?? 0 }
+        rows.reduce(0) { total, row in total + row.state.withLock { $0.pools[address]?.idle.count ?? 0 } }
     }
 
+    /// Idle connections to `address` in the shared row only.
+    func sharedIdleCount(_ address: UpstreamAddress) -> Int {
+        shared.state.withLock { $0.pools[address]?.idle.count ?? 0 }
+    }
+
+    /// Connections to `address` open or being opened: the idle ones in every row, and those
+    /// checked out under a capped policy (uncapped checkouts are not counted).
     func openCount(_ address: UpstreamAddress) -> Int {
-        state.withLock { $0.pools[address]?.open ?? 0 }
+        rows.reduce(0) { total, row in total + row.state.withLock { $0.pools[address]?.open ?? 0 } }
     }
 
     func waiterCount(_ address: UpstreamAddress) -> Int {
-        state.withLock { $0.pools[address]?.waiters.count ?? 0 }
+        shared.state.withLock { $0.pools[address]?.waiters.count ?? 0 }
     }
 }

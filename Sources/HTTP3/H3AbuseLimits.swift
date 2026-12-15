@@ -13,7 +13,7 @@ import Synchronization
 /// | ``maxUnknownRequestFramesPerWindow`` | reserved and unknown frames on request streams | CONNECTION_CLOSE `H3_EXCESSIVE_LOAD` |
 /// | ``maxUnknownFrameLength`` | the declared length of one reserved or unknown frame, on any stream | CONNECTION_CLOSE `H3_EXCESSIVE_LOAD` |
 /// | ``maxConnectionSendBuffer`` | response bytes inside sends that have not completed, across the connection | further sends wait (with ``H3Timeouts/send``, a slow reader's streams are reset with `H3_REQUEST_CANCELLED`) |
-/// | ``maxIdleConnections`` | connections of one ``HTTP3`` value with no open request stream | the longest-idle one gets GOAWAY, then CONNECTION_CLOSE `H3_NO_ERROR` |
+/// | ``maxIdleConnections`` | connections of one ``HTTP3`` value with no open request stream | checked when a connection opens (#0189): the longest-idle ones over the limit get GOAWAY, then CONNECTION_CLOSE `H3_NO_ERROR` |
 ///
 /// The per-window counts use one fixed ``window`` per connection: a count starts at the first
 /// event and resets once ``window`` has passed since then. Each count is checked under the
@@ -266,96 +266,194 @@ final class H3SendBudget: Sendable {
     }
 }
 
-/// Per-``HTTP3`` connection accounting: the idle-connection limit
-/// (``H3AbuseLimits/maxIdleConnections``) and debug counters of what is alive, which tests use
-/// to check that cancelled requests leave no task or stream behind (#0104).
-public final class H3ConnectionTracker: Sendable {
-    struct Idle {
-        let since: ContinuousClock.Instant
-        let evict: ShutdownSignal
+/// One connection's own accounting (#0189): whether and since when it is idle, and the debug
+/// counters of what it has alive. Only that connection's tasks write it; ``H3ConnectionTracker``
+/// reads it when a connection opens over the idle limit, and when tests ask for totals. Nothing
+/// here is shared with another connection, so a request touches no server-wide state.
+final class H3ConnectionRecord: Sendable {
+    /// ``Libc/uptimeNanoseconds()`` when the connection last became idle; 0 while a request
+    /// stream is open.
+    let idleSince = Atomic<UInt64>(0)
+    /// Set once the tracker has told this connection to shut down for being idle too long.
+    let evicted = Atomic<Bool>(false)
+    let evict: ShutdownSignal
+    /// The tracker shard this connection is registered in.
+    let shard: Int
+
+    let requestStreams = Atomic<Int>(0)
+    let handlers = Atomic<Int>(0)
+    let bodyChannels = Atomic<Int>(0)
+    let dynamicInserts = Atomic<Int>(0)
+    let dynamicSections = Atomic<Int>(0)
+
+    init(evict: ShutdownSignal, shard: Int) {
+        self.evict = evict
+        self.shard = shard
     }
 
-    struct State {
-        var nextID: UInt64 = 0
-        var idle: [UInt64: Idle] = [:]
-        var evicted = 0
-        var sendBufferHighWater = 0
+    /// The connection has no open request stream (called under the connection's own lock).
+    func becameIdle() {
+        idleSince.store(max(1, Libc.uptimeNanoseconds()), ordering: .relaxed)
     }
 
-    private let state = Mutex(State())
-    private let connections = Atomic<Int>(0)
-    private let requestStreams = Atomic<Int>(0)
-    private let handlers = Atomic<Int>(0)
-    private let bodyChannels = Atomic<Int>(0)
-    private let dynamicInserts = Atomic<Int>(0)
-    private let dynamicSections = Atomic<Int>(0)
-
-    public init() {}
-
-    /// Connections being served.
-    public var liveConnections: Int { connections.load(ordering: .relaxed) }
-    /// Request stream tasks running (admitted or rejected, until the stream is closed).
-    public var liveRequestStreams: Int { requestStreams.load(ordering: .relaxed) }
-    /// Handler calls in progress (a `.stream` body writer counts until it returns).
-    public var liveHandlers: Int { handlers.load(ordering: .relaxed) }
-    /// Request body channels alive (each holds the body queue and its waiters).
-    public var liveBodyChannels: Int { bodyChannels.load(ordering: .relaxed) }
-    /// QPACK dynamic table entries the peers' encoder streams inserted, over all connections
-    /// (#0106).
-    public var qpackDynamicInserts: Int { dynamicInserts.load(ordering: .relaxed) }
-    /// Request field sections with a non-zero Required Insert Count (that is, referencing the
-    /// QPACK dynamic table), over all connections (#0106).
-    public var qpackDynamicSections: Int { dynamicSections.load(ordering: .relaxed) }
-    /// Connections with no open request stream.
-    public var idleConnections: Int { state.withLock { $0.idle.count } }
-    /// Connections shut down because there were more than ``H3AbuseLimits/maxIdleConnections``.
-    public var evictedConnections: Int { state.withLock { $0.evicted } }
-    /// The most response bytes any ended connection held in stalled sends at once
-    /// (``H3AbuseLimits/maxConnectionSendBuffer``).
-    public var sendBufferHighWater: Int { state.withLock { $0.sendBufferHighWater } }
-
-    // MARK: Runner side
-
-    func connectionStarted() -> UInt64 {
-        connections.add(1, ordering: .relaxed)
-        return state.withLock { state in
-            defer { state.nextID &+= 1 }
-            return state.nextID
-        }
-    }
-
-    func connectionEnded(_ id: UInt64, sendBufferHighWater: Int) {
-        state.withLock { state in
-            state.idle.removeValue(forKey: id)
-            state.sendBufferHighWater = Swift.max(state.sendBufferHighWater, sendBufferHighWater)
-        }
-        connections.subtract(1, ordering: .relaxed)
-    }
-
-    /// The connection has no open request stream. When that makes more than `limit` idle
-    /// connections, the longest-idle one (possibly this one) is told to shut down.
-    func becameIdle(_ id: UInt64, evict: ShutdownSignal, limit: Int?) {
-        let victim = state.withLock { state -> ShutdownSignal? in
-            state.idle[id] = Idle(since: .now, evict: evict)
-            guard let limit, state.idle.count > limit else { return nil }
-            guard let (oldest, entry) = state.idle.min(by: { $0.value.since < $1.value.since }) else { return nil }
-            state.idle.removeValue(forKey: oldest)
-            state.evicted += 1
-            return entry.evict
-        }
-        victim?.trigger()
-    }
-
-    func becameBusy(_ id: UInt64) {
-        state.withLock { _ = $0.idle.removeValue(forKey: id) }
+    /// The connection has an open request stream again.
+    func becameBusy() {
+        idleSince.store(0, ordering: .relaxed)
     }
 
     func requestStreamStarted() { requestStreams.add(1, ordering: .relaxed) }
+    func requestStreamEnded() { requestStreams.subtract(1, ordering: .relaxed) }
     func qpackInserted(_ count: Int) { dynamicInserts.add(count, ordering: .relaxed) }
     func qpackDynamicSectionDecoded() { dynamicSections.add(1, ordering: .relaxed) }
-    func requestStreamEnded() { requestStreams.subtract(1, ordering: .relaxed) }
     func handlerStarted() { handlers.add(1, ordering: .relaxed) }
     func handlerEnded() { handlers.subtract(1, ordering: .relaxed) }
     func bodyChannelCreated() { bodyChannels.add(1, ordering: .relaxed) }
     func bodyChannelReleased() { bodyChannels.subtract(1, ordering: .relaxed) }
+}
+
+/// Per-``HTTP3`` connection accounting: the idle-connection limit
+/// (``H3AbuseLimits/maxIdleConnections``) and debug counters of what is alive, which tests use
+/// to check that cancelled requests leave no task or stream behind (#0104).
+///
+/// ## No server-wide state per request (#0189)
+///
+/// Each connection keeps its idle-since instant and its counters in its own
+/// ``H3ConnectionRecord``; a request touches only that. The tracker is a registry of the live
+/// connections, sharded (per ``WorkerThread`` where the connection opens on a worker thread,
+/// else by the record's address) and touched only when a connection opens or closes. The idle
+/// limit is enforced by a sweep over the registry when a connection opens while more than
+/// ``H3AbuseLimits/maxIdleConnections`` connections are live: the longest-idle connections
+/// over the limit are told to shut down (GOAWAY, then `H3_NO_ERROR`). Sweeps under a flood
+/// run at most once per ``sweepInterval``. A connection that goes idle later is counted at the
+/// next sweep; its QUIC idle timeout closes it meanwhile. The counters read here are the sums
+/// over the live connections (and, for the cumulative QPACK counts, the ended ones), computed
+/// when read.
+public final class H3ConnectionTracker: Sendable {
+    struct ShardState {
+        var connections: [ObjectIdentifier: H3ConnectionRecord] = [:]
+        /// Cumulative counts of the connections that ended.
+        var endedDynamicInserts = 0
+        var endedDynamicSections = 0
+        var evicted = 0
+        var sendBufferHighWater = 0
+    }
+
+    final class Shard: Sendable {
+        let state = Mutex(ShardState())
+        /// `state.connections.count`, readable without the lock.
+        let live = Atomic<Int>(0)
+    }
+
+    /// Shards (``WorkerThread/capacity``, so each worker thread has its own).
+    static let shardCount = WorkerThread.capacity
+    /// The least time between two sweeps while the idle limit is under pressure.
+    static let sweepInterval: UInt64 = 50_000_000
+
+    let shards: [Shard] = (0..<H3ConnectionTracker.shardCount).map { _ in Shard() }
+    /// When the last sweep ran (``Libc/uptimeNanoseconds()``). Only taken when a connection
+    /// opens while more connections are live than the idle limit allows.
+    private let lastSweep = Mutex<UInt64>(0)
+
+    public init() {}
+
+    private func sum(_ value: (H3ConnectionRecord) -> Int, ended: (ShardState) -> Int = { _ in 0 }) -> Int {
+        shards.reduce(0) { total, shard in
+            total + shard.state.withLock { state in
+                state.connections.values.reduce(ended(state)) { $0 + value($1) }
+            }
+        }
+    }
+
+    /// Connections being served.
+    public var liveConnections: Int { shards.reduce(0) { $0 + $1.live.load(ordering: .relaxed) } }
+    /// Request stream tasks running (admitted or rejected, until the stream is closed).
+    public var liveRequestStreams: Int { sum { $0.requestStreams.load(ordering: .relaxed) } }
+    /// Handler calls in progress (a `.stream` body writer counts until it returns).
+    public var liveHandlers: Int { sum { $0.handlers.load(ordering: .relaxed) } }
+    /// Request body channels alive (each holds the body queue and its waiters).
+    public var liveBodyChannels: Int { sum { $0.bodyChannels.load(ordering: .relaxed) } }
+    /// QPACK dynamic table entries the peers' encoder streams inserted, over all connections
+    /// (#0106).
+    public var qpackDynamicInserts: Int {
+        sum({ $0.dynamicInserts.load(ordering: .relaxed) }, ended: { $0.endedDynamicInserts })
+    }
+    /// Request field sections with a non-zero Required Insert Count (that is, referencing the
+    /// QPACK dynamic table), over all connections (#0106).
+    public var qpackDynamicSections: Int {
+        sum({ $0.dynamicSections.load(ordering: .relaxed) }, ended: { $0.endedDynamicSections })
+    }
+    /// Connections with no open request stream.
+    public var idleConnections: Int {
+        sum { $0.idleSince.load(ordering: .relaxed) != 0 && !$0.evicted.load(ordering: .relaxed) ? 1 : 0 }
+    }
+    /// Connections shut down because there were more than ``H3AbuseLimits/maxIdleConnections``.
+    public var evictedConnections: Int { shards.reduce(0) { $0 + $1.state.withLock { $0.evicted } } }
+    /// The most response bytes any ended connection held in stalled sends at once
+    /// (``H3AbuseLimits/maxConnectionSendBuffer``).
+    public var sendBufferHighWater: Int {
+        shards.reduce(0) { Swift.max($0, $1.state.withLock { $0.sendBufferHighWater }) }
+    }
+
+    // MARK: Runner side
+
+    /// Registers a new connection (idle, since it has no request stream yet) and, when more
+    /// connections are live than `idleLimit`, sweeps for idle ones over the limit.
+    func connectionStarted(evict: ShutdownSignal, idleLimit: Int?) -> H3ConnectionRecord {
+        let record = H3ConnectionRecord(evict: evict, shard: Self.shardIndex(for: evict))
+        record.becameIdle()
+        let shard = shards[record.shard]
+        shard.state.withLock { state in
+            state.connections[ObjectIdentifier(record)] = record
+            shard.live.store(state.connections.count, ordering: .relaxed)
+        }
+        if let idleLimit, liveConnections > idleLimit { sweep(limit: idleLimit) }
+        return record
+    }
+
+    func connectionEnded(_ record: H3ConnectionRecord, sendBufferHighWater: Int) {
+        let shard = shards[record.shard]
+        shard.state.withLock { state in
+            state.connections.removeValue(forKey: ObjectIdentifier(record))
+            shard.live.store(state.connections.count, ordering: .relaxed)
+            state.endedDynamicInserts += record.dynamicInserts.load(ordering: .relaxed)
+            state.endedDynamicSections += record.dynamicSections.load(ordering: .relaxed)
+            state.sendBufferHighWater = Swift.max(state.sendBufferHighWater, sendBufferHighWater)
+        }
+    }
+
+    /// The shard for a connection opening on the calling thread: the worker's own, else one
+    /// picked by the address of the connection's own `object`.
+    static func shardIndex(for object: AnyObject) -> Int {
+        if let worker = WorkerThread.current { return worker % shardCount }
+        let address = UInt(bitPattern: ObjectIdentifier(object))
+        return Int(truncatingIfNeeded: ((address >> 4) ^ (address >> 12)) % UInt(shardCount))
+    }
+
+    /// Tells the longest-idle connections over `limit` to shut down. At most one sweep runs at
+    /// a time, and at most one per ``sweepInterval``.
+    func sweep(limit: Int, force: Bool = false) {
+        let now = Libc.uptimeNanoseconds()
+        let due: Bool = lastSweep.withLockIfAvailable { last in
+            guard force || last == 0 || now &- last >= Self.sweepInterval else { return false }
+            last = now
+            return true
+        } ?? false
+        guard due else { return }
+        var idle: [(since: UInt64, record: H3ConnectionRecord)] = []
+        for shard in shards {
+            shard.state.withLock { state in
+                for record in state.connections.values {
+                    let since = record.idleSince.load(ordering: .relaxed)
+                    if since != 0 && !record.evicted.load(ordering: .relaxed) { idle.append((since, record)) }
+                }
+            }
+        }
+        guard idle.count > limit else { return }
+        idle.sort { $0.since < $1.since }
+        for (_, record) in idle.prefix(idle.count - limit)
+        where !record.evicted.exchange(true, ordering: .relaxed) {
+            shards[record.shard].state.withLock { $0.evicted += 1 }
+            record.evict.trigger()
+        }
+    }
 }

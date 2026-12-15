@@ -32,19 +32,19 @@ final class H3BodyChannel: HTTPRequestBodySource {
     /// Limits the handler's waits for body bytes (``H3Timeouts/body``), when set.
     let watch: H3StreamWatch?
     /// Counts live channels (#0104 leak checks).
-    let tracker: H3ConnectionTracker?
+    let record: H3ConnectionRecord?
     private let state = Mutex(State())
 
-    init(capacity: Int, streamID: UInt64, watch: H3StreamWatch? = nil, tracker: H3ConnectionTracker? = nil) {
+    init(capacity: Int, streamID: UInt64, watch: H3StreamWatch? = nil, record: H3ConnectionRecord? = nil) {
         queue = BoundedAsyncQueue(capacity: capacity)
         self.streamID = streamID
         self.watch = watch
-        self.tracker = tracker
-        tracker?.bodyChannelCreated()
+        self.record = record
+        record?.bodyChannelCreated()
     }
 
     deinit {
-        tracker?.bodyChannelReleased()
+        record?.bodyChannelReleased()
     }
 
     /// True when the body ended with an error.
