@@ -149,22 +149,52 @@ public enum ContentCodec {
 
 /// Idle zlib encoders for one coding and level, reused across responses (each saves a
 /// ~256 KiB allocation and zlib's initialization). Bounded: extras are freed.
-final class EncoderPool: Sendable {
+///
+/// Per worker (#0194): a worker thread (``WorkerThread``, the epoll loops on Linux) takes and
+/// returns encoders in its own row, which only that thread touches, so a compressed response
+/// takes no lock. A row keeps at most ``workerCapacity`` idle encoders. Other threads (macOS
+/// until it has loop executors, the global pool) share one `Mutex`-guarded list of
+/// ``capacity``. An encoder taken on one thread and returned on another simply moves rows.
+final class EncoderPool: @unchecked Sendable {
+    // @unchecked: `rows[i]` is touched only by worker thread `i`; `idle` is a Mutex.
     let coding: ContentCoding
     let level: Int
     let capacity: Int
+    /// Idle encoders kept per worker thread.
+    let workerCapacity: Int
     let idle = Mutex<[ContentEncoder]>([])
+    /// ``WorkerThread/capacity`` rows, each padded to its own cache lines.
+    private let rows: UnsafeMutablePointer<Row>
+
+    struct Row {
+        var encoders: [ContentEncoder] = []
+        // Keeps neighbouring rows (written by other threads) off this row's cache line.
+        var padding: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+                      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
 
     init(coding: ContentCoding, level: Int, capacity: Int) {
         precondition(coding != .brotli, "Brotli streams are not pooled")
         self.coding = coding
         self.level = level
         self.capacity = capacity
+        workerCapacity = capacity == 0 ? 0 : max(2, capacity / 4)
+        rows = .allocate(capacity: WorkerThread.capacity)
+        rows.initialize(repeating: Row(), count: WorkerThread.capacity)
+    }
+
+    deinit {
+        rows.deinitialize(count: WorkerThread.capacity)
+        rows.deallocate()
     }
 
     /// A reset encoder, from the pool when one is idle.
     func take() -> ContentEncoder? {
-        if let encoder = idle.withLock({ $0.popLast() }) { return encoder }
+        if let worker = WorkerThread.current {
+            if let encoder = rows[worker].encoders.popLast() { return encoder }
+        } else if let encoder = idle.withLock({ $0.popLast() }) {
+            return encoder
+        }
         return ContentEncoder(coding, level: level)
     }
 
@@ -172,10 +202,18 @@ final class EncoderPool: Sendable {
     func recycle(_ encoder: ContentEncoder) {
         guard case .deflate(let deflate) = encoder.backend else { return }
         deflate.reset()
+        if let worker = WorkerThread.current {
+            if rows[worker].encoders.count < workerCapacity { rows[worker].encoders.append(encoder) }
+            return
+        }
         idle.withLock { idle in
             if idle.count < capacity { idle.append(encoder) }
         }
     }
 
+    /// Idle encoders in the shared list (not the worker rows, which only their threads read).
     var idleCount: Int { idle.withLock { $0.count } }
+
+    /// Idle encoders in the calling worker thread's row, or `nil` off a worker thread.
+    var workerIdleCount: Int? { WorkerThread.current.map { rows[$0].encoders.count } }
 }

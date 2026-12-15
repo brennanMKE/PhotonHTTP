@@ -125,7 +125,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
             if connection.pending.isEmpty, !connection.eof, connection.transport.isIdleAndOpen { return connection }
             // The upstream closed it (or sent something unasked) while it sat idle.
             await connection.close()
-            pools.releaseSlot(address)
+            pools.releaseSlot(address, policy: policy)
             switch pools.checkout(address, policy: policy, now: .now, expired: &expired) {
             case .grant(let g): grant = g
             case .full: throw UpstreamError.poolExhausted
@@ -142,7 +142,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
             if let close = pools.checkin(connection, address, policy: policy, now: .now) { await close.close() }
         } else {
             await connection.close()
-            pools.releaseSlot(address)
+            pools.releaseSlot(address, policy: policy)
         }
     }
 
@@ -257,7 +257,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                 let limit = try UpstreamTimeouts.limit(timeouts.connect, deadline: deadline, error: .connectTimeout)
                 connection = try await connect(address, limit: limit)
             } catch {
-                pools.releaseSlot(address)
+                pools.releaseSlot(address, policy: policy)
                 throw error
             }
         }
@@ -341,7 +341,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                                       idle: timeouts.idle, deadline: deadline, policy: policy)
         } catch {
             await connection.close()
-            pools.releaseSlot(address)
+            pools.releaseSlot(address, policy: policy)
             if error is StaleConnection { throw error }
             if let e = error as? UpstreamError { throw e }
             if error is CancellationError { throw UpstreamError.cancelled }
@@ -365,7 +365,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
         let pools = pools
         let reader = BodyReader(framing: head.framing, connection: connection, reusable: !head.closeAfter,
                                 idle: idle, deadline: deadline,
-                                abandoned: { pools.releaseSlot(address) }) { [self] conn, reuse in
+                                abandoned: { pools.releaseSlot(address, policy: policy) }) { [self] conn, reuse in
             await self.release(conn, address, reuse: reuse, policy: policy)
         }
         let knownLength: Int? = if case .length(let n) = head.framing { n } else { nil }
