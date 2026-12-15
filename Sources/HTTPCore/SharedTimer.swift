@@ -79,7 +79,7 @@ final class TimerSweeper: @unchecked Sendable {
         var started = false
     }
 
-    private let state = Mutex(State())
+    private let state = SharedMutex(State())
     private let wakeMutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
     private let condition = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
     /// Guarded by `wakeMutex`: an add asked for an earlier look.

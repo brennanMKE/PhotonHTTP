@@ -993,13 +993,13 @@ final class ListenerGeneration: Sendable {
     let shutdown = ShutdownSignal()
     /// Triggers once retired, with every accept loop ended and no connection open.
     let drained = ShutdownSignal()
-    let state: Mutex<State>
+    let state: SharedMutex<State>
 
     init(spec: GenerationSpec, listeners: [BoundListener]) {
         self.spec = spec
         self.listeners = listeners
         // Counted from the start, so a restart before the accept loops run sees them.
-        state = Mutex(State(activeAcceptLoops: listeners.count, perListener: listeners.map {
+        state = SharedMutex(State(activeAcceptLoops: listeners.count, perListener: listeners.map {
             ListenerStatistics(name: $0.name, kind: $0.kind, address: $0.address)
         }))
     }

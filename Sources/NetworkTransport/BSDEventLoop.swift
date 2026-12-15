@@ -185,7 +185,7 @@ final class BSDEventLoop: TaskExecutor, Sendable {
         /// wake it.
         var sleeping = false
     }
-    private let runQueue = Mutex(RunQueue())
+    private let runQueue = SharedMutex(RunQueue())   // the acceptor and timers enqueue too
 
     private init(index: Int) {
         epfd = epoll_create1(Int32(EPOLL_CLOEXEC))

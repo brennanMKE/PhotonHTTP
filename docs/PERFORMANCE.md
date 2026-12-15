@@ -42,7 +42,7 @@ When state truly must be shared, the options from fastest to slowest:
 
 Locks and atomics are cheaper than actor hops, but they still coordinate on every request. The win is to stop coordinating per request at all.
 
-A contended `Mutex` can be far worse than its fast path suggests. On Linux arm64, Swift's `Mutex` spins in `wfe` before it sleeps, and without an armed monitor each `wfe` waits for the 100 µs timer event; the time is on-CPU but invisible to cycle-sampling profiles. One shared cache lock taken per request on four cores was a third of the server's CPU on the Raspberry Pi (#0173). Profile with `perf record -e cpu-clock` there, not cycles. For per-core state, ``WorkerThread`` gives each worker thread an index to shard by.
+A contended `Mutex` can be far worse than its fast path suggests. On Linux arm64, Swift's `Mutex` spins in `wfe` before it sleeps, and without an armed monitor each `wfe` waits for the 100 µs timer event; the time is on-CPU but invisible to cycle-sampling profiles. One shared cache lock taken per request on four cores was a third of the server's CPU on the Raspberry Pi (#0173). Profile with `perf record -e cpu-clock` there, not cycles. For per-core state, ``WorkerThread`` gives each worker thread an index to shard by; for state every core must touch once per connection, use `SharedMutex` (a glibc adaptive mutex on Linux) rather than `Mutex`.
 
 ## 2. Coordinate per batch, not per item
 

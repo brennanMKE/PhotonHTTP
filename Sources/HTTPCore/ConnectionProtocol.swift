@@ -96,7 +96,7 @@ public final class ShutdownSignal: Sendable {
         var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
     }
 
-    private let state = Mutex(State())
+    private let state = SharedMutex(State())
     /// Mirrors `state.triggered` so ``isTriggered`` is one atomic load, cheap enough to check
     /// per request. Sequentially consistent, so a connection that publishes its state and then
     /// reads the flag cannot miss a trigger whose waiter reads that state (HTTP/1.1 drain).

@@ -172,13 +172,13 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
         var waiter: CheckedContinuation<Void, Never>?
     }
 
-    let state: Mutex<State>
+    let state: SharedMutex<State>
     @usableFromInline let currentGeneration: ReloadCurrentGeneration
 
     /// Serves `handler` until the first ``replace(with:)``.
     public init(_ handler: Handler) {
         let first = Generation(number: 0, handler: handler)
-        state = Mutex(State(generations: [first], pending: [first]))
+        state = SharedMutex(State(generations: [first], pending: [first]))
         currentGeneration = ReloadCurrentGeneration(first)
     }
 
