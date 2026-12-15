@@ -4,6 +4,8 @@ Swift 6, macOS 15+, Network.framework, zero package dependencies. This document 
 
 ## 1. Principles
 
+The top priority, ahead of everything below, is `docs/PRIORITY.md`: no thread locking on the request path.
+
 1. **Minimal core, optional components.** The core is a lean HTTP server. Every feature (static files, conditional requests, compression, WebSockets, HTTP/2, HTTP/3, TLS, virtual hosts, auth, access log) is an isolated, opt-in component registered by configuration. An unregistered component costs nothing on the hot path.
 2. **Swift Concurrency with explicit state machines.** Demand-driven `AsyncSequence`s with backpressure; no unbounded buffers. Every protocol layer's state is a value-type state machine with a pure `mutating func handle(_ event:) -> Action`, testable without I/O.
 3. **The request is the hot loop.** Following `docs/PERFORMANCE.md`: every request is the same operation repeated millions of times, so the request path has no allocations in our code, no actor hops, no `String` or Foundation work, and bytes are parsed directly.
