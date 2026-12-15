@@ -266,7 +266,7 @@ import Testing
                     #expect(n > 0)
                     #expect(WorkerThread.current == worker, "round \(round): after receive")
                     if round % 5 == 0 {
-                        try await SharedTimer.sleep(for: .milliseconds(2))
+                        try await LoopTimer.sleep(for: .milliseconds(2))
                         #expect(WorkerThread.current == worker, "round \(round): after a timer")
                     }
                     try await server.send(buffer, endOfStream: false)

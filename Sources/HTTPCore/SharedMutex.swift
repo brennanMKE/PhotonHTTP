@@ -8,7 +8,7 @@ import Musl
 import Synchronization
 
 /// A lock for state that every core touches once per connection (server-wide counters, the
-/// shutdown signal's waiters, the shared timer), where contention is normal (#0173).
+/// shutdown signal's waiters), where contention is normal (#0173).
 ///
 /// On Linux, Swift's `Mutex` waits for a contended lock by spinning in `wfe` on arm64; with no
 /// armed monitor each `wfe` lasts until the 100 µs timer event, so one contended acquisition

@@ -185,12 +185,16 @@ final class BSDEventLoop: TaskExecutor, Sendable {
             var events = [Darwin.kevent](repeating: Darwin.kevent(), count: 128)
             let runQueue = self.runQueue
             let executor = self.asUnownedTaskExecutor()
+            let timers = LoopTimers()   // this loop's timeouts (#0187)
             WorkerThread.register(index)
+            timers.install()
             while true {
-                // Block only when no job is queued; otherwise just collect ready events.
+                // Block only when no job is queued (and at most until a timer may be due);
+                // otherwise just collect ready events.
                 let block = runQueue.prepareToBlock()
+                let timeout = block ? timers.timeout() : 0
                 let count = events.withUnsafeMutableBufferPointer { buffer in
-                    waitForEvents(kq, buffer.baseAddress, Int32(buffer.count), block: block)
+                    waitForEvents(kq, buffer.baseAddress, Int32(buffer.count), timeout: timeout)
                 }
                 if block { runQueue.didWake() }
                 if count < 0 {
@@ -202,6 +206,7 @@ final class BSDEventLoop: TaskExecutor, Sendable {
                     let target = Unmanaged<KQueueTarget>.fromOpaque(udata).takeRetainedValue()
                     target.eventFired(filter: events[i].filter)
                 }
+                timers.fireDue()
                 runQueue.runJobs(on: executor)
             }
         }
@@ -254,12 +259,12 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     }
 }
 
-/// `kevent(2)` used only to wait (no changes): until an event arrives, or, with `block`
-/// false, only for events that are already pending.
-private func waitForEvents(_ kq: Int32, _ list: UnsafeMutablePointer<Darwin.kevent>?, _ count: Int32, block: Bool) -> Int32 {
-    if block { return kevent(kq, nil, 0, list, count, nil) }
-    var zero = timespec(tv_sec: 0, tv_nsec: 0)
-    return kevent(kq, nil, 0, list, count, &zero)
+/// `kevent(2)` used only to wait (no changes): until an event arrives or `timeout` (ns) passes;
+/// with no timeout, until an event arrives; with 0, only for events that are already pending.
+private func waitForEvents(_ kq: Int32, _ list: UnsafeMutablePointer<Darwin.kevent>?, _ count: Int32, timeout: UInt64?) -> Int32 {
+    guard let timeout else { return kevent(kq, nil, 0, list, count, nil) }
+    var limit = timespec(tv_sec: Int(timeout / 1_000_000_000), tv_nsec: Int(timeout % 1_000_000_000))
+    return kevent(kq, nil, 0, list, count, &limit)
 }
 #else
 /// epoll flags as `UInt32` (Glibc imports them as an enum, Musl as integers).
@@ -338,12 +343,20 @@ final class BSDEventLoop: TaskExecutor, Sendable {
             let localReleases = self.localReleases
             let executor = self.asUnownedTaskExecutor()
             var releases: [Unmanaged<KQueueTarget>] = []
+            let timers = LoopTimers()   // this loop's timeouts (#0187)
             WorkerThread.register(index)
+            timers.install()
             while true {
-                // Block only when no job is queued; otherwise just collect ready events.
+                // Block only when no job is queued (and at most until a timer may be due);
+                // otherwise just collect ready events.
                 let block = runQueue.prepareToBlock()
+                var timeout: Int32 = 0
+                if block {
+                    // Milliseconds, rounded up so a wake is never early.
+                    timeout = timers.timeout().map { Int32(min(($0 + 999_999) / 1_000_000, 1 << 30)) } ?? -1
+                }
                 let count = events.withUnsafeMutableBufferPointer { buffer in
-                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), block ? -1 : 0)
+                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), timeout)
                 }
                 if block { runQueue.didWake() }
                 if count < 0 {
@@ -373,7 +386,8 @@ final class BSDEventLoop: TaskExecutor, Sendable {
                 }
                 for target in releases { target.release() }
                 releases.removeAll(keepingCapacity: true)
-                // Run what the events resumed (and what other threads queued).
+                timers.fireDue()
+                // Run what the events and timers resumed (and what other threads queued).
                 runQueue.runJobs(on: executor)
             }
         }

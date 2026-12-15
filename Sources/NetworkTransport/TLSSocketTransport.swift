@@ -223,7 +223,7 @@ public final class TLSSocketTransport: HandshakingTransport {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { try await self.runHandshake() }
             group.addTask {
-                try await SharedTimer.sleep(for: timeout)   // #0169
+                try await LoopTimer.sleep(for: timeout)   // #0169, #0187
                 throw TransportError.timedOut
             }
             defer { group.cancelAll() }

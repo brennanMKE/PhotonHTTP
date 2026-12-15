@@ -237,8 +237,8 @@ final class HTTP1Watchdog: Sendable {
                 sleep = Swift.min(deadline &- now, tick)
             }
             do {
-                // Shared timer: a cancelled Task.sleep would hold memory until its deadline (#0169).
-                try await SharedTimer.sleep(for: HTTP1Ticks.duration(sleep))
+                // The loop's timer: a cancelled Task.sleep would hold memory until its deadline (#0169, #0187).
+                try await LoopTimer.sleep(for: HTTP1Ticks.duration(sleep))
             } catch {
                 return nil
             }
