@@ -176,6 +176,14 @@ public final class BSDSocketTransport: ByteStreamTransport {
         defer { core.state.withLock { $0.sending = false } }
 
         let total = bytes.readableBytes
+        if endOfStream && total > 0, let fd = core.acquire() {
+            // Hold the last bytes until the shutdown below, so they leave with the FIN in one
+            // segment (#0174). Otherwise a client that closes as soon as it has the response
+            // can send its FIN before ours arrives: a simultaneous close, which leaves the
+            // client in TIME_WAIT too and runs it out of ports under new-connection load.
+            _ = BSDSocket.setOption(fd, Int32(IPPROTO_TCP), Self.corkOption, 1)
+            core.release()
+        }
         var offset = 0
         while offset < total {
             guard let fd = core.acquire() else { throw TransportError.closed }
@@ -299,6 +307,16 @@ public final class BSDSocketTransport: ByteStreamTransport {
 }
 
 extension BSDSocketTransport {
+    /// Holds partial segments until uncorked or shut down: `TCP_NOPUSH` on Darwin, `TCP_CORK`
+    /// on Linux.
+    static var corkOption: Int32 {
+        #if canImport(Darwin)
+        TCP_NOPUSH
+        #else
+        Int32(TCP_CORK)
+        #endif
+    }
+
     /// `SOCK_STREAM`, whose type differs between Darwin (`Int32`) and Glibc (`__socket_type`).
     package static var streamType: Int32 {
         #if canImport(Glibc)
