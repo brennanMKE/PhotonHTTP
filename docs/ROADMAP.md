@@ -228,6 +228,12 @@ Since M10, several changes put state shared by every connection back on the requ
 
 Not fixable inside Photon: Network.framework runs every QUIC connection and stream of a process on one serial queue, and delivers TLS and QUIC I/O on its own queues, so the NW transports keep that hop and that serialization. The ngtcp2 engine (#0186, after #0191) is the multi-core HTTP/3 path on macOS; NW stays the default for compatibility.
 
+### M21: Close the gap with nginx (planned; after M20)
+
+The 2026-12-15 comparison (Mac mini M4 Pro and Raspberry Pi 5; gist "Network.framework QUIC", update section) left nginx ahead in five places: Linux HTTP/1.1 new connections and keep-alive at c=64, Linux and macOS HTTP/3 small responses, and 100 KiB over both protocols. These issues are ideas drawn from benchmark shapes, not profiles: each starts by profiling. Parked until M20 is done and the plans are reviewed.
+
+- **M21** HTTP/3: #0196 serve cached static responses on the engine thread, no task per stream; #0197 batch UDP I/O (`recvmmsg`/`sendmmsg`, GSO); #0198 no per-chunk read and hand-off for large bodies; #0199 tune flow control, stream credit and congestion control. HTTP/1.1: #0200 one `SO_REUSEPORT` listener per event loop on Linux; #0201 cheaper connection setup; #0202 read before parking; #0203 keep-alive that scales with connections. Large files: #0204 send the head and `sendfile` together, corked. Exit: on the Pi and the Mac, Photon within 10% of nginx in every `scripts/bench-servers.sh` case for h1 and h3, or the remaining gap explained by a profile.
+
 ### Track A: HTTP/3 (after M5 and passing spike)
 
 - **M7 Pure codecs** — 7.1 prefix integers + Huffman (`HeaderCompression`); 7.2 QUIC varints + HTTP/3 frame codec; 7.3 QPACK static-table encoder/decoder. Exit: RFC 7541 App. C Huffman vectors and RFC 9204 examples.
