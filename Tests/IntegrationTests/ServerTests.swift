@@ -122,6 +122,66 @@ import Testing
         }
     }
 
+    /// #0190: connections count their close on their own thread's shard. Under concurrent
+    /// churn the limit still holds, every slot comes back, and the drain still completes.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionLimitHoldsUnderConcurrentChurn() async throws {
+        let listener = InMemoryListener(pendingLimit: 128)
+        let server = makeServer(
+            ServerConfiguration(maxConnections: 3, connectionLimitPolicy: .backpressure, drainTimeout: .seconds(5)),
+            listener: listener)
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            _ = try await server.waitUntilRunning()
+            await withTaskGroup { clients in
+                for index in 0..<60 {
+                    clients.addTask {
+                        let client = await listener.connect()
+                        #expect(await roundTrip(client, "c\(index)") == "c\(index)")
+                        await client.close(.normal)
+                    }
+                }
+            }
+            try await eventually { server.openConnectionCount == 0 }
+            #expect(server.acceptedConnectionCount == 60)
+            #expect(server.refusedConnectionCount == 0)
+            #expect(server.peakConnectionCount <= 3)
+            #expect(server.listenerStatistics.map(\.open) == [0])
+            #expect(server.listenerStatistics.map(\.accepted) == [60])
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+
+    /// #0190: with `.refuse` under churn every connection is either admitted or refused, and
+    /// never more than the limit are open.
+    @Test(.timeLimit(.minutes(1)))
+    func refusingLimitCountsEveryConnectionUnderChurn() async throws {
+        let listener = InMemoryListener(pendingLimit: 128)
+        let server = makeServer(
+            ServerConfiguration(maxConnections: 2, connectionLimitPolicy: .refuse, drainTimeout: .seconds(5)),
+            listener: listener)
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            _ = try await server.waitUntilRunning()
+            await withTaskGroup { clients in
+                for index in 0..<40 {
+                    clients.addTask {
+                        let client = await listener.connect()
+                        _ = await roundTrip(client, "r\(index)")
+                        await client.close(.normal)
+                    }
+                }
+            }
+            try await eventually { server.openConnectionCount == 0 }
+            #expect(server.acceptedConnectionCount + server.refusedConnectionCount == 40)
+            #expect(server.acceptedConnectionCount >= 2)
+            #expect(server.peakConnectionCount <= 2)
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+
     /// Shutdown stops accepting, lets an in-flight exchange finish, then returns.
     @Test(.timeLimit(.minutes(1)))
     func shutdownDrainsInFlightConnections() async throws {

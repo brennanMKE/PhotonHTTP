@@ -170,7 +170,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     /// connection limit is shared, so the `open` counts add up to ``openConnectionCount``
     /// (except while a restarted generation drains: its connections count there only).
     public var listenerStatistics: [ListenerStatistics] {
-        if let current = state.withLock({ $0.current }) { return current.state.withLock { $0.perListener } }
+        if let current = state.withLock({ $0.current }) { return current.statistics() }
         return initial.entries.map { ListenerStatistics(name: $0.name, kind: $0.kind) }
     }
 
@@ -178,7 +178,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         let (finished, live) = state.withLock { ($0.finishedTotals, $0.live) }
         var totals = finished
         totals.open = 0
-        for generation in live { totals.add(generation.state.withLock { $0.totals }) }
+        for generation in live { totals.add(generation.totals()) }
         return totals
     }
 
@@ -457,7 +457,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         }
         state.withLock { state in
             state.live.removeAll { $0 === generation }
-            var totals = generation.state.withLock { $0.totals }
+            var totals = generation.totals()
             totals.open = 0
             state.finishedTotals.add(totals)
             if cancelled { state.cancelledAtDeadline = true }
@@ -713,7 +713,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
                 switch limits.connectionLimitPolicy {
                 case .backpressure:
                     // Stop pulling from the listener while at the limit (accept backpressure).
-                    guard await reserveCapacity(generation) else { break accepting }
+                    guard await generation.reserveSlot() else { break accepting }
                     reserved = true
                 case .refuse:
                     reserved = false
@@ -723,42 +723,24 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
                 do {
                     next = try await iterator.next()
                 } catch {
-                    if reserved { releaseSlot(generation, reservation: true) }
+                    if reserved { generation.unreserve() }
                     if !(error is CancellationError) { failedWhileRunning(error, generation: generation) }
                     break accepting
                 }
                 guard let connection = next else {
-                    if reserved { releaseSlot(generation, reservation: true) }
+                    if reserved { generation.unreserve() }
                     break accepting
                 }
 
-                let admitted = generation.state.withLock { state -> Bool in
-                    guard state.admitting else { return false }
-                    if reserved {
-                        state.reserved -= 1
-                    } else {
-                        guard state.open < limits.maxConnections else {
-                            state.totals.refused += 1
-                            state.perListener[index].refused += 1
-                            return false
-                        }
-                        state.open += 1
-                    }
-                    state.totals.accepted += 1
-                    state.perListener[index].accepted += 1
-                    state.perListener[index].open += 1
-                    state.totals.open = state.open - state.reserved
-                    state.totals.peakOpen = max(state.totals.peakOpen, state.totals.open)
-                    return true
-                }
+                let admitted = generation.admit(listener: index, reserved: reserved)
                 guard admitted else {
-                    if reserved { releaseSlot(generation, reservation: true) }
+                    if reserved { generation.unreserve() }
                     await refuse(connection)
                     continue
                 }
                 connections.addTask(executorPreference: executor(connection)) {
                     await serve(connection)
-                    self.releaseSlot(generation, listener: index)
+                    generation.connectionClosed(listener: index)
                 }
             }
         }
@@ -789,53 +771,6 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
             if state.runError == nil { state.runError = error }
         }
         requestShutdown()
-    }
-
-    // MARK: Capacity
-
-    /// Reserves a connection slot, waiting while ``ServerConfiguration/maxConnections`` are
-    /// open in `generation`. Returns false when it stops admitting or the task is cancelled.
-    private func reserveCapacity(_ generation: ListenerGeneration) async -> Bool {
-        let limit = generation.spec.configuration.maxConnections
-        let id = generation.state.withLock { state -> UInt64 in
-            defer { state.nextWaiterID &+= 1 }
-            return state.nextWaiterID
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                let immediate = generation.state.withLock { state -> Bool? in
-                    guard state.admitting, !Task.isCancelled else { return false }
-                    if state.open < limit {
-                        state.open += 1
-                        state.reserved += 1
-                        return true
-                    }
-                    state.capacityWaiters[id] = continuation
-                    return nil
-                }
-                if let immediate { continuation.resume(returning: immediate) }
-            }
-        } onCancel: {
-            let waiter = generation.state.withLock { $0.capacityWaiters.removeValue(forKey: id) }
-            waiter?.resume(returning: false)
-        }
-    }
-
-    /// Frees a slot (a connection closed, or a reservation went unused) and hands it to a
-    /// waiting accept loop as a reservation.
-    private func releaseSlot(_ generation: ListenerGeneration, reservation: Bool = false, listener index: Int? = nil) {
-        let waiter = generation.state.withLock { state -> CheckedContinuation<Bool, Never>? in
-            state.open -= 1
-            if reservation { state.reserved -= 1 }
-            if let index { state.perListener[index].open -= 1 }
-            state.totals.open = state.open - state.reserved
-            guard state.admitting, let id = state.capacityWaiters.keys.first else { return nil }
-            state.open += 1
-            state.reserved += 1
-            return state.capacityWaiters.removeValue(forKey: id)
-        }
-        waiter?.resume(returning: true)
-        generation.checkDrained()
     }
 }
 
@@ -952,6 +887,22 @@ extension ServerListener.Bound {
 
 /// The listeners serving under one configuration and registry, with their connections: the
 /// first from `run()`, then one per restart (#0144).
+///
+/// ## Connection accounting (#0190)
+///
+/// A connection never takes a lock that another shard's connections take. Its accept loop
+/// admits it under ``state``, a lock that only the generation's accept loops (one per
+/// listener), a restart, a retirement and statistics reads take. When it closes it counts
+/// itself in ``closed``, on its own thread's shard (``PerShard``). The open count is
+/// `taken - Σ closed`, summed over the shards only when an accept loop's estimate reaches the
+/// limit (``State/knownClosed`` lags, so the estimate is never below the truth and the limit
+/// is exact), when a statistic is read, and while the generation drains.
+///
+/// A closing connection goes further than its shard only when an accept loop waits for a
+/// free slot (``slotWaiting``, backpressure at the limit) or the generation is retiring
+/// (``retiring``): two flags that are read, not written, per connection. Each flag is set
+/// before its setter sums ``closed``, and a closer counts itself before it reads the flag, so
+/// either the sum sees the close or the closer sees the flag (the shard locks order them).
 final class ListenerGeneration: Sendable {
     enum Retirement: Sendable {
         /// A restart replaced it: sharing listeners serve their queue first.
@@ -960,16 +911,28 @@ final class ListenerGeneration: Sendable {
         case shutdown
     }
 
+    /// Taken by the accept loops, not by connections (see "Connection accounting").
     struct State {
-        /// Connection slots in use: connections being served plus ``reserved``.
-        var open = 0
+        /// Connection slots taken since the start: admitted connections plus ``reserved``,
+        /// less unused reservations. Open slots are `taken - Σ closed`.
+        var taken = 0
         /// Slots reserved by accept loops waiting on the listener (backpressure).
         var reserved = 0
+        /// `Σ closed` when last summed: never more than the true sum.
+        var knownClosed = 0
+        /// Admissions since ``knownClosed`` was summed.
+        var sinceSummed = 0
         var activeAcceptLoops = 0
         var nextWaiterID: UInt64 = 0
         var capacityWaiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+        /// Per listener: `accepted` and `refused` (`open` is summed when read).
         var perListener: [ListenerStatistics]
-        var totals = GenerationTotals()
+        var accepted = 0
+        var refused = 0
+        /// The most slots in use at once, from ``openEstimate`` (which may exceed the truth by
+        /// closes not yet summed; summed at least every ``ListenerGeneration/peakSumInterval``
+        /// admissions that raise it).
+        var peakOpen = 0
         /// False once the server drains: new connections are refused.
         var admitting = true
         var retirement: Retirement?
@@ -982,29 +945,193 @@ final class ListenerGeneration: Sendable {
         var handedOver: Set<Int> = []
         /// Listeners a restart closed to free their address.
         var closedEarly: Set<Int> = []
+
+        /// Connections being served, by the last sum: at least the true count.
+        var openEstimate: Int { taken - reserved - knownClosed }
     }
+
+    /// How many admissions may raise ``State/peakOpen`` from the estimate before it sums.
+    static let peakSumInterval = 32
 
     let spec: GenerationSpec
     let listeners: [BoundListener]
     /// Triggers when it retires: the listeners close (or pass to the next generation).
     let stopAccepting = ShutdownSignal()
     /// Handed to every connection of the generation: triggers when it retires (after the
-    /// grace, for a restart).
-    let shutdown = ShutdownSignal()
+    /// grace, for a restart). Waiters register per shard.
+    let shutdown = ShutdownSignal(perShard: true)
     /// Triggers once retired, with every accept loop ended and no connection open.
     let drained = ShutdownSignal()
-    let state: SharedMutex<State>
+    let state: Mutex<State>
+    /// Closed connections per shard, by listener index.
+    let closed: PerShard<[Int]>
+    /// An accept loop waits for a slot: a closing connection hands its slot over.
+    let slotWaiting = Atomic<Bool>(false)
+    /// Set once by ``retire(_:deadline:grace:)``: a closing connection checks for the drain.
+    let retiring = Atomic<Bool>(false)
 
     init(spec: GenerationSpec, listeners: [BoundListener]) {
         self.spec = spec
         self.listeners = listeners
         // Counted from the start, so a restart before the accept loops run sees them.
-        state = SharedMutex(State(activeAcceptLoops: listeners.count, perListener: listeners.map {
+        state = Mutex(State(activeAcceptLoops: listeners.count, perListener: listeners.map {
             ListenerStatistics(name: $0.name, kind: $0.kind, address: $0.address)
         }))
+        let count = listeners.count
+        closed = PerShard { Array(repeating: 0, count: count) }
     }
 
     var addresses: [TransportAddress] { listeners.map(\.address) }
+
+    var limit: Int { spec.configuration.maxConnections }
+
+    // MARK: Accounting
+
+    /// Closed connections per listener, summed over the shards.
+    func closedPerListener() -> [Int] {
+        closed.reduce(Array(repeating: 0, count: listeners.count)) { sum, shard in
+            for index in sum.indices { sum[index] += shard[index] }
+        }
+    }
+
+    /// `Σ closed` over every listener and shard.
+    func closedTotal() -> Int {
+        closed.reduce(0) { sum, shard in
+            for count in shard { sum += count }
+        }
+    }
+
+    /// Re-sums ``closed`` into `state`.
+    func sumClosed(_ state: inout State) {
+        state.knownClosed = closedTotal()
+        state.sinceSummed = 0
+    }
+
+    /// Whether a slot is free, summing ``closed`` only when the estimate says none is.
+    func hasFreeSlot(_ state: inout State) -> Bool {
+        if state.taken - state.knownClosed < limit { return true }
+        sumClosed(&state)
+        return state.taken - state.knownClosed < limit
+    }
+
+    /// Admits a connection from listener `index` (its slot reserved before, or taken now).
+    /// False when the generation stops admitting or, unreserved, is at the limit.
+    func admit(listener index: Int, reserved: Bool) -> Bool {
+        state.withLock { state -> Bool in
+            guard state.admitting else { return false }
+            if reserved {
+                state.reserved -= 1
+            } else {
+                guard hasFreeSlot(&state) else {
+                    state.refused += 1
+                    state.perListener[index].refused += 1
+                    return false
+                }
+                state.taken += 1
+            }
+            state.accepted += 1
+            state.perListener[index].accepted += 1
+            state.sinceSummed += 1
+            if state.openEstimate > state.peakOpen {
+                if state.sinceSummed >= Self.peakSumInterval { sumClosed(&state) }
+                state.peakOpen = max(state.peakOpen, state.openEstimate)
+            }
+            return true
+        }
+    }
+
+    /// Reserves a connection slot, waiting while ``ServerConfiguration/maxConnections`` are
+    /// open. Returns false when it stops admitting or the task is cancelled.
+    func reserveSlot() async -> Bool {
+        let id = state.withLock { state -> UInt64 in
+            defer { state.nextWaiterID &+= 1 }
+            return state.nextWaiterID
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let immediate = state.withLock { state -> Bool? in
+                    guard state.admitting, !Task.isCancelled else { return false }
+                    if state.taken - state.knownClosed >= limit {
+                        // Raise the flag before summing: a connection that closes after the
+                        // sum sees it and hands its slot over.
+                        slotWaiting.store(true, ordering: .sequentiallyConsistent)
+                    }
+                    if hasFreeSlot(&state) {
+                        state.taken += 1
+                        state.reserved += 1
+                        if state.capacityWaiters.isEmpty { slotWaiting.store(false, ordering: .sequentiallyConsistent) }
+                        return true
+                    }
+                    state.capacityWaiters[id] = continuation
+                    return nil
+                }
+                if let immediate { continuation.resume(returning: immediate) }
+            }
+        } onCancel: {
+            let waiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+                defer { if state.capacityWaiters.isEmpty { slotWaiting.store(false, ordering: .sequentiallyConsistent) } }
+                return state.capacityWaiters.removeValue(forKey: id)
+            }
+            waiter?.resume(returning: false)
+        }
+    }
+
+    /// Gives back a reserved slot that no connection used.
+    func unreserve() {
+        let waiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+            state.taken -= 1
+            state.reserved -= 1
+            return handOverSlot(&state)
+        }
+        waiter?.resume(returning: true)
+        checkDrained()
+    }
+
+    /// A connection from listener `index` closed: counted on the calling thread's shard.
+    func connectionClosed(listener index: Int) {
+        closed.withCurrent { $0[index] += 1 }
+        if slotWaiting.load(ordering: .sequentiallyConsistent) {
+            let waiter = state.withLock { handOverSlot(&$0) }
+            waiter?.resume(returning: true)
+        }
+        if retiring.load(ordering: .sequentiallyConsistent) { checkDrained() }
+    }
+
+    /// Gives a free slot, if there is one, to a waiting accept loop as a reservation.
+    private func handOverSlot(_ state: inout State) -> CheckedContinuation<Bool, Never>? {
+        guard let id = state.capacityWaiters.keys.first else {
+            slotWaiting.store(false, ordering: .sequentiallyConsistent)
+            return nil
+        }
+        guard state.admitting, hasFreeSlot(&state) else { return nil }
+        state.taken += 1
+        state.reserved += 1
+        defer { if state.capacityWaiters.isEmpty { slotWaiting.store(false, ordering: .sequentiallyConsistent) } }
+        return state.capacityWaiters.removeValue(forKey: id)
+    }
+
+    // MARK: Statistics
+
+    /// Counts now: `open` summed over the shards.
+    func totals() -> GenerationTotals {
+        let closed = closedTotal()
+        return state.withLock { state in
+            GenerationTotals(open: max(0, state.taken - state.reserved - closed), accepted: state.accepted,
+                             refused: state.refused, peakOpen: state.peakOpen)
+        }
+    }
+
+    /// Per-listener counts now: `open` summed over the shards.
+    func statistics() -> [ListenerStatistics] {
+        let closed = closedPerListener()
+        var statistics = state.withLock { $0.perListener }
+        for index in statistics.indices {
+            statistics[index].open = max(0, statistics[index].accepted - closed[index])
+        }
+        return statistics
+    }
+
+    // MARK: Retirement
 
     /// Stops accepting and starts the drain, until `deadline` (the earlier one if called
     /// again). A shutdown tells the connections at once; a restart after `grace`.
@@ -1018,6 +1145,7 @@ final class ListenerGeneration: Sendable {
             defer { state.capacityWaiters = [:] }
             return Array(state.capacityWaiters.values)
         }
+        retiring.store(true, ordering: .sequentiallyConsistent)
         for waiter in waiters { waiter.resume(returning: false) }
         stopAccepting.trigger()
         if retirement == .shutdown { shutdown.trigger() }
@@ -1026,7 +1154,13 @@ final class ListenerGeneration: Sendable {
 
     /// Triggers ``drained`` once retired with no accept loop and no connection left.
     func checkDrained() {
-        let done = state.withLock { $0.retirement != nil && $0.open == 0 && $0.activeAcceptLoops == 0 }
+        guard !drained.isTriggered else { return }
+        let done = state.withLock { state -> Bool in
+            guard state.retirement != nil, state.activeAcceptLoops == 0 else { return false }
+            if state.taken == state.knownClosed { return true }
+            sumClosed(&state)
+            return state.taken == state.knownClosed
+        }
         if done { drained.trigger() }
     }
 }
