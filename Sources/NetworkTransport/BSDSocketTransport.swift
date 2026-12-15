@@ -63,6 +63,17 @@ public final class BSDSocketTransport: ByteStreamTransport {
         (acceptedAt, acceptedAt)
     }
 
+    /// On Linux, the epoll loop that owns this socket (#0173): the server runs the connection's
+    /// task on that loop's thread, so a readiness event resumes it without a thread hop. On
+    /// Apple platforms `nil` (the global executor).
+    public var preferredTaskExecutor: (any TaskExecutor)? {
+        #if canImport(Darwin)
+        nil
+        #else
+        core.loop
+        #endif
+    }
+
     // MARK: Client
 
     /// Opens a TCP connection to the numeric address `host:port` and returns once it is

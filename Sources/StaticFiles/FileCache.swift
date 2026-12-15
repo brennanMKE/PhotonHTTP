@@ -5,6 +5,7 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+import HTTPCore
 import Synchronization
 
 /// Resolved files by raw request path, bounded and sharded (docs/ROADMAP.md §7, "memory-map
@@ -15,11 +16,32 @@ import Synchronization
 /// compared outside the lock. An entry is served without touching the file system for
 /// ``revalidationInterval``; the first request after that re-checks it (others keep getting
 /// the cached entry meanwhile). When a shard is full, inserting evicts a random entry.
-final class FileCache: Sendable {
+///
+/// ## Per-worker front cache (#0173)
+///
+/// A popular file lives in one shard, so every core serving it takes the same lock; on Linux
+/// arm64 a contended `Mutex` spins in `wfe` and was a third of the server's CPU time. A worker
+/// thread (``WorkerThread``, the epoll loops on Linux) therefore first looks in its own small
+/// direct-mapped table, which only that thread touches, so a hit takes no lock. A front entry
+/// keeps the `validatedAt` of the shard entry it was copied from, so it is never served past
+/// the revalidation interval, exactly like the shard entry; it is refreshed from the shard
+/// after that.
+final class FileCache: @unchecked Sendable {
+    // @unchecked: the shards are Mutexes; the front table's rows are each touched only by the
+    // worker thread whose index they belong to.
     struct Slot {
         var validatedAt: UInt64
         let file: CachedFile
     }
+
+    struct FrontSlot {
+        var hash: UInt64 = 0
+        var validatedAt: UInt64 = 0
+        var file: CachedFile?
+    }
+
+    /// Front entries per worker (a power of two).
+    static let frontSize = 16
 
     final class Shard: Sendable {
         let slots = Mutex<[UInt64: Slot]>([:])
@@ -36,8 +58,13 @@ final class FileCache: Sendable {
     let shardMask: UInt64
     let capacityPerShard: Int
     let revalidationInterval: UInt64
+    /// ``WorkerThread/capacity`` rows of ``frontSize`` slots.
+    private let front: UnsafeMutablePointer<FrontSlot>
 
     init(maxEntries: Int, revalidationInterval interval: Duration) {
+        let frontCount = WorkerThread.capacity * Self.frontSize
+        front = .allocate(capacity: frontCount)
+        front.initialize(repeating: FrontSlot(), count: frontCount)
         let count = maxEntries >= 64 ? 16 : 1
         shards = (0..<count).map { _ in Shard() }
         shardMask = UInt64(count - 1)
@@ -51,14 +78,37 @@ final class FileCache: Sendable {
         shards[Int(truncatingIfNeeded: (hash ^ (hash >> 32)) & shardMask)]
     }
 
+    deinit {
+        front.deinitialize(count: WorkerThread.capacity * Self.frontSize)
+        front.deallocate()
+    }
+
     func lookup(_ hash: UInt64, now: UInt64) -> Lookup {
         let interval = revalidationInterval
-        return shard(hash).slots.withLock { slots in
-            guard let slot = slots[hash] else { return .miss }
-            if now &- slot.validatedAt < interval { return .hit(slot.file) }
-            slots[hash]!.validatedAt = now
-            return .stale(slot.file)
+        guard let worker = WorkerThread.current else {
+            return shard(hash).slots.withLock { slots in Self.lookup(&slots, hash, now: now, interval: interval).lookup }
         }
+        let slot = front + (worker &* Self.frontSize &+ Int(truncatingIfNeeded: hash & UInt64(Self.frontSize - 1)))
+        if slot.pointee.hash == hash, let file = slot.pointee.file, now &- slot.pointee.validatedAt < interval {
+            return .hit(file)
+        }
+        let (lookup, validatedAt) = shard(hash).slots.withLock { slots in
+            Self.lookup(&slots, hash, now: now, interval: interval)
+        }
+        if case .hit(let file) = lookup {
+            slot.pointee = FrontSlot(hash: hash, validatedAt: validatedAt, file: file)
+        }
+        return lookup
+    }
+
+    /// The shard lookup; also returns the entry's `validatedAt` for a hit.
+    @inline(__always)
+    private static func lookup(_ slots: inout [UInt64: Slot], _ hash: UInt64, now: UInt64,
+                               interval: UInt64) -> (lookup: Lookup, validatedAt: UInt64) {
+        guard let slot = slots[hash] else { return (.miss, 0) }
+        if now &- slot.validatedAt < interval { return (.hit(slot.file), slot.validatedAt) }
+        slots[hash]!.validatedAt = now
+        return (.stale(slot.file), 0)
     }
 
     func insert(_ hash: UInt64, _ file: CachedFile, now: UInt64) {

@@ -339,6 +339,40 @@ import Testing
         #expect(try await files.get("/a.txt").bodyText == "new!")
     }
 
+    /// #0173: on a worker thread lookups go through the per-worker front cache first; it must
+    /// revalidate exactly like the shared cache (changed, replaced and deleted files).
+    @Test(.timeLimit(.minutes(1)))
+    func frontCacheOnAWorkerThreadRevalidates() async throws {
+        try await withTaskExecutorPreference(TestWorkerExecutor.shared) {
+            #expect(WorkerThread.current == TestWorkerExecutor.index)
+            let fixture = try Fixture()
+            try fixture.write("a.txt", "version one")
+            let always = try fixture.files { $0.revalidationInterval = .zero }
+            let first = try await always.get("/a.txt")
+            #expect(first.bodyText == "version one")
+            #expect(try await always.get("/a.txt").bodyText == "version one")
+            try fixture.write("a.txt", "version two, longer")
+            #expect(try await always.get("/a.txt").bodyText == "version two, longer")
+            try FileManager.default.removeItem(at: fixture.root.appending(path: "a.txt"))
+            #expect(try await always.get("/a.txt").status == .notFound)
+
+            try fixture.write("b.txt", "old")
+            let files = try fixture.files { $0.revalidationInterval = .milliseconds(300) }
+            for _ in 0..<3 { #expect(try await files.get("/b.txt").bodyText == "old") }
+            try fixture.write("b.txt", "new!")
+            #expect(try await files.get("/b.txt").bodyText == "old", "served from the cache inside the interval")
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(try await files.get("/b.txt").bodyText == "new!")
+            #expect(try await files.get("/b.txt").bodyText == "new!")
+
+            // Colliding front slots (16 per worker) still return the right file.
+            for i in 0..<40 { try fixture.write("f\(i).txt", "\(i)") }
+            for _ in 0..<2 {
+                for i in 0..<40 { #expect(try await files.get("/f\(i).txt").bodyText == "\(i)") }
+            }
+        }
+    }
+
     @Test func cacheIsBounded() async throws {
         let fixture = try Fixture()
         for i in 0..<20 { try fixture.write("f\(i).txt", "\(i)") }
@@ -408,5 +442,39 @@ import Testing
         #expect(throws: PathRejection.forbidden) { try decode("/a/../b") }
         #expect(throws: PathRejection.forbidden) { try decode("/a/%2e%2E") }
         #expect(throws: PathRejection.malformed) { try decode("/a%2F..") }
+    }
+}
+
+/// Runs jobs on one dedicated thread registered as a ``WorkerThread``, like an epoll loop.
+final class TestWorkerExecutor: TaskExecutor, @unchecked Sendable {
+    // @unchecked: `jobs` is guarded by `condition`.
+    static let index = WorkerThread.capacity - 1
+    static let shared = TestWorkerExecutor()
+
+    private let condition = NSCondition()
+    private var jobs: [UnownedJob] = []
+
+    private init() {
+        let thread = Thread { [self] in
+            WorkerThread.register(Self.index)
+            let executor = asUnownedTaskExecutor()
+            while true {
+                condition.lock()
+                while jobs.isEmpty { condition.wait() }
+                let batch = jobs
+                jobs.removeAll()
+                condition.unlock()
+                for job in batch { job.runSynchronously(on: executor) }
+            }
+        }
+        thread.start()
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        condition.lock()
+        jobs.append(job)
+        condition.signal()
+        condition.unlock()
     }
 }

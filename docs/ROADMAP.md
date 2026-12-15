@@ -195,8 +195,8 @@ The principles are in `docs/PERFORMANCE.md`; this table maps them to Photon's co
 | Scan and hash in one pass | Header-name scan finds `:` and computes FNV-1a of lowercased bytes, resolving well-known ID from a power-of-two table |
 | Use what you know | Hand-written parser; digit-loop Content-Length; IMF-fixdate by fixed offsets; static status lines; `Date` rendered once per second; integer-to-ASCII without `String` |
 | Keep a validating path | Fully bounds-checked parser with 256-entry token table; slow reference parser in test support; differential test |
-| Shard, don't share | Immutable config; per-connection metrics merged on close/scrape |
-| Pick the concurrency tool | `await` only at I/O: one per read, one per write; no per-request `Task` for HTTP/1.1 |
+| Shard, don't share | Immutable config; per-connection metrics merged on close/scrape; per-worker front of the static-file cache (`WorkerThread`, #0173) |
+| Pick the concurrency tool | `await` only at I/O: one per read, one per write; no per-request `Task` for HTTP/1.1; on Linux each connection task prefers its socket's epoll loop (a `TaskExecutor`, one loop per core), so a request never leaves that thread (#0173) |
 | Data layout | Parallel arrays for headers; HPACK ring over one byte arena; table-driven Huffman; open-addressed h2 stream table; fixed capacities from limits |
 | Memory-map the file | Small files cached with pre-rendered headers; large files via bounded `pread` or mmap region; ETag from size+mtime+inode |
 | Keep unsafe small | Unsafe pointers only in `ByteBuffer` and Huffman tables; `Span`/`RawSpan` where available |

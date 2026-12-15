@@ -164,10 +164,28 @@ private enum Epoll {
 ///
 /// `SIGPIPE` is ignored process-wide when the loops start: Linux has no `SO_NOSIGPIPE`, and
 /// `write(2)`/`sendfile(2)` on a reset connection would otherwise kill the server.
-final class BSDEventLoop: Sendable {
+///
+/// ## Task executor (#0173)
+///
+/// The loop is also a `TaskExecutor`. A connection's task runs with a preference for its
+/// socket's loop (``BSDSocketTransport/preferredTaskExecutor``), so when a readiness edge
+/// resumes it, the job lands in this loop's run queue and runs on the loop thread right after
+/// the batch of events, instead of being handed to a libdispatch worker. Each request then
+/// stays on one thread from `epoll_wait` to `write`: no worker wake-up (a futex and a context
+/// switch per request) and no cross-core cache misses. There is one loop per core, like nginx's
+/// workers. Jobs enqueued from other threads (timers, shutdown) wake the loop with the eventfd.
+final class BSDEventLoop: TaskExecutor, Sendable {
     let epfd: Int32
     private let wakeFD: Int32
     private let pendingReleases = Mutex<[Unmanaged<KQueueTarget>]>([])
+
+    private struct RunQueue: ~Copyable {
+        var jobs: [UnownedJob] = []
+        /// The loop thread is in (or about to enter) a blocking `epoll_wait`: an enqueue must
+        /// wake it.
+        var sleeping = false
+    }
+    private let runQueue = Mutex(RunQueue())
 
     private init(index: Int) {
         epfd = epoll_create1(Int32(EPOLL_CLOEXEC))
@@ -183,10 +201,20 @@ final class BSDEventLoop: Sendable {
             var events = [epoll_event](repeating: epoll_event(), count: 128)
             let readMask = Epoll.in_ | Epoll.rdhup | Epoll.hup | Epoll.err
             let writeMask = Epoll.out | Epoll.hup | Epoll.err
+            let executor = self.asUnownedTaskExecutor()
+            var running: [UnownedJob] = []
+            WorkerThread.register(index)
             while true {
-                let count = events.withUnsafeMutableBufferPointer { buffer in
-                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), -1)
+                // Block only when no job is queued; otherwise just collect ready events.
+                let timeout: Int32 = self.runQueue.withLock { queue in
+                    if !queue.jobs.isEmpty { return 0 }
+                    queue.sleeping = true
+                    return -1
                 }
+                let count = events.withUnsafeMutableBufferPointer { buffer in
+                    epoll_wait(epfd, buffer.baseAddress!, Int32(buffer.count), timeout)
+                }
+                if timeout != 0 { self.runQueue.withLock { $0.sleeping = false } }
                 if count < 0 {
                     if errno == EINTR { continue }
                     fatalError("epoll_wait() failed: errno \(errno)")
@@ -210,6 +238,11 @@ final class BSDEventLoop: Sendable {
                     return list
                 }
                 for target in releases { target.release() }
+                // Run what the events resumed (and what other threads queued). Jobs these
+                // enqueue run in the next round, after another look for events.
+                self.runQueue.withLock { queue in swap(&queue.jobs, &running) }
+                for job in running { job.runSynchronously(on: executor) }
+                running.removeAll(keepingCapacity: true)
             }
         }
         thread.name = "sws.epoll.loop.\(index)"
@@ -251,20 +284,37 @@ final class BSDEventLoop: Sendable {
         _ = write(wakeFD, &one, 8)
     }
 
+    // MARK: TaskExecutor
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        let wake = runQueue.withLock { queue -> Bool in
+            queue.jobs.append(job)
+            guard queue.sleeping else { return false }
+            queue.sleeping = false
+            return true
+        }
+        if wake {
+            var one: UInt64 = 1
+            _ = write(wakeFD, &one, 8)
+        }
+    }
+
     // MARK: Group
 
-    /// The process-wide loops. Two are plenty: a loop only resumes continuations, and the
-    /// system calls run on the tasks that wait for them.
+    /// The process-wide loops, one per core: connection tasks run on them (see "Task
+    /// executor" above), so they are the server's worker threads.
     private static let shared: [BSDEventLoop] = {
         signal(SIGPIPE, SIG_IGN)
-        return (0..<2).map { BSDEventLoop(index: $0) }
+        let count = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 64))
+        return (0..<count).map { BSDEventLoop(index: $0) }
     }()
     private static let nextIndex = Atomic<Int>(0)
 
     /// The next loop, round-robin.
     static func next() -> BSDEventLoop {
         let index = nextIndex.add(1, ordering: .relaxed).oldValue
-        return shared[index & 1]
+        return shared[index % shared.count]
     }
 }
 #endif

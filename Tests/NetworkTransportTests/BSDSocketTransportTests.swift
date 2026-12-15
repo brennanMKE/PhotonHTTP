@@ -219,6 +219,58 @@ import Testing
         await server.close(.normal)
         await listener.close()
     }
+
+    /// #0173: on Linux a connection's task prefers its epoll loop, so it runs on that loop's
+    /// thread (a registered ``WorkerThread``) and comes back to it after every wait: a read
+    /// resumed by readiness, a write, and a timer resumed from another thread. On Apple
+    /// platforms the transport has no preference.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionTaskStaysOnItsEventLoop() async throws {
+        let (listener, port) = try await Self.listener()
+        var iterator = listener.connections.makeAsyncIterator()
+        let client = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+        let server = try #require(try await iterator.next())
+        #if os(Linux)
+        let executor = try #require(server.preferredTaskExecutor)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask(executorPreference: executor) {
+                let worker = try #require(WorkerThread.current)
+                for round in 0..<20 {
+                    var buffer = ByteBuffer(capacity: 64)
+                    let n = try await server.receive(into: &buffer, maxLength: 64)
+                    #expect(n > 0)
+                    #expect(WorkerThread.current == worker, "round \(round): after receive")
+                    if round % 5 == 0 {
+                        try await SharedTimer.sleep(for: .milliseconds(2))
+                        #expect(WorkerThread.current == worker, "round \(round): after a timer")
+                    }
+                    try await server.send(buffer, endOfStream: false)
+                    #expect(WorkerThread.current == worker, "round \(round): after send")
+                }
+                await server.close(.normal)
+            }
+            for round in 0..<20 {
+                let message = Array("ping \(round)".utf8)
+                try await client.send(ByteBuffer(bytes: message), endOfStream: false)
+                var echoed: [UInt8] = []
+                while echoed.count < message.count {
+                    var buffer = ByteBuffer(capacity: 64)
+                    let n = try await client.receive(into: &buffer, maxLength: 64)
+                    if n == 0 { break }
+                    buffer.withUnsafeReadableBytes { echoed.append(contentsOf: $0) }
+                }
+                #expect(echoed == message)
+            }
+            try await group.waitForAll()
+        }
+        #else
+        #expect(server.preferredTaskExecutor == nil)
+        await server.close(.normal)
+        #endif
+        #expect(WorkerThread.current == nil, "the test's own task is not on a loop")
+        await client.close(.normal)
+        await listener.close()
+    }
 }
 
 #if os(Linux)

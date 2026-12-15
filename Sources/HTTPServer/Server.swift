@@ -674,6 +674,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
 
     private func acceptByteStreams<L: TransportListener>(_ listener: L, generation: ListenerGeneration, index: Int) async {
         await acceptLoop(listener.connections, generation: generation, index: index,
+                         executor: { transport in transport.preferredTaskExecutor },
                          refuse: { transport in await transport.close(.shutdown) },
                          serve: { transport in await self.serveConnection(transport, generation: generation) })
     }
@@ -682,6 +683,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         _ listener: L, protocol proto: P, generation: ListenerGeneration, index: Int
     ) async {
         await acceptLoop(listener.connections, generation: generation, index: index,
+                         executor: { _ in nil },
                          refuse: { connection in await listener.refuse(connection) },
                          serve: { connection in
                              var context = ConnectionContext(info: listener.connectionInfo(connection),
@@ -696,9 +698,10 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     }
 
     /// Takes connections from one listener and serves each in a child task, within the
-    /// generation's connection limit.
+    /// generation's connection limit. The child task prefers `executor(connection)` (#0173).
     private func acceptLoop<Connections: AsyncSequence>(
         _ sequence: Connections, generation: ListenerGeneration, index: Int,
+        executor: (Connections.Element) -> (any TaskExecutor)?,
         refuse: @escaping @Sendable (Connections.Element) async -> Void,
         serve: @escaping @Sendable (Connections.Element) async -> Void
     ) async where Connections.Element: Sendable, Connections.Failure == any Error {
@@ -753,7 +756,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
                     await refuse(connection)
                     continue
                 }
-                connections.addTask {
+                connections.addTask(executorPreference: executor(connection)) {
                     await serve(connection)
                     self.releaseSlot(generation, listener: index)
                 }

@@ -61,6 +61,16 @@ public protocol ByteStreamTransport: Sendable {
 
     /// Addresses and security properties of the connection. Constant for its lifetime.
     var info: ConnectionInfo { get }
+
+    /// The executor the task serving this connection should prefer, or `nil` for the global
+    /// executor (the default). The server starts each connection's task with this preference,
+    /// so a transport whose I/O thread can run that task (the BSD transport's epoll loop on
+    /// Linux, #0173) keeps every request of the connection on one thread.
+    var preferredTaskExecutor: (any TaskExecutor)? { get }
+}
+
+extension ByteStreamTransport {
+    public var preferredTaskExecutor: (any TaskExecutor)? { nil }
 }
 
 /// A multiplexed connection (QUIC) carrying many independent byte streams
