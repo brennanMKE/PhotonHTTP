@@ -267,4 +267,76 @@ struct H3AbuseLimitsTests {
         }
         #expect(http3.tracker.liveConnections == 0)
     }
+
+    /// #0189: idle-since lives in each connection; the sweep when a connection opens picks the
+    /// connection idle longest, counting from its last request, not from when it opened.
+    @Test func idleEvictionCountsFromTheLastRequest() async throws {
+        let configuration = Self.configuration(H3AbuseLimits(maxIdleConnections: 2))
+        let http3 = HTTP3(configuration: configuration)
+        let shutdown = ShutdownSignal()
+        let pairs = (0..<3).map { _ in InMemoryMultiplexedTransport.makePair() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<2 {
+                let server = pairs[index].1
+                group.addTask {
+                    await http3.run(server, handler: PathHandler(), context: ConnectionContext(info: server.info, shutdown: shutdown))
+                }
+                try await waitUntil { http3.tracker.liveConnections == index + 1 }
+            }
+            // The first connection serves a request, so the second is now idle longest.
+            try await Task.sleep(for: .milliseconds(5))
+            #expect(try await H3TestClient(transport: pairs[0].0).send().status == "200")
+            try await waitUntil { http3.tracker.idleConnections == 2 && http3.tracker.liveRequestStreams == 0 }
+            let third = pairs[2].1
+            group.addTask {
+                await http3.run(third, handler: PathHandler(), context: ConnectionContext(info: third.info, shutdown: shutdown))
+            }
+            let second = pairs[1].0
+            var inbound = second.inboundStreams.makeAsyncIterator()
+            var control = H3ControlReader(stream: try #require(try await inbound.next()))
+            #expect(try await control.nextGoaway() == 0)
+            #expect(await serverCloseCode(second) == HTTP3Error.noError.rawValue)
+            #expect(http3.tracker.evictedConnections == 1)
+            #expect(!pairs[0].0.isClosed)
+            #expect(try await H3TestClient(transport: pairs[0].0).send().status == "200")
+            for (client, _) in pairs { await client.close(applicationError: HTTP3Error.noError.rawValue) }
+            try await group.waitForAll()
+        }
+        #expect(http3.tracker.liveConnections == 0)
+        #expect(http3.tracker.liveHandlers == 0)
+        #expect(http3.tracker.idleConnections == 0)
+    }
+
+    /// #0189: the debug counters are per connection, summed when read; they follow requests on
+    /// several connections and return to zero.
+    @Test func trackerSumsPerConnectionCounters() async throws {
+        let http3 = HTTP3(configuration: Self.configuration(H3AbuseLimits()))
+        let shutdown = ShutdownSignal()
+        let release = ShutdownSignal()
+        let handler = ClosureHandler { _ in
+            await release.wait()
+            return HTTPResponse(status: .ok)
+        }
+        let pairs = (0..<3).map { _ in InMemoryMultiplexedTransport.makePair() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (_, server) in pairs {
+                group.addTask {
+                    await http3.run(server, handler: handler, context: ConnectionContext(info: server.info, shutdown: shutdown))
+                }
+            }
+            try await waitUntil { http3.tracker.liveConnections == 3 && http3.tracker.idleConnections == 3 }
+            for (client, _) in pairs {
+                group.addTask { _ = try await H3TestClient(transport: client).send() }
+            }
+            try await waitUntil { http3.tracker.liveHandlers == 3 && http3.tracker.liveRequestStreams == 3 }
+            #expect(http3.tracker.idleConnections == 0)
+            release.trigger()
+            try await waitUntil { http3.tracker.liveHandlers == 0 && http3.tracker.liveRequestStreams == 0 }
+            try await waitUntil { http3.tracker.idleConnections == 3 }
+            for (client, _) in pairs { await client.close(applicationError: HTTP3Error.noError.rawValue) }
+            try await group.waitForAll()
+        }
+        #expect(http3.tracker.liveConnections == 0)
+        #expect(http3.tracker.evictedConnections == 0)
+    }
 }

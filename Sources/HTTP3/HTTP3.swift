@@ -91,8 +91,9 @@ import Synchronization
 /// Trailers in responses.
 public struct HTTP3: MultiplexedConnectionProtocol {
     public var configuration: H3Configuration
-    /// Shared by every connection this value runs: the idle-connection limit and the debug
-    /// counters.
+    /// The registry of the connections this value runs, touched only when one opens or
+    /// closes: the idle-connection limit and the debug counters (summed over the connections'
+    /// own counts when read, #0189).
     public let tracker: H3ConnectionTracker
 
     public init(configuration: H3Configuration = H3Configuration(), tracker: H3ConnectionTracker = H3ConnectionTracker()) {
@@ -154,8 +155,8 @@ where Transport.Stream: ResettableStream {
     /// The peer's `SETTINGS_MAX_FIELD_SECTION_SIZE` (unlimited until its SETTINGS arrive).
     let peerMaxFieldSectionSize = Atomic<UInt64>(.max)
     let tracker: H3ConnectionTracker
-    /// This connection's ID in ``tracker``.
-    let trackerID: UInt64
+    /// This connection's own idle state and counters (#0189): a request touches only these.
+    let record: H3ConnectionRecord
     /// Triggered when there are too many idle connections and this one was idle longest.
     let evicted = ShutdownSignal()
     /// ``H3AbuseLimits/maxConnectionSendBuffer``.
@@ -184,12 +185,11 @@ where Transport.Stream: ResettableStream {
         sendBudget = configuration.abuseLimits.maxConnectionSendBuffer.map { H3SendBudget(capacity: $0) }
         priorities = H3Priorities(maxEarly: configuration.maxConcurrentRequestStreams)
         qpack = configuration.usesQPACKDynamicTable ? H3QPACKDecoderContext(configuration: configuration) : nil
-        trackerID = tracker.connectionStarted()
+        record = tracker.connectionStarted(evict: evicted, idleLimit: configuration.abuseLimits.maxIdleConnections)
     }
 
     func run() async {
-        defer { tracker.connectionEnded(trackerID, sendBufferHighWater: sendBudget?.highWater ?? 0) }
-        tracker.becameIdle(trackerID, evict: evicted, limit: configuration.abuseLimits.maxIdleConnections)
+        defer { tracker.connectionEnded(record, sendBufferHighWater: sendBudget?.highWater ?? 0) }
         let initialCredit = state.withLock { $0.machine.initialStreamCredit }
         credit?.raiseMaxStreams(bidirectional: initialCredit, unidirectional: nil)
         await withDiscardingTaskGroup { group in
@@ -566,7 +566,7 @@ where Transport.Stream: ResettableStream {
                 }
                 buffer.moveReaderIndex(forwardBy: consumed)
                 instructions = count
-                if inserts > 0 { tracker.qpackInserted(inserts) }
+                if inserts > 0 { record.qpackInserted(inserts) }
             } catch {
                 await fail(.qpackFailure(code: error.code.rawValue), stream: nil)
                 return
@@ -621,8 +621,8 @@ where Transport.Stream: ResettableStream {
     /// Admits the request stream (or rejects it), serves it under its ``H3StreamWatch``, and
     /// reports it closed so stream credit and the drain can follow.
     func serveRequest(_ stream: Stream) async {
-        tracker.requestStreamStarted()
-        defer { tracker.requestStreamEnded() }
+        record.requestStreamStarted()
+        defer { record.requestStreamEnded() }
         switch await admit(stream.streamID) {
         case .serveRequest:
             break
@@ -697,7 +697,7 @@ where Transport.Stream: ResettableStream {
         let action = state.withLock { shared in
             let action = shared.machine.handle(.requestStream(streamID: streamID))
             if action == .serveRequest {
-                if shared.idleSince != nil { tracker.becameBusy(trackerID) }
+                if shared.idleSince != nil { record.becameBusy() }
                 shared.idleSince = nil
             }
             return action
@@ -713,8 +713,8 @@ where Transport.Stream: ResettableStream {
             let action = shared.machine.handle(.requestStreamClosed(served: served))
             if shared.machine.activeRequestStreams == 0 && shared.idleSince == nil {
                 shared.idleSince = .now
-                // Under the lock, so the tracker sees idle and busy in the connection's order.
-                tracker.becameIdle(trackerID, evict: evicted, limit: configuration.abuseLimits.maxIdleConnections)
+                // Under the connection's own lock, so idle and busy are recorded in order.
+                record.becameIdle()
             }
             return action
         }
@@ -761,8 +761,8 @@ where Transport.Stream: ResettableStream {
             configuration: configuration, storage: storage, streamID: stream.streamID, qpack: qpack,
             flushDecoderStream: flush, skippedFrames: skippedFrames)
         if qpack != nil {
-            let tracker = self.tracker
-            reader.dynamicSectionDecoded = { tracker.qpackDynamicSectionDecoded() }
+            let record = self.record
+            reader.dynamicSectionDecoded = { record.qpackDynamicSectionDecoded() }
         }
         switch await reader.next(from: stream) {
         case .head(let request):
@@ -819,7 +819,7 @@ where Transport.Stream: ResettableStream {
     /// and, when the stream can report it, a peer-abort watcher; handles the first of: peer
     /// abort, malformed body, end of both.
     func serve(_ head: HTTPRequest?, rejection: HTTPStatus?, on stream: Stream, reader: H3RequestReader, watch: H3StreamWatch?) async -> RequestEnd {
-        let channel = H3BodyChannel(capacity: configuration.bodyQueueCapacity, streamID: stream.streamID, watch: watch, tracker: tracker)
+        let channel = H3BodyChannel(capacity: configuration.bodyQueueCapacity, streamID: stream.streamID, watch: watch, record: record)
         let declared = reader.machine.contentLength
         // An extended CONNECT's DATA is a tunnel's byte stream, not a body to bound.
         let isExtendedConnect = head.map { $0.method == .connect && !$0.connectProtocol.isEmpty } ?? false
@@ -975,10 +975,10 @@ where Transport.Stream: ResettableStream {
             isConnect = request.method == .connect
             var requestContext = context.requestContext
             if context.recordsRequestStartTime { requestContext.startTime = .now() }
-            tracker.handlerStarted()
+            record.handlerStarted()
             do {
                 response = try await handler.handle(request, context: requestContext)
-                tracker.handlerEnded()
+                record.handlerEnded()
                 // A field name or value HTTP/3 forbids (CR, LF, NUL, RFC 9114 §4.2) is never
                 // encoded, in release builds too (#0136): the response becomes a bare `500`.
                 if let invalid = HTTPFieldValidation.validationError(response.headers) {
@@ -989,7 +989,7 @@ where Transport.Stream: ResettableStream {
                 storage.endRequest()
                 body.expire()
             } catch {
-                tracker.handlerEnded()
+                record.handlerEnded()
                 body.expire()
                 // Cancelled (peer abort, timeout, connection closing) or the handler gave up by
                 // itself: `serve` resets the stream with H3_REQUEST_CANCELLED.
