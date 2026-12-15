@@ -218,9 +218,13 @@ public struct ServerSettings: Sendable, Equatable {
         /// Request streams that may wait for QPACK inserts at once
         /// (`SETTINGS_QPACK_BLOCKED_STREAMS`). Default 0; only used with a table capacity.
         public var qpackBlockedStreams: Int = 0
+        /// QUIC engine threads on Linux (ngtcp2), each with its own socket on the port (#0186).
+        /// 0 is one per processor. Default 1. Ignored on macOS (Network.framework).
+        public var engineThreads: Int = 1
 
         public init(port: UInt16? = nil, altSvcMaxAge: Int = 86_400,
-                    qpackMaxTableCapacity: Int = 0, qpackBlockedStreams: Int = 0) {
+                    qpackMaxTableCapacity: Int = 0, qpackBlockedStreams: Int = 0, engineThreads: Int = 1) {
+            self.engineThreads = engineThreads
             self.port = port
             self.altSvcMaxAge = altSvcMaxAge
             self.qpackMaxTableCapacity = qpackMaxTableCapacity

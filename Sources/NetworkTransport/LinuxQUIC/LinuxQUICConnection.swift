@@ -196,7 +196,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
             idle_timeout_ns: UInt64(configuration.idleTimeoutMilliseconds) * 1_000_000)
         var callbacks = Self.callbacks
         var error: Int32 = 0
-        let made = photon_quic_server_new(context, &header, &path, &callbacks, &params,
+        let made = photon_quic_server_new(context, &header, &path, &callbacks, &params, engine.shard,
                                           Unmanaged.passUnretained(self).toOpaque(), &error)
         guard let made else { return false }
         quic = made
@@ -453,10 +453,11 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
             return 0
         }
         callbacks.get_new_connection_id = { _, cid, token, length, userData in
-            guard let cid, photon_quic_fill_connection_id(cid, token, length) == 0 else {
+            let connection = QUICConnection.from(userData)
+            guard let cid, photon_quic_fill_connection_id(cid, token, length, connection.engine.shard) == 0 else {
                 return NGTCP2_ERR_CALLBACK_FAILURE
             }
-            QUICConnection.from(userData).addRoute(QUICConnectionID(cid.pointee))
+            connection.addRoute(QUICConnectionID(cid.pointee))
             return 0
         }
         callbacks.remove_connection_id = { _, cid, userData in

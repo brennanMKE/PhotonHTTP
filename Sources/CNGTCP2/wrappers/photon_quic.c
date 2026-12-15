@@ -110,8 +110,9 @@ static void photon_quic_rand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ct
     (void)RAND_bytes(dest, (int)destlen);
 }
 
-int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen) {
-    if (RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen, uint8_t shard) {
+    if (cidlen == 0 || RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+    cid->data[0] = shard;
     cid->datalen = cidlen;
     if (ngtcp2_crypto_generate_stateless_reset_token(token, photon_reset_secret, sizeof photon_reset_secret, cid) != 0) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -123,12 +124,12 @@ static int photon_quic_new_connection_id(ngtcp2_conn *conn, ngtcp2_cid *cid, uin
                                          size_t cidlen, void *user_data) {
     (void)conn;
     (void)user_data;
-    return photon_quic_fill_connection_id(cid, token, cidlen);
+    return photon_quic_fill_connection_id(cid, token, cidlen, 0);
 }
 
 photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
                                          const ngtcp2_callbacks *app, const photon_quic_params *params,
-                                         void *user_data, int *error) {
+                                         uint8_t shard, void *user_data, int *error) {
     *error = -1;
     photon_quic_conn *c = calloc(1, sizeof *c);
     if (c == NULL) return NULL;
@@ -168,6 +169,7 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
     ngtcp2_cid scid;
     scid.datalen = 18;
     if (RAND_bytes(scid.data, (int)scid.datalen) != 1) goto fail;
+    scid.data[0] = shard;
 
     int rv = ngtcp2_conn_server_new(&c->conn, &hd->scid, &scid, path, hd->version, &callbacks,
                                     &settings, &tp, NULL, user_data);
@@ -227,14 +229,14 @@ SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, u
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx) { (void)ctx; }
 photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
                                          const ngtcp2_callbacks *app, const photon_quic_params *params,
-                                         void *user_data, int *error) {
-    (void)ctx; (void)hd; (void)path; (void)app; (void)params; (void)user_data;
+                                         uint8_t shard, void *user_data, int *error) {
+    (void)ctx; (void)hd; (void)path; (void)app; (void)params; (void)shard; (void)user_data;
     *error = -1;
     return NULL;
 }
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn) { (void)conn; return NULL; }
-int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen) {
-    (void)cid; (void)token; (void)cidlen;
+int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen, uint8_t shard) {
+    (void)cid; (void)token; (void)cidlen; (void)shard;
     return -1;
 }
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn) { (void)conn; return NULL; }

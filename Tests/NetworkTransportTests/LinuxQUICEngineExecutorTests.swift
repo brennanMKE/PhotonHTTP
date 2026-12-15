@@ -20,7 +20,7 @@ import Testing
     func tasksRunOnTheEngineThread() async throws {
         let listener = try Self.makeListener()
         _ = try await listener.start()
-        let engine = try #require(listener.engine.withLock { $0 })
+        let engine = try #require(listener.engines.withLock { $0.first })
         let index = engine.workerIndex
         let (onEngine, before, hasWheel, after, stillOnEngine) = try await Task(executorPreference: engine) {
             let onEngine = engine.isEngineThread
@@ -44,7 +44,7 @@ import Testing
     func tasksOutliveTheEngineThread() async throws {
         let listener = try Self.makeListener()
         _ = try await listener.start()
-        let engine = try #require(listener.engine.withLock { $0 })
+        let engine = try #require(listener.engines.withLock { $0.first })
         await listener.close()
         // The thread ends right after it stopped listening (no connections, no timers).
         let deadline = ContinuousClock.now + .seconds(5)
@@ -63,7 +63,7 @@ import Testing
     func expiryQueueOrdersConnections() async throws {
         let listener = try Self.makeListener()
         _ = try await listener.start()
-        let engine = try #require(listener.engine.withLock { $0 })
+        let engine = try #require(listener.engines.withLock { $0.first })
         // Engine-confined state is only touched on the engine thread.
         let ok = await Task(executorPreference: engine) { () -> Bool in
             var queue = QUICExpiryQueue()

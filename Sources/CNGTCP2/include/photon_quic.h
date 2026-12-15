@@ -51,14 +51,17 @@ void photon_quic_ssl_ctx_free(SSL_CTX *ctx);
 
 /// A server connection for the client Initial `hd` (from ngtcp2_accept) on `path`. `app` holds
 /// the application callbacks; the crypto and rand callbacks are filled in here, and
-/// get_new_connection_id too unless `app` sets it.
+/// get_new_connection_id too unless `app` sets it. The server's first connection ID starts
+/// with `shard`, the engine that owns the connection (#0186).
 /// `user_data` is passed to every callback. NULL on failure (`*error` is an ngtcp2 or -1 code).
 photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
                                          const ngtcp2_callbacks *app, const photon_quic_params *params,
-                                         void *user_data, int *error);
-/// Fills `cid` with `cidlen` random bytes and `token` with its stateless reset token, for an
-/// app's get_new_connection_id callback (which then routes the new ID). 0 on success.
-int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen);
+                                         uint8_t shard, void *user_data, int *error);
+/// Fills `cid` with `cidlen` random bytes, the first set to `shard` (the owning engine, so a
+/// datagram that reaches another engine can be forwarded, #0186), and `token` with its
+/// stateless reset token, for an app's get_new_connection_id callback (which then routes the
+/// new ID). 0 on success.
+int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen, uint8_t shard);
 
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn);
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn);

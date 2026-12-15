@@ -1,11 +1,13 @@
 #if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
 public import HTTPCore
+import Glibc
 import Synchronization
 
 /// A QUIC listener on Linux over ngtcp2 and OpenSSL 3.5 (M19 #0162), with the API of the
 /// macOS ``QUICListener`` (Network.framework), so `HTTP3` and `photon` use either unchanged.
 ///
-/// One ``QUICEngine`` thread owns the UDP socket and all connections. A connection is handed
+/// ``QUICConfiguration/engineThreads`` ``QUICEngine`` threads each own a UDP socket on the port
+/// and the connections they accepted (one by default; #0186). A connection is handed
 /// over once its handshake completes; at most ``Configuration/pendingConnectionLimit`` wait
 /// for ``connections`` to take them, and one beyond that is closed with
 /// ``Configuration/closeApplicationError``.
@@ -41,7 +43,8 @@ public final class QUICListener: Sendable {
 
     public let configuration: Configuration
     let identityStore: TLSIdentityStore
-    let engine = Mutex<QUICEngine?>(nil)
+    let engines = Mutex<[QUICEngine]>([])
+    let acceptQueue: BoundedAsyncQueue<QUICConnection>
     let closed = Mutex(false)
 
     public convenience init(configuration: Configuration = Configuration(), identity: TLSIdentity) throws {
@@ -51,29 +54,47 @@ public final class QUICListener: Sendable {
     public init(configuration: Configuration = Configuration(), identityStore: TLSIdentityStore) throws {
         self.configuration = configuration
         self.identityStore = identityStore
+        self.acceptQueue = BoundedAsyncQueue(capacity: configuration.pendingConnectionLimit)
+    }
+
+    /// Engine threads to run: ``QUICConfiguration/engineThreads``, 0 meaning one per processor.
+    var engineCount: Int {
+        let requested = configuration.quic.engineThreads
+        return requested > 0 ? requested : min(255, max(1, Int(sysconf(Int32(_SC_NPROCESSORS_ONLN)))))
     }
 
     /// Binds the UDP socket and starts the engine; returns the bound port.
     public func start() async throws -> UInt16 {
-        if let running = engine.withLock({ $0 }) { return running.port }
+        if let running = engines.withLock({ $0.first }) { return running.port }
         if closed.withLock({ $0 }) { throw TransportError.closed }
-        let made: QUICEngine
+        let count = engineCount
+        var made: [QUICEngine] = []
         do {
-            made = try QUICEngine(configuration: configuration.quic, host: configuration.host, port: configuration.port,
-                                  identityStore: identityStore, pendingConnectionLimit: configuration.pendingConnectionLimit,
-                                  closeApplicationError: configuration.closeApplicationError)
+            for shard in 0..<count {
+                // The first engine binds the configured port (0: a free one); the rest join it.
+                made.append(try QUICEngine(configuration: configuration.quic, host: configuration.host,
+                                           port: made.first?.port ?? configuration.port, identityStore: identityStore,
+                                           acceptQueue: acceptQueue, pendingConnectionLimit: configuration.pendingConnectionLimit,
+                                           closeApplicationError: configuration.closeApplicationError,
+                                           shard: UInt8(shard), reusePort: count > 1))
+            }
         } catch TransportError.failed(code: -1) {
+            for engine in made { engine.closeUnstarted() }
             throw QUICUnavailableError()
+        } catch {
+            for engine in made { engine.closeUnstarted() }
+            throw error
         }
-        engine.withLock { $0 = made }
-        made.start()
-        return made.port
+        for engine in made { engine.shards = made }
+        engines.withLock { $0 = made }
+        for engine in made { engine.start() }
+        return made[0].port
     }
 
     /// The bound port (0 until started).
-    public var port: UInt16 { engine.withLock { $0?.port ?? 0 } }
+    public var port: UInt16 { engines.withLock { $0.first?.port ?? 0 } }
 
-    public var connections: Connections { Connections(queue: engine.withLock { $0?.acceptQueue }) }
+    public var connections: Connections { Connections(queue: engines.withLock { $0.isEmpty ? nil : acceptQueue }) }
 
     public struct Connections: AsyncSequence, Sendable {
         public typealias Element = QUICConnection
@@ -103,7 +124,7 @@ public final class QUICListener: Sendable {
     /// (they drain), and the engine thread ends after the last one. Idempotent.
     public func close() async {
         closed.withLock { $0 = true }
-        await engine.withLock { $0 }?.stopListening()
+        for engine in engines.withLock({ $0 }) { await engine.stopListening() }
     }
 }
 

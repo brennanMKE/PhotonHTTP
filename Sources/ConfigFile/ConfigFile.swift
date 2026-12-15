@@ -340,7 +340,7 @@ struct Parser {
     }
 
     /// `"http3": {"enabled": true, "port": 8443, "altSvcMaxAge": 86400, "qpackMaxTableCapacity": 0,
-    /// "qpackBlockedStreams": 0}`; `true` alone is
+    /// "qpackBlockedStreams": 0, "engineThreads": 1}`; `true` alone is
     /// HTTP/3 on the TLS port; `false`, `null` or `"enabled": false` turns it off.
     mutating func http3(_ value: Any, _ key: String) throws(ConfigFileError) -> ServerSettings.HTTP3Settings? {
         if value is NSNull { return nil }
@@ -364,6 +364,9 @@ struct Parser {
                 settings.qpackMaxTableCapacity = try integer(element, path, in: 0...1_048_576)
             case "qpackBlockedStreams":
                 settings.qpackBlockedStreams = try integer(element, path, in: 0...1_000)
+            case "engineThreads":
+                // #0186: ngtcp2 engine threads on Linux; 0 is one per processor.
+                settings.engineThreads = try integer(element, path, in: 0...255)
             default:
                 warn("unknown key \"\(path)\" ignored")
             }

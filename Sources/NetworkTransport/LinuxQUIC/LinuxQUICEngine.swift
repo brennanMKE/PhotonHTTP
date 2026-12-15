@@ -47,6 +47,23 @@ import Synchronization
 /// When the thread ends, jobs still queued and any enqueued later go to the global executor.
 ///
 /// State marked *engine-confined* is only touched on this thread.
+///
+/// ## Shards (#0186)
+///
+/// A listener can run several engines, one thread each, all bound to the same port with
+/// `SO_REUSEPORT` so the kernel spreads incoming datagrams by their address 4-tuple. Each
+/// engine owns the connections it accepted. The first byte of every connection ID a server
+/// issues is its engine's ``shard``, so a short-header datagram that reaches another engine
+/// (the client's address changed, or the socket group changed) is copied to the engine that
+/// owns it. Initial, 0-RTT and Handshake packets are never forwarded: they come from one
+/// address while the handshake runs, so the kernel keeps them on one socket.
+///
+/// Every shard is a whole engine (M20): its own thread, run queue and `TaskExecutor`, expiry
+/// heap, ``LoopTimers`` wheel and ``WorkerThread`` index, so a connection's tasks run on the
+/// engine that owns it and nothing per packet, stream or request crosses shards. Only a
+/// forwarded datagram does, through the owner's ``performIfRunning(_:)``. With more engines
+/// than free worker indices, an engine without one still works (every call from its tasks
+/// takes the cross-thread path, and per-worker state falls back to its shared path).
 final class QUICEngine: TaskExecutor, @unchecked Sendable {
     // @unchecked: the mutable state is engine-confined or behind `commands`.
 
@@ -62,6 +79,11 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     /// The ``WorkerThread`` index the engine thread runs as, if one was free.
     let workerIndex: Int?
     let runQueue: LoopRunQueue
+    /// This engine's index in its listener, the first byte of the connection IDs it issues.
+    let shard: UInt8
+    /// Every engine of the listener, indexed by shard, for forwarding. Set before ``start()``;
+    /// engine-confined after, and cleared when the thread ends (the engines refer to each other).
+    var shards: [QUICEngine] = []
 
     /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
     struct Commands {
@@ -103,7 +125,8 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     static let initialized: Bool = photon_quic_global_init() == 0
 
     init(configuration: QUICConfiguration, host: String, port: UInt16, identityStore: TLSIdentityStore,
-         pendingConnectionLimit: Int, closeApplicationError: UInt64) throws {
+         acceptQueue: BoundedAsyncQueue<QUICConnection>, pendingConnectionLimit: Int, closeApplicationError: UInt64,
+         shard: UInt8 = 0, reusePort: Bool = false) throws {
         guard Self.initialized else {
             throw TransportError.failed(code: -1)
         }
@@ -117,6 +140,7 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
             return TransportError(errno: code)
         }
         _ = BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+        if reusePort && BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 { throw fail(errno) }
         if Int32(address.ss_family) == AF_INET6 { _ = BSDSocket.setOption(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 0) }
         if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
         var bindAddress = address
@@ -140,13 +164,14 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
             wire.append(contentsOf: token.utf8)
         }
         self.alpnWire = wire
-        self.acceptQueue = BoundedAsyncQueue(capacity: pendingConnectionLimit)
+        self.acceptQueue = acceptQueue
         self.closeApplicationError = closeApplicationError
         self.maxHandshaking = max(64, pendingConnectionLimit * 4)
         // No index (all taken): the run queue's owner check never matches, so every call takes
         // the cross-thread path. Correct, only slower.
         self.workerIndex = WorkerIndices.borrow()
         self.runQueue = LoopRunQueue(index: workerIndex ?? -1)
+        self.shard = shard
         ngtcp2_path_storage_zero(pathStorage)
         needFlush.reserveCapacity(64)
         deferred.reserveCapacity(16)
@@ -155,8 +180,15 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     func start() {
         started.store(true, ordering: .relaxed)
         let thread = Thread { [self] in run() }
-        thread.name = "photon-quic"
+        thread.name = "photon-quic-\(shard)"
         thread.start()
+    }
+
+    /// Releases the socket of an engine that was made but never started (another failed to bind).
+    func closeUnstarted() {
+        Glibc.close(fd)
+        commands.withLock { $0.finished = true }
+        _ = runQueue.close()
     }
 
     deinit {
@@ -199,6 +231,19 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
             return false
         }
         if runNow { return work() }
+        commandsPending.store(true, ordering: .releasing)
+        wake()
+    }
+
+    /// Runs `work` on the engine thread, or drops it if the thread has ended. Only for work from
+    /// another engine (a forwarded datagram, #0186).
+    func performIfRunning(_ work: @escaping @Sendable () -> Void) {
+        let queued = commands.withLock { state -> Bool in
+            if state.finished { return false }
+            state.queue.append(work)
+            return true
+        }
+        guard queued else { return }
         commandsPending.store(true, ordering: .releasing)
         wake()
     }
@@ -300,6 +345,7 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         for connection in Array(connections.values) { connection.terminate(nil) }
         for (_, context) in tlsContexts { photon_quic_ssl_ctx_free(context) }
         tlsContexts.removeAll()
+        shards = []
         Glibc.close(fd)   // frees the port now; wakeFD stays open until deinit (wake() may still write)
         // Work queued after the last loop pass would never run: run it here, and from now on at
         // once in perform(_:). A task awaiting close() of a connection that already ended would
@@ -363,12 +409,19 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     }
 
     private func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
-                          local: inout sockaddr_storage, localLength: socklen_t) {
+                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false) {
         let bytes = packet.baseAddress!.assumingMemoryBound(to: UInt8.self)
         var versionCID = ngtcp2_version_cid()
         let decoded = ngtcp2_pkt_decode_version_cid(&versionCID, bytes, packet.count, Int(QUICConnectionID.serverLength))
         guard decoded == 0, let dcid = versionCID.dcid else { return }   // unsupported version or garbage
         let key = QUICConnectionID(dcid, count: versionCID.dcidlen)
+        if !forwarded, routes[key] == nil, shards.count > 1, bytes[0] & 0x80 == 0,
+           versionCID.dcidlen == QUICConnectionID.serverLength, Int(dcid[0]) < shards.count, dcid[0] != shard {
+            // A short-header packet for a connection another engine issued the ID for.
+            forward(packet, to: shards[Int(dcid[0])], remote: remote, remoteLength: remoteLength,
+                    local: local, localLength: localLength)
+            return
+        }
         withUnsafeMutablePointer(to: &remote) { remotePointer in
             withUnsafeMutablePointer(to: &local) { localPointer in
                 remotePointer.withMemoryRebound(to: ngtcp2_sockaddr.self, capacity: 1) { remoteAddress in
@@ -383,6 +436,22 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Copies a datagram to the engine that owns its connection. Rare (address changes only), so
+    /// the copy's allocation is not on the common path.
+    private func forward(_ packet: UnsafeRawBufferPointer, to target: QUICEngine, remote: sockaddr_storage,
+                         remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
+        let datagram = ForwardedDatagram(bytes: [UInt8](packet), remote: remote, remoteLength: remoteLength,
+                                         local: local, localLength: localLength)
+        target.performIfRunning {
+            var remote = datagram.remote
+            var local = datagram.local
+            datagram.bytes.withUnsafeBytes { packet in
+                target.dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
+                                localLength: datagram.localLength, forwarded: true)
             }
         }
     }
@@ -517,6 +586,16 @@ struct QUICExpiryQueue {
         heap[index] = item
         item.expiryIndex = index
     }
+}
+
+/// A datagram copied to the engine that owns its connection (#0186).
+struct ForwardedDatagram: @unchecked Sendable {
+    // @unchecked: sockaddr_storage is a plain C value.
+    let bytes: [UInt8]
+    let remote: sockaddr_storage
+    let remoteLength: socklen_t
+    let local: sockaddr_storage
+    let localLength: socklen_t
 }
 
 /// A QUIC connection ID as a fixed-size, allocation-free dictionary key.

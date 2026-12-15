@@ -480,7 +480,8 @@ enum ServerMain {
             configuration.qpackBlockedStreams = http3.qpackBlockedStreams
             listeners.append(ServerListener.multiplexed(name: "h3", protocol: HTTP3(configuration: configuration)) { bind in
                 let port = http3.port ?? bind.boundAddresses[tlsIndex].port
-                return try QUICListener(configuration: .init(host: host, port: port, quic: QUICConfiguration(alpn: bind.alpnTokens)),
+                let quic = QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads)
+                return try QUICListener(configuration: .init(host: host, port: port, quic: quic),
                                         identityStore: identity)
             }.restartable(address: at(http3.port ?? tls.port), identity: "h3"))
             #else
