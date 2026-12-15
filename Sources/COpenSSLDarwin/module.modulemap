@@ -1,0 +1,8 @@
+// Homebrew's OpenSSL 3.5+ on macOS, for ngtcp2 with the NGTCP2 trait (#0186). Only CNGTCP2
+// depends on it; Swift code uses OpenSSL through CNGTCP2's photon_quic.h.
+module COpenSSLDarwin [system] {
+    header "shim.h"
+    link "ssl"
+    link "crypto"
+    export *
+}

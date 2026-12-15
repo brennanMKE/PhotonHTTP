@@ -478,12 +478,34 @@ enum ServerMain {
             configuration.timeouts.closeLinger = max(.seconds(1), settings.drainTimeout ?? .seconds(30))
             configuration.qpackMaxTableCapacity = http3.qpackMaxTableCapacity
             configuration.qpackBlockedStreams = http3.qpackBlockedStreams
-            listeners.append(ServerListener.multiplexed(name: "h3", protocol: HTTP3(configuration: configuration)) { bind in
-                let port = http3.port ?? bind.boundAddresses[tlsIndex].port
-                let quic = QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads)
-                return try QUICListener(configuration: .init(host: host, port: port, quic: quic),
-                                        identityStore: identity)
-            }.restartable(address: at(http3.port ?? tls.port), identity: "h3"))
+            let h3 = HTTP3(configuration: configuration)
+            @Sendable func endpoint(_ bind: ServerListener.BindContext) -> (port: UInt16, quic: QUICConfiguration) {
+                (http3.port ?? bind.boundAddresses[tlsIndex].port,
+                 QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads))
+            }
+            let quicListener: ServerListener
+            switch http3.engine {
+            case .ngtcp2:
+                // Linux's QUIC transport; on macOS next to Network.framework with the NGTCP2 trait (#0186).
+                #if !canImport(Network) || NGTCP2
+                quicListener = .multiplexed(name: "h3", protocol: h3) { bind in
+                    let (port, quic) = endpoint(bind)
+                    return try NGTCP2QUICListener(configuration: .init(host: host, port: port, quic: quic), identityStore: identity)
+                }
+                #else
+                throw ConfigFileError(key: "http3.engine", "\"ngtcp2\" needs a build with the NGTCP2 package trait (swift build --traits NGTCP2); use \"network\"")
+                #endif
+            case .network:
+                #if canImport(Network)
+                quicListener = .multiplexed(name: "h3", protocol: h3) { bind in
+                    let (port, quic) = endpoint(bind)
+                    return try QUICListener(configuration: .init(host: host, port: port, quic: quic), identityStore: identity)
+                }
+                #else
+                throw ConfigFileError(key: "http3.engine", "\"network\" (Network.framework) is only available on Apple platforms; use \"ngtcp2\"")
+                #endif
+            }
+            listeners.append(quicListener.restartable(address: at(http3.port ?? tls.port), identity: "h3"))
             #else
             _ = http3
             throw ConfigFileError(key: "http3", "\"http3\": this build has no HTTP/3 (package trait HTTP3 is off, or no OpenSSL, as in the static musl build)")

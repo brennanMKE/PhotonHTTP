@@ -1,8 +1,9 @@
 // PhotonHTTP's glue over ngtcp2 (M19 #0162); see include/photon_quic.h. Not vendored code.
 #define _GNU_SOURCE 1
 #include "photon_quic.h"
+#include "photon_ngtcp2_config.h"
 
-#ifdef PHOTON_QUIC_AVAILABLE
+#if defined(PHOTON_QUIC_AVAILABLE) && PHOTON_NGTCP2_ENABLED
 #include <openssl/opensslv.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -11,6 +12,9 @@
 #include <time.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include <openssl/pkcs12.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
 /// Secret for stateless reset tokens (RFC 9000 §10.3), random per process.
@@ -81,6 +85,39 @@ fail:
     SSL_CTX_free(ctx);
     return NULL;
 }
+
+SSL_CTX *photon_quic_identity_from_pkcs12(const uint8_t *bytes, size_t length, const char *password) {
+    const unsigned char *cursor = bytes;
+    PKCS12 *pkcs12 = d2i_PKCS12(NULL, &cursor, (long)length);
+    if (pkcs12 == NULL) return NULL;
+    EVP_PKEY *key = NULL;
+    X509 *leaf = NULL;
+    STACK_OF(X509) *extra = NULL;
+    SSL_CTX *ctx = NULL;
+    if (PKCS12_parse(pkcs12, password, &key, &leaf, &extra) != 1 || key == NULL || leaf == NULL) goto done;
+    ctx = SSL_CTX_new(TLS_server_method());
+    if (ctx == NULL) goto done;
+    if (SSL_CTX_use_certificate(ctx, leaf) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1) goto fail;
+    for (int i = 0; extra != NULL && i < sk_X509_num(extra); i++) {
+        X509 *certificate = sk_X509_value(extra, i);
+        // Self-issued roots are left out, as the Security.framework identity does (#0147).
+        if (X509_check_issued(certificate, certificate) == X509_V_OK) continue;
+        if (SSL_CTX_add1_chain_cert(ctx, certificate) != 1) goto fail;
+    }
+    goto done;
+fail:
+    SSL_CTX_free(ctx);
+    ctx = NULL;
+done:
+    EVP_PKEY_free(key);
+    X509_free(leaf);
+    sk_X509_pop_free(extra, X509_free);
+    PKCS12_free(pkcs12);
+    ERR_clear_error();
+    return ctx;
+}
+
+void photon_quic_identity_free(SSL_CTX *ctx) { SSL_CTX_free(ctx); }
 
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx) {
     if (ctx == NULL) return;
@@ -227,6 +264,11 @@ SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, u
     return NULL;
 }
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx) { (void)ctx; }
+SSL_CTX *photon_quic_identity_from_pkcs12(const uint8_t *bytes, size_t length, const char *password) {
+    (void)bytes; (void)length; (void)password;
+    return NULL;
+}
+void photon_quic_identity_free(SSL_CTX *ctx) { (void)ctx; }
 photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path,
                                          const ngtcp2_callbacks *app, const photon_quic_params *params,
                                          uint8_t shard, void *user_data, int *error) {
@@ -249,6 +291,14 @@ void photon_quic_conn_free(photon_quic_conn *conn) { (void)conn; }
 #endif
 
 // MARK: UDP
+
+#if defined(__APPLE__) && !defined(IPV6_RECVPKTINFO)
+// Darwin declares the RFC 3542 options only with __APPLE_USE_RFC_3542, which a module-built
+// <netinet6/in6.h> never sees: the values from that header (#0186).
+#undef IPV6_PKTINFO
+#define IPV6_RECVPKTINFO 61
+#define IPV6_PKTINFO 46
+#endif
 
 int photon_udp_enable_pktinfo(int fd, int family) {
     int on = 1;

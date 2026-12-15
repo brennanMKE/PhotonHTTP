@@ -1,28 +1,34 @@
-#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+// ngtcp2 QUIC (#0162): on Linux with OpenSSL, and on macOS with the NGTCP2 trait next to
+// Network.framework's QUIC (#0186). Both only with the HTTP3 trait.
+#if HTTP3 && canImport(CNGTCP2) && ((os(Linux) && OpenSSL) || NGTCP2)
 public import HTTPCore
 import CNGTCP2
+#if canImport(Glibc)
 import Glibc
+#else
+import Darwin
+#endif
 import Synchronization
 
-/// One QUIC connection of a Linux ``QUICListener``, over ngtcp2 (M19 #0162).
+/// One QUIC connection of a Linux ``NGTCP2QUICListener``, over ngtcp2 (M19 #0162).
 ///
-/// Every ngtcp2 call happens on the listener's ``QUICEngine`` thread; this class's
+/// Every ngtcp2 call happens on the listener's ``NGTCP2QUICEngine`` thread; this class's
 /// engine-confined state (`conn`, `streams`, …) is only touched there. The connection's tasks
 /// prefer the engine as their executor (``preferredTaskExecutor``, #0191), so the public API
 /// normally runs on that thread and calls ngtcp2 directly; called from any other thread it
-/// queues the work on the engine (``QUICEngine/perform(_:)``) and waits for it.
+/// queues the work on the engine (``NGTCP2QUICEngine/perform(_:)``) and waits for it.
 ///
 /// Peer-opened streams arrive on ``inboundStreams`` (bounded by
 /// ``QUICConfiguration/effectivePendingStreamLimit``; a stream beyond it is refused with
 /// ``QUICConfiguration/rejectedStreamErrorCode``). Stream credit (MAX_STREAMS) is granted only
 /// through ``raiseMaxStreams(bidirectional:unidirectional:)``, as ngtcp2 never raises it itself.
-public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @unchecked Sendable {
+public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGranting, @unchecked Sendable {
     // @unchecked: engine-confined state, plus `shared` behind a Mutex.
 
-    let engine: QUICEngine   // strong: a connection a task still holds outlives the listener
+    let engine: NGTCP2QUICEngine   // strong: a connection a task still holds outlives the listener
     let remote: sockaddr_storage
     let local: sockaddr_storage
-    let inbound: BoundedAsyncQueue<QUICStreamTransport>
+    let inbound: BoundedAsyncQueue<NGTCP2QUICStreamTransport>
 
     struct Shared {
         var alpn: String?
@@ -35,7 +41,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     // Engine-confined.
     var quic: OpaquePointer?          // photon_quic_conn *
     var conn: OpaquePointer?          // ngtcp2_conn *
-    var streams: [Int64: QUICStreamTransport] = [:]
+    var streams: [Int64: NGTCP2QUICStreamTransport] = [:]
     var routeIDs: [QUICConnectionID] = []
     var grantedBidirectional: UInt64
     var grantedUnidirectional: UInt64
@@ -48,10 +54,10 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     var countsAsHandshaking = false
     /// Receive credit taken by readers since the last flush, granted to the peer at the flush:
     /// streams with some (each holds its own `pendingCredit`), and the connection-level total.
-    var creditStreams: [QUICStreamTransport] = []
+    var creditStreams: [NGTCP2QUICStreamTransport] = []
     var pendingConnectionCredit: UInt64 = 0
 
-    init(engine: QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
+    init(engine: NGTCP2QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
         self.engine = engine
         self.remote = remote
         self.local = local
@@ -69,16 +75,16 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     public var inboundStreams: InboundStreams { InboundStreams(queue: inbound) }
 
     public struct InboundStreams: AsyncSequence, Sendable {
-        public typealias Element = QUICStreamTransport
+        public typealias Element = NGTCP2QUICStreamTransport
         public typealias Failure = any Error
-        let queue: BoundedAsyncQueue<QUICStreamTransport>
+        let queue: BoundedAsyncQueue<NGTCP2QUICStreamTransport>
 
         public func makeAsyncIterator() -> Iterator { Iterator(queue: queue) }
 
         public struct Iterator: AsyncIteratorProtocol {
-            let queue: BoundedAsyncQueue<QUICStreamTransport>
-            public mutating func next() async throws -> QUICStreamTransport? { await queue.next() }
-            public mutating func next(isolation actor: isolated (any Actor)?) async throws -> QUICStreamTransport? {
+            let queue: BoundedAsyncQueue<NGTCP2QUICStreamTransport>
+            public mutating func next() async throws -> NGTCP2QUICStreamTransport? { await queue.next() }
+            public mutating func next(isolation actor: isolated (any Actor)?) async throws -> NGTCP2QUICStreamTransport? {
                 await queue.next()
             }
         }
@@ -87,21 +93,21 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     /// The engine: the connection's task tree runs on its thread (#0191).
     public var preferredTaskExecutor: (any TaskExecutor)? { engine }
 
-    public func openUnidirectionalStream() async throws -> QUICStreamTransport {
+    public func openUnidirectionalStream() async throws -> NGTCP2QUICStreamTransport {
         if engine.isEngineThread { return try openUnidirectionalStreamNow().get() }
-        let result: Result<QUICStreamTransport, TransportError> = await withCheckedContinuation { continuation in
+        let result: Result<NGTCP2QUICStreamTransport, TransportError> = await withCheckedContinuation { continuation in
             engine.perform { [self] in continuation.resume(returning: openUnidirectionalStreamNow()) }
         }
         return try result.get()
     }
 
     /// Engine thread.
-    private func openUnidirectionalStreamNow() -> Result<QUICStreamTransport, TransportError> {
+    private func openUnidirectionalStreamNow() -> Result<NGTCP2QUICStreamTransport, TransportError> {
         guard let conn else { return .failure(.closed) }
         var id: Int64 = -1
         let rv = ngtcp2_conn_open_uni_stream(conn, &id, nil)
         guard rv == 0 else { return .failure(.failed(code: rv)) }
-        let stream = QUICStreamTransport(connection: self, id: id)
+        let stream = NGTCP2QUICStreamTransport(connection: self, id: id)
         streams[id] = stream
         return .success(stream)
     }
@@ -147,7 +153,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     }
 
     /// Asks for a flush from any thread: directly on the engine thread, else through
-    /// ``QUICEngine/perform(_:)``.
+    /// ``NGTCP2QUICEngine/perform(_:)``.
     func requestFlush() {
         if engine.isEngineThread { return markNeedsFlush() }
         engine.perform { [self] in markNeedsFlush() }
@@ -155,7 +161,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
 
     /// A reader of `stream` took `count` bytes: the peer may send that many more on the stream
     /// and on the connection. Granted at the next flush, together with the others.
-    func queueCredit(_ count: Int, for stream: QUICStreamTransport) {
+    func queueCredit(_ count: Int, for stream: NGTCP2QUICStreamTransport) {
         guard conn != nil, count > 0 else { return }
         if stream.pendingCredit == 0 { creditStreams.append(stream) }
         stream.pendingCredit += UInt64(count)
@@ -400,7 +406,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     }
 
     func streamOpened(_ id: Int64) {
-        let stream = QUICStreamTransport(connection: self, id: id)
+        let stream = NGTCP2QUICStreamTransport(connection: self, id: id)
         streams[id] = stream
         if !inbound.trySend(stream) {
             streams[id] = nil
@@ -410,50 +416,50 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
 
     // MARK: ngtcp2 callbacks
 
-    static func from(_ userData: UnsafeMutableRawPointer?) -> QUICConnection {
-        Unmanaged<QUICConnection>.fromOpaque(userData!).takeUnretainedValue()
+    static func from(_ userData: UnsafeMutableRawPointer?) -> NGTCP2QUICConnection {
+        Unmanaged<NGTCP2QUICConnection>.fromOpaque(userData!).takeUnretainedValue()
     }
 
     static let callbacks: ngtcp2_callbacks = {
         var callbacks = ngtcp2_callbacks()
         callbacks.handshake_completed = { _, userData in
-            QUICConnection.from(userData).handshakeCompleted()
+            NGTCP2QUICConnection.from(userData).handshakeCompleted()
             return 0
         }
         callbacks.stream_open = { _, streamID, userData in
-            QUICConnection.from(userData).streamOpened(streamID)
+            NGTCP2QUICConnection.from(userData).streamOpened(streamID)
             return 0
         }
         callbacks.recv_stream_data = { _, flags, streamID, _, data, length, userData, _ in
-            let connection = QUICConnection.from(userData)
+            let connection = NGTCP2QUICConnection.from(userData)
             let fin = flags & UInt32(NGTCP2_STREAM_DATA_FLAG_FIN) != 0
             connection.streams[streamID]?.received(data, count: length, fin: fin)
             return 0
         }
         callbacks.acked_stream_data_offset = { _, streamID, offset, length, userData, _ in
-            QUICConnection.from(userData).streams[streamID]?.acknowledged(through: offset + length)
+            NGTCP2QUICConnection.from(userData).streams[streamID]?.acknowledged(through: offset + length)
             return 0
         }
         callbacks.stream_close = { _, flags, streamID, code, userData, _ in
-            let connection = QUICConnection.from(userData)
+            let connection = NGTCP2QUICConnection.from(userData)
             let hasCode = flags & UInt32(NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0
             connection.streams.removeValue(forKey: streamID)?.closedByTransport(applicationError: hasCode ? code : nil)
             return 0
         }
         callbacks.stream_reset = { _, streamID, _, code, userData, _ in
-            QUICConnection.from(userData).streams[streamID]?.peerReset(code)
+            NGTCP2QUICConnection.from(userData).streams[streamID]?.peerReset(code)
             return 0
         }
         callbacks.stream_stop_sending = { _, streamID, code, userData, _ in
-            QUICConnection.from(userData).streams[streamID]?.peerStopSending(code)
+            NGTCP2QUICConnection.from(userData).streams[streamID]?.peerStopSending(code)
             return 0
         }
         callbacks.extend_max_stream_data = { _, streamID, _, userData, _ in
-            QUICConnection.from(userData).streams[streamID]?.unblock()
+            NGTCP2QUICConnection.from(userData).streams[streamID]?.unblock()
             return 0
         }
         callbacks.get_new_connection_id = { _, cid, token, length, userData in
-            let connection = QUICConnection.from(userData)
+            let connection = NGTCP2QUICConnection.from(userData)
             guard let cid, photon_quic_fill_connection_id(cid, token, length, connection.engine.shard) == 0 else {
                 return NGTCP2_ERR_CALLBACK_FAILURE
             }
@@ -461,7 +467,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
             return 0
         }
         callbacks.remove_connection_id = { _, cid, userData in
-            if let cid { QUICConnection.from(userData).removeRoute(QUICConnectionID(cid.pointee)) }
+            if let cid { NGTCP2QUICConnection.from(userData).removeRoute(QUICConnectionID(cid.pointee)) }
             return 0
         }
         return callbacks

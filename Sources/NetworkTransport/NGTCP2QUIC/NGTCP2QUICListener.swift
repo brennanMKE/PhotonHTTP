@@ -1,12 +1,20 @@
-#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+// ngtcp2 QUIC (#0162): on Linux with OpenSSL, and on macOS with the NGTCP2 trait next to
+// Network.framework's QUIC (#0186). Both only with the HTTP3 trait.
+#if HTTP3 && canImport(CNGTCP2) && ((os(Linux) && OpenSSL) || NGTCP2)
 public import HTTPCore
+#if canImport(Glibc)
 import Glibc
+#else
+import Darwin
+#endif
 import Synchronization
 
-/// A QUIC listener on Linux over ngtcp2 and OpenSSL 3.5 (M19 #0162), with the API of the
-/// macOS ``QUICListener`` (Network.framework), so `HTTP3` and `photon` use either unchanged.
+/// A QUIC listener over ngtcp2 and OpenSSL 3.5: Linux's QUIC listener (M19 #0162; `QUICListener`
+/// there), and on macOS with the NGTCP2 trait an alternative to the Network.framework
+/// `QUICListener` (#0186). Both conform to ``MultiplexedTransportListener``, so `HTTP3` and
+/// `photon` use either unchanged.
 ///
-/// ``QUICConfiguration/engineThreads`` ``QUICEngine`` threads each own a UDP socket on the port
+/// ``QUICConfiguration/engineThreads`` ``NGTCP2QUICEngine`` threads each own a UDP socket on the port
 /// and the connections they accepted (one by default; #0186). A connection is handed
 /// over once its handshake completes; at most ``Configuration/pendingConnectionLimit`` wait
 /// for ``connections`` to take them, and one beyond that is closed with
@@ -14,13 +22,13 @@ import Synchronization
 ///
 /// The TLS identity is taken from the store when each connection starts, so replacing it (a
 /// reload) changes the certificate for new connections.
-public final class QUICListener: Sendable {
+public final class NGTCP2QUICListener: Sendable {
     public struct Configuration: Sendable, Hashable {
         /// Numeric address to bind (`127.0.0.1`, `::1`, `0.0.0.0`, or `::` for both families).
         public var host: String
         /// UDP port to bind; 0 picks a free port.
         public var port: UInt16
-        /// Most accepted connections held before ``QUICListener/connections`` takes them.
+        /// Most accepted connections held before ``NGTCP2QUICListener/connections`` takes them.
         public var pendingConnectionLimit: Int
         /// Application error code for connections the listener closes. Default `H3_NO_ERROR`.
         public var closeApplicationError: UInt64
@@ -39,12 +47,12 @@ public final class QUICListener: Sendable {
     }
 
     /// Whether this build can serve QUIC: it links OpenSSL 3.5 or later (QUIC TLS API).
-    public static var isAvailable: Bool { QUICEngine.initialized }
+    public static var isAvailable: Bool { NGTCP2QUICEngine.initialized }
 
     public let configuration: Configuration
     let identityStore: TLSIdentityStore
-    let engines = Mutex<[QUICEngine]>([])
-    let acceptQueue: BoundedAsyncQueue<QUICConnection>
+    let engines = Mutex<[NGTCP2QUICEngine]>([])
+    let acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>
     let closed = Mutex(false)
 
     public convenience init(configuration: Configuration = Configuration(), identity: TLSIdentity) throws {
@@ -59,8 +67,15 @@ public final class QUICListener: Sendable {
 
     /// Engine threads to run: ``QUICConfiguration/engineThreads``, 0 meaning one per processor.
     var engineCount: Int {
+        #if os(Linux)
         let requested = configuration.quic.engineThreads
         return requested > 0 ? requested : min(255, max(1, Int(sysconf(Int32(_SC_NPROCESSORS_ONLN)))))
+        #else
+        // Darwin's SO_REUSEPORT does not spread UDP datagrams across sockets (the newest socket
+        // gets them all), so extra engines would sit idle: one engine until macOS has its own
+        // way to share the port (#0186).
+        return 1
+        #endif
     }
 
     /// Binds the UDP socket and starts the engine; returns the bound port.
@@ -68,11 +83,11 @@ public final class QUICListener: Sendable {
         if let running = engines.withLock({ $0.first }) { return running.port }
         if closed.withLock({ $0 }) { throw TransportError.closed }
         let count = engineCount
-        var made: [QUICEngine] = []
+        var made: [NGTCP2QUICEngine] = []
         do {
             for shard in 0..<count {
                 // The first engine binds the configured port (0: a free one); the rest join it.
-                made.append(try QUICEngine(configuration: configuration.quic, host: configuration.host,
+                made.append(try NGTCP2QUICEngine(configuration: configuration.quic, host: configuration.host,
                                            port: made.first?.port ?? configuration.port, identityStore: identityStore,
                                            acceptQueue: acceptQueue, pendingConnectionLimit: configuration.pendingConnectionLimit,
                                            closeApplicationError: configuration.closeApplicationError,
@@ -97,21 +112,21 @@ public final class QUICListener: Sendable {
     public var connections: Connections { Connections(queue: engines.withLock { $0.isEmpty ? nil : acceptQueue }) }
 
     public struct Connections: AsyncSequence, Sendable {
-        public typealias Element = QUICConnection
+        public typealias Element = NGTCP2QUICConnection
         public typealias Failure = any Error
-        let queue: BoundedAsyncQueue<QUICConnection>?
+        let queue: BoundedAsyncQueue<NGTCP2QUICConnection>?
 
         public func makeAsyncIterator() -> Iterator { Iterator(queue: queue) }
 
         public struct Iterator: AsyncIteratorProtocol {
-            let queue: BoundedAsyncQueue<QUICConnection>?
-            public mutating func next() async throws -> QUICConnection? {
+            let queue: BoundedAsyncQueue<NGTCP2QUICConnection>?
+            public mutating func next() async throws -> NGTCP2QUICConnection? {
                 guard let queue else { return nil }
                 let connection = await queue.next()
                 connection?.markTaken()
                 return connection
             }
-            public mutating func next(isolation actor: isolated (any Actor)?) async throws -> QUICConnection? {
+            public mutating func next(isolation actor: isolated (any Actor)?) async throws -> NGTCP2QUICConnection? {
                 guard let queue else { return nil }
                 let connection = await queue.next()
                 connection?.markTaken()
@@ -135,16 +150,24 @@ public struct QUICUnavailableError: Error, CustomStringConvertible, Sendable {
     }
 }
 
-extension QUICListener: MultiplexedTransportListener {
+extension NGTCP2QUICListener: MultiplexedTransportListener {
     public func listen() async throws -> TransportAddress {
         let port = try await start()
         return TransportAddress(host: configuration.host, port: port)
     }
 
-    public func connectionInfo(_ connection: QUICConnection) -> ConnectionInfo { connection.info }
+    public func connectionInfo(_ connection: NGTCP2QUICConnection) -> ConnectionInfo { connection.info }
 
-    public func refuse(_ connection: QUICConnection) async {
+    public func refuse(_ connection: NGTCP2QUICConnection) async {
         await connection.close(applicationError: configuration.closeApplicationError)
     }
 }
+#endif
+
+#if os(Linux) && HTTP3 && canImport(CNGTCP2) && OpenSSL
+// On Linux the ngtcp2 types are the QUIC transport, under the names the macOS Network.framework
+// ones use (#0186).
+public typealias QUICListener = NGTCP2QUICListener
+public typealias QUICConnection = NGTCP2QUICConnection
+public typealias QUICStreamTransport = NGTCP2QUICStreamTransport
 #endif

@@ -1,4 +1,4 @@
-#if os(Linux) && OpenSSL // HTTP/3 over ngtcp2 + OpenSSL 3.5 (M19 #0162); macOS HTTP/3 has its own suites
+#if os(Linux) && OpenSSL && HTTP3 // HTTP/3 over ngtcp2 + OpenSSL 3.5 (M19 #0162); macOS HTTP/3 has its own suites
 import Foundation
 import HTTPTestSupport
 import NetworkTransport

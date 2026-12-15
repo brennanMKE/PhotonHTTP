@@ -12,10 +12,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Declared on Linux whenever OpenSSL's headers are present; with OpenSSL older than 3.5 (no
-// QUIC TLS API) the functions are stubs and photon_quic_global_init fails, so the server
-// reports that HTTP/3 needs OpenSSL 3.5 instead of failing to build.
-#if defined(__linux__) && __has_include(<openssl/ssl.h>)
+// Declared on Linux whenever OpenSSL's headers are present, and on macOS when the NGTCP2 trait
+// puts Homebrew's OpenSSL on the include path (#0186); with OpenSSL older than 3.5 (no QUIC
+// TLS API) the functions are stubs and photon_quic_global_init fails, so the server reports
+// that HTTP/3 needs OpenSSL 3.5 instead of failing to build.
+#if (defined(__linux__) || defined(__APPLE__)) && __has_include(<openssl/ssl.h>)
 #define PHOTON_QUIC_AVAILABLE 1
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -48,6 +49,11 @@ ngtcp2_tstamp photon_quic_now(void);
 /// NULL on failure. Free with photon_quic_ssl_ctx_free.
 SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length);
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx);
+/// An identity SSL_CTX (certificate, key and intermediates) from PKCS#12 bytes, for
+/// photon_quic_ssl_ctx_new where the identity is not an OpenSSL one (macOS, #0186). NULL if
+/// the bytes or the password are wrong. Free with photon_quic_identity_free.
+SSL_CTX *photon_quic_identity_from_pkcs12(const uint8_t *bytes, size_t length, const char *password);
+void photon_quic_identity_free(SSL_CTX *ctx);
 
 /// A server connection for the client Initial `hd` (from ngtcp2_accept) on `path`. `app` holds
 /// the application callbacks; the crypto and rand callbacks are filled in here, and
