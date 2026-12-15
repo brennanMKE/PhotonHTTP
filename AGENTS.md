@@ -2,6 +2,10 @@
 
 The design and milestone plan is `docs/ROADMAP.md`. Read it before any implementation work. Issue workflow is `issues/Issues.md`. Performance principles are in `docs/PERFORMANCE.md`.
 
+## Top priority: no thread locking
+
+**Read `docs/PRIORITY.md` first. It is this project's top architectural requirement and outranks every feature and milestone:** no request, stream or connection waits on state that another connection can hold. Shard state per connection or per event loop; never share a lock, atomic, actor, queue or thread across connections on the request path; remove sharing rather than making it cheaper. A change that breaks it is a regression, whatever it adds.
+
 Agents in this repo run unattended for hours. **A macOS system prompt (keychain, firewall, privacy/TCC, authorization) blocks the agent until a human clicks it, which can stall hours of work.** Avoiding prompts is a hard requirement, not a nicety.
 
 ## Never trigger a system prompt
@@ -57,7 +61,7 @@ The performance principles behind these rules are in `docs/PERFORMANCE.md`; revi
 
 - Swift 6 language mode, strict concurrency, macOS 15+, **zero package dependencies**.
 - No Combine. No `DispatchQueue` except inside `NetworkTransport` (Network.framework requires a queue) and signal sources in the executable.
-- No actors on the request path. Shared mutable connection state uses `Mutex` (Synchronization) with non-suspending critical sections.
+- No actors, and no lock, atomic, queue or thread shared between connections, on the request or connection path (`docs/PRIORITY.md`). A `Mutex` is allowed only for one connection's own state, with a non-suspending critical section.
 - No unstructured `Task {}` for connection or stream work; lifetimes are task-group trees.
 - Protocol state machines are value types: `mutating func handle(_ event:) -> Action`, no I/O, no `await`, return a single action (never `[Action]`).
 - `AsyncStream` only for low-rate signals. Byte and frame flows use demand-driven `AsyncSequence`s or `BoundedAsyncQueue`. Never unbounded buffering.
