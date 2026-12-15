@@ -341,6 +341,8 @@ Older issues may still carry pre-roadmap module names (`Lifecycle`, `Connection`
 
 Work proceeds in milestone order from `docs/ROADMAP.md` §8. **Milestone order wins over issue number order**: the issue number is only a filing order. Within a milestone, pick the lowest-numbered `open` issue whose **Blocked by** issues (in its `## Relation` section) are all resolved.
 
+**M20 comes first.** Until M20 is done, work no issue outside it, including #0186 and open M19 items. Start with #0187 (it removes the timer the others build on) and #0173 (the loop executor that #0192–#0194 use); #0195 is the exit gate. #0173's `SharedMutex` commit (c3f5937) does not count as a fix: M20 removes shared locks, it does not make them cheaper.
+
 Tracks A (HTTP/3), B (HTTP/2) and C (WebSockets) are independent of each other and can run in parallel once their dependencies are met: Tracks A and B after M5 (Track A also needs a GO from the QUIC spike, #0071), Track C after M3. M6 components can be picked up any time after M4. Parallel work happens in git worktrees per `AGENTS.md`.
 
 Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` with a **Superseded by** line in their Relation block. Don't work them directly; work the superseding issue, whose acceptance tests include the legacy repro steps. The owner closes the legacy issue.
@@ -366,6 +368,7 @@ Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` 
 | M17 | Reverse proxy | #0120–#0124 | M3, M4, #0113 (and M14 for #0123) | Static site at `/` plus `/cgi-bin` proxied to a localhost app over h1/h2/h3; WebSocket passthrough; benchmark vs Apache mod_proxy and nginx |
 | M18 | Let's Encrypt certificates (Track E) | #0146–#0153, #0164, #0165 | M5, #0140; #0147 GO for #0149–#0152 | Staging certificate issued and renewed unattended by photon on the DigitalOcean droplet (#0153); certbot hook works |
 | M19 | Linux (Track F) | #0154–#0163, #0166–#0171 | M5; phases in order (HTTP/1.1 → HTTP/2 → HTTP/3); #0161 GO for #0162–#0163 | `photon` on yoyo (Raspberry Pi, aarch64) serves h1, h2 and h3 with `swift test` passing there; a NO-GO on #0161 ships h1 + h2 |
+| **M20** | **No shared locks on the request path (blocks all other work)** | #0173, #0187–#0195 | — | No lock or atomic shared between connections is taken per request or per connection on h1/h2/h3 (`scripts/check-shared-locks.sh` passes); keep-alive and close at c=16/64 on the Mac and yoyo, profiled, with no lock frames on top; throughput at or above the pre-#0169 numbers |
 | — | Per-milestone benchmarks | #0063 | #0070 | Each milestone records a `sws-bench` run; a regression over 10% blocks it |
 | — | Won't fix | #0066 (server push), #0068 (h2c Upgrade) | — | Status `wontfix` by owner decision (ROADMAP §2) |
 

@@ -218,6 +218,14 @@ Each numbered item is one issue. The legacy server was the shipped binary until 
 - **M5 TLS and protocol registry** — 5.1 identity loading + TLS listener; 5.2 ALPN + `ConnectionProtocol` registry; 5.3 cleartext + TLS listeners together. Exit: `curl -k https://localhost:8443/` and `URLSession` test.
 - **M6 Small components** (any time after M4) — AccessLog + metrics, Compression, VirtualHosts, Auth, Router. Exit each: unit tests + benchmark shows no change when unregistered.
 
+### M20: No shared locks on the request path (blocks all other work)
+
+Since M10, several changes put state shared by every connection back on the request path: the HTTP/3 connection tracker (#0104), the process-wide `SharedTimer` (#0169), and the server-wide shutdown, reload and listener locks; #0173 then measured `lockSlow` at 61–63% of on-CPU time under connection churn on Linux. That breaks the first rule taken from the BillionRowChallenge (`docs/PERFORMANCE.md` §1). M20 removes them; making the locks cheaper does not count.
+
+- **M20** #0187 shard the timer per event loop / engine; #0188 no watchdog task per HTTP/3 stream; #0189 per-connection HTTP/3 idle tracking and counters; #0190 per-shard shutdown, reload and listener state; #0173 + #0192 one loop per core as the task executor on Linux and macOS; #0191 run QUIC connections on their ngtcp2 engine thread; #0193 lock-free static file cache hits; #0194 per-shard Auth, Compression and Proxy state; #0195 lint, AGENTS rule and contention benchmarks as the exit gate. Exit: no state shared between connections taken per request or per connection; c=16/64 keep-alive and close profiles show no lock frames on top.
+
+Not fixable inside Photon: Network.framework runs every QUIC connection and stream of a process on one serial queue, and delivers TLS and QUIC I/O on its own queues, so the NW transports keep that hop and that serialization. The ngtcp2 engine (#0186, after #0191) is the multi-core HTTP/3 path on macOS; NW stays the default for compatibility.
+
 ### Track A: HTTP/3 (after M5 and passing spike)
 
 - **M7 Pure codecs** — 7.1 prefix integers + Huffman (`HeaderCompression`); 7.2 QUIC varints + HTTP/3 frame codec; 7.3 QPACK static-table encoder/decoder. Exit: RFC 7541 App. C Huffman vectors and RFC 9204 examples.
