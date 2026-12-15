@@ -12,11 +12,11 @@ connections also use.
 
 ## Why
 
-We learned it from the BillionRowChallenge ([github.com/brennanMKE/BillionRowChallenge](https://github.com/brennanMKE/BillionRowChallenge)).
-Splitting the work across 10 cores gave nothing while every row went through one shared actor:
-178% CPU, slower than one thread. Private state per core, merged once at the end, made it 270×
-faster. Replacing the actor with a lock would not have fixed it: a lock still coordinates per
-item. See its `ActorHops.md`, `Optimizations.md` and `docs/PerformanceWalkthrough.md`.
+Work spread across many cores gains nothing if every item passes through one shared thing:
+an actor, a lock, a queue or a thread. Upstream parallelism collapses to serial at that point,
+and the coordination often costs far more than the work it guards. Giving each core private
+state and merging once removes the bottleneck. Replacing an actor with a lock does not: a lock
+still coordinates per item.
 
 Photon has made the same mistake. Lock spinning measured 61–63% of on-CPU time under connection
 churn on Linux (#0173). M20 removes it.
