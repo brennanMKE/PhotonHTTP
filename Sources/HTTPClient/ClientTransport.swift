@@ -112,7 +112,7 @@ func withTimeout<T: Sendable>(
     return try await withThrowingTaskGroup(of: T?.self) { group in
         group.addTask { try await operation() }
         group.addTask {
-            try await SharedTimer.sleep(for: limit)
+            try await LoopTimer.sleep(for: limit)
             return nil
         }
         defer { group.cancelAll() }

@@ -7,9 +7,9 @@ import Musl
 #endif
 import Synchronization
 
-/// A lock for state that every core touches, where contention is normal (#0173): the shared
-/// timer and the event loop's run queue. M20 removes these uses; the shutdown signal, reload
-/// counts and listener slots are per shard now (#0190, ``PerShard``).
+/// A lock for state that every core touches, where contention is normal (#0173). Its only
+/// remaining use is the event loop's cross-thread run queue; M20 removes the rest (#0187 timers,
+/// #0190 shutdown, reload and listener state, now ``PerShard``).
 ///
 /// On Linux, Swift's `Mutex` waits for a contended lock by spinning in `wfe` on arm64; with no
 /// armed monitor each `wfe` lasts until the 100 µs timer event, so one contended acquisition

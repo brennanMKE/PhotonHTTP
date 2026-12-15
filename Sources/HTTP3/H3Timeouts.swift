@@ -211,7 +211,7 @@ final class H3StreamWatch: Sendable {
             case .wait(nil): sleep = tick
             }
             do {
-                try await SharedTimer.sleep(for: sleep)
+                try await LoopTimer.sleep(for: sleep)
             } catch {
                 return nil
             }
