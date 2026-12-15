@@ -150,7 +150,7 @@ extension AccessLogCore {
 
     /// Writes one batch, counts it and keeps its buffer for reuse.
     func write(_ batch: LogBatch, to sink: AccessLogSink) {
-        defer { recycle(batch.bytes) }
+        defer { recycle(batch.bytes, shard: batch.shard) }
         guard batch.bytes.readableBytes > 0 else { return }
         if sink.write(batch.bytes) {
             counters.linesWritten.wrappingAdd(UInt64(batch.lines), ordering: .relaxed)

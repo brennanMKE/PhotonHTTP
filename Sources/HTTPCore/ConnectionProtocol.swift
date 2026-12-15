@@ -89,39 +89,73 @@ public struct ConnectionContext: Sendable {
 /// ``trigger()`` is synchronous and never suspends, so it can be called from any context,
 /// including a `DispatchSource` signal handler. Triggering again is a no-op, and a ``wait()``
 /// that starts after the trigger returns at once (legacy #0005).
+///
+/// A signal made with ``init()`` keeps one list of waiters under one lock: for a signal that
+/// one connection's tasks share. A server-wide signal that every connection waits on, such as
+/// ``ConnectionContext/shutdown``, is made with ``init(perShard:)``: each waiter registers on
+/// its thread's shard (``ShardIndex``), so connections never wait on a lock another shard's
+/// connections take, and ``trigger()`` visits every shard once (#0190).
 public final class ShutdownSignal: Sendable {
-    private struct State {
+    struct Waiters: Sendable {
         var triggered = false
         var nextID: UInt64 = 0
         var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
     }
 
-    private let state = SharedMutex(State())
-    /// Mirrors `state.triggered` so ``isTriggered`` is one atomic load, cheap enough to check
-    /// per request. Sequentially consistent, so a connection that publishes its state and then
-    /// reads the flag cannot miss a trigger whose waiter reads that state (HTTP/1.1 drain).
+    /// The waiters of a signal made with ``init()`` (unused with shards).
+    private let single = Mutex(Waiters())
+    /// The waiters of a signal made with ``init(perShard:)``.
+    private let shards: PerShard<Waiters>?
+    /// Mirrors the waiters' `triggered` so ``isTriggered`` is one atomic load of a flag that
+    /// never changes again once set: no lock, and its cache line is only read. Sequentially
+    /// consistent, so a connection that publishes its state and then reads the flag cannot
+    /// miss a trigger whose waiter reads that state (HTTP/1.1 drain).
     private let flag = Atomic<Bool>(false)
 
-    public init() {}
+    /// A signal with one list of waiters.
+    public init() {
+        shards = nil
+    }
+
+    /// A signal that many connections wait on at once. With `perShard` true, waiters register
+    /// per shard (see the type's discussion); false is ``init()``.
+    public init(perShard: Bool) {
+        shards = perShard ? PerShard { Waiters() } : nil
+    }
 
     /// True once ``trigger()`` has been called. One atomic load, no lock.
     public var isTriggered: Bool { flag.load(ordering: .sequentiallyConsistent) }
 
     /// Triggers the signal and resumes every waiter. Idempotent.
     public func trigger() {
-        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
-            guard !state.triggered else { return [] }
-            state.triggered = true
-            flag.store(true, ordering: .sequentiallyConsistent)
-            defer { state.waiters = [:] }
-            return Array(state.waiters.values)
+        guard !flag.exchange(true, ordering: .sequentiallyConsistent) else { return }
+        if let shards {
+            var waiters: [CheckedContinuation<Void, Never>] = []
+            shards.forEach { waiters += Self.takeAll(&$0) }
+            for waiter in waiters { waiter.resume() }
+        } else {
+            for waiter in single.withLock({ Self.takeAll(&$0) }) { waiter.resume() }
         }
-        for waiter in waiters { waiter.resume() }
+    }
+
+    private static func takeAll(_ state: inout Waiters) -> [CheckedContinuation<Void, Never>] {
+        state.triggered = true
+        defer { state.waiters = [:] }
+        return Array(state.waiters.values)
     }
 
     /// Suspends until the signal triggers or the calling task is cancelled, whichever comes
     /// first. Check ``isTriggered`` afterwards to tell the two apart.
     public func wait() async {
+        if flag.load(ordering: .sequentiallyConsistent) { return }
+        if let shards {
+            await Self.wait(on: ShardIndex.current, of: shards)
+        } else {
+            await Self.wait(single)
+        }
+    }
+
+    private static func wait(_ state: borrowing Mutex<Waiters>) async {
         let id = state.withLock { state -> UInt64 in
             defer { state.nextID &+= 1 }
             return state.nextID
@@ -137,6 +171,28 @@ public final class ShutdownSignal: Sendable {
             }
         } onCancel: {
             let waiter = state.withLock { $0.waiters.removeValue(forKey: id) }
+            waiter?.resume()
+        }
+    }
+
+    /// Registers on shard `index` and removes from it on cancellation, whichever thread the
+    /// task is on by then.
+    private static func wait(on index: Int, of shards: PerShard<Waiters>) async {
+        let id = shards.with(index) { state -> UInt64 in
+            defer { state.nextID &+= 1 }
+            return state.nextID
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumeNow = shards.with(index) { state -> Bool in
+                    if state.triggered || Task.isCancelled { return true }
+                    state.waiters[id] = continuation
+                    return false
+                }
+                if resumeNow { continuation.resume() }
+            }
+        } onCancel: {
+            let waiter = shards.with(index) { $0.waiters.removeValue(forKey: id) }
             waiter?.resume()
         }
     }

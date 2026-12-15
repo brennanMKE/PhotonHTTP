@@ -1,3 +1,4 @@
+import Foundation
 import HTTPCore
 import Synchronization
 import Testing
@@ -104,6 +105,57 @@ import Testing
             try await group.waitForAll()
         }
         #expect(reloadable.liveHandlers.map(\.tag) == ["500"])
+    }
+
+    /// #0190: connection counts are per shard. Connections that open on some threads and
+    /// close on others leave per-shard counts that only add up as a sum: the old chain must
+    /// retire exactly when its last connection closes, wherever that is.
+    @Test(.timeLimit(.minutes(1)))
+    func oldChainRetiresWhenItsLastConnectionClosesOnAnotherShard() async throws {
+        let events = Events()
+        let reloadable = ReloadableHandler(Probe(tag: "a", status: .ok, events: events))
+        let handle = ServerHandle(localAddresses: [], draining: ShutdownSignal(), requestShutdown: {})
+        func onThread<R: Sendable>(_ body: @escaping @Sendable () -> R) async -> R {
+            await withCheckedContinuation { continuation in
+                Thread { continuation.resume(returning: body()) }.start()
+            }
+        }
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await reloadable.run(server: handle) }
+            try await eventually { events.all.contains("start a") }
+
+            // Six connections open on one thread, three on another.
+            var connections = await onThread { () -> [ConnectionContext] in
+                (0..<6).map { _ in
+                    var connection = ConnectionContext(info: ConnectionInfo())
+                    reloadable.connectionWillStart(&connection)
+                    return connection
+                }
+            }
+            connections += await onThread { () -> [ConnectionContext] in
+                (0..<3).map { _ in
+                    var connection = ConnectionContext(info: ConnectionInfo())
+                    reloadable.connectionWillStart(&connection)
+                    return connection
+                }
+            }
+            reloadable.replace(with: Probe(tag: "b", status: .ok, events: events))
+            try await eventually { events.all.contains("start b") }
+
+            // All but one close, each on a thread of its own (no shard saw it open).
+            let last = connections.removeLast()
+            for connection in connections {
+                await onThread { reloadable.connectionDidEnd(connection) }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(!events.all.contains("stop a"))
+            #expect(reloadable.liveHandlers.map(\.tag) == ["a", "b"])
+
+            await onThread { reloadable.connectionDidEnd(last) }
+            try await eventually { events.all.contains("stop a") }
+            #expect(reloadable.liveHandlers.map(\.tag) == ["b"])
+            group.cancelAll()
+        }
     }
 
     /// Serves `websocket` by extended CONNECT, like WebSocketUpgrade or a proxy's websocket mount.

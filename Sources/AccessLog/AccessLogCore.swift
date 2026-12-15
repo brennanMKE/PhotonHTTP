@@ -12,6 +12,9 @@ import Musl
 struct LogBatch: Sendable {
     var bytes: ByteBuffer
     var lines: Int
+    /// The shard (``ShardIndex``) that handed it over, whose spare buffers get its buffer back
+    /// once written; -1 until handed over.
+    var shard = -1
 }
 
 /// One connection's line buffer, under the connection's lock.
@@ -58,10 +61,13 @@ final class AccessLogConnection: Sendable {
     let protocolName: StaticString
     /// Where to find a recycled buffer for a new batch; `nil` for the core's shared state.
     let spares: AccessLogCore?
+    /// The shard (``ShardIndex``) the connection registered on when it opened.
+    let home: Int
 
-    init(settings: LogSettings, info: ConnectionInfo, spares: AccessLogCore?) {
+    init(settings: LogSettings, info: ConnectionInfo, spares: AccessLogCore?, home: Int = 0) {
         self.settings = settings
         self.spares = spares
+        self.home = home
         format = settings.format
         batchSize = settings.batchSize
         bufferCapacity = settings.bufferCapacity
@@ -190,18 +196,18 @@ final class AccessLogCore: Sendable {
     let timebaseDenominator: UInt64
 
     /// Lines from requests that carry no connection state (a runner driven without
-    /// ``ConnectionObservers``) and the leftovers of closed connections, coalesced into
-    /// batches. Shared, so its lock can be contended; connections normally bypass it.
+    /// ``ConnectionObservers``), coalesced into batches. Shared, so its lock can be contended;
+    /// connections never use it.
     let sharedConnection: AccessLogConnection
-    /// Open connections, so the writer can collect what idle ones have buffered.
-    let live = Mutex<[ObjectIdentifier: AccessLogConnection]>([:])
+    /// Per shard (#0190): the open connections registered there, so the writer can collect
+    /// what idle ones have buffered, and the leftovers of connections that closed there,
+    /// coalesced into batches. A connection opens and closes on its thread's shard, so it
+    /// never takes a lock that another shard's connections take.
+    let shards = PerShard { LogShard() }
 
     let counters = LogCounters()
     /// Bumped by ``AccessLog/reopen()``; the writer reopens its file when it changed.
     let reopenRequests = Atomic<UInt64>(0)
-    /// Written batches' buffers, reused by connections for their next batch so a batch costs
-    /// no `malloc`/`free` pair (the free would be on the writer's thread).
-    let spareBuffers = Mutex<[ByteBuffer]>([])
 
     init(format: AccessLogFormat, destination: AccessLogDestination?, metrics: AccessLogMetrics?,
          options: AccessLogOptions) {
@@ -295,6 +301,8 @@ final class AccessLogCore: Sendable {
 
     /// Hands a batch to the writer, or drops and counts it if the queue is full. Never waits.
     func submit(_ batch: LogBatch) {
+        var batch = batch
+        if batch.shard < 0 { batch.shard = ShardIndex.current }
         // Counted per batch, not per line: a global counter bumped by every request on every
         // core would bounce its cache line between them.
         counters.linesLogged.wrappingAdd(UInt64(batch.lines), ordering: .relaxed)
@@ -306,63 +314,123 @@ final class AccessLogCore: Sendable {
     // MARK: Connections
 
     func openConnection(_ info: ConnectionInfo) -> AccessLogConnection {
-        let connection = AccessLogConnection(settings: settings, info: info, spares: self)
-        if logs { live.withLock { $0[ObjectIdentifier(connection)] = connection } }
-        metrics?.open(connection.shard)
+        let home = ShardIndex.current
+        let connection = AccessLogConnection(settings: settings, info: info, spares: self, home: home)
+        if logs { shards.with(home) { $0.live[ObjectIdentifier(connection)] = connection } }
+        metrics?.open(connection.shard, home: home)
         return connection
     }
 
     func closeConnection(_ connection: AccessLogConnection) {
         if logs {
-            live.withLock { _ = $0.removeValue(forKey: ObjectIdentifier(connection)) }
-            // Coalesce the leftovers with other closed connections' rather than queue a tiny
-            // batch per connection.
-            if let leftover = connection.log.withLock({ $0.take() }) { appendShared(leftover) }
+            // Coalesce the leftovers with other closed connections' on this shard rather than
+            // queue a tiny batch per connection.
+            let leftover = connection.log.withLock { $0.take() }
+            let home = connection.home
+            let closedAt = leftover == nil ? 0 : MonotonicInstant.now().ticks
+            let full = shards.with(home) { shard -> LogBatch? in
+                _ = shard.live.removeValue(forKey: ObjectIdentifier(connection))
+                guard let leftover else { return nil }
+                return shard.appendLeftover(leftover, closedAt: closedAt, batchSize: options.batchSize)
+            }
+            if var full {
+                full.shard = home
+                submit(full)
+            }
         }
-        metrics?.close(connection.shard)
+        metrics?.close(connection.shard, home: connection.home)
     }
 
-    func appendShared(_ batch: LogBatch) {
-        let full = sharedConnection.log.withLock { state -> LogBatch? in
-            state.bytes.append(batch.bytes)
-            state.lines &+= batch.lines
-            return state.bytes.readableBytes >= options.batchSize ? state.take() : nil
-        }
-        if let full { submit(full) }
-    }
+    /// Spare buffers kept per shard after a burst (about 140 KiB at the default batch size).
+    static let maximumSpareBuffersPerShard = 8
 
-    /// Spare buffers kept after a burst (about 0.6 MiB at the default batch size).
-    static let maximumSpareBuffers = 64
-
-    /// Keeps a written buffer for a connection's next batch.
-    func recycle(_ buffer: ByteBuffer) {
+    /// Keeps a written buffer for the next batch of a connection on the shard that handed the
+    /// batch over (the writer's own shard when `shard` is -1).
+    func recycle(_ buffer: ByteBuffer, shard: Int) {
         var buffer = buffer
         guard buffer.capacity >= settings.bufferCapacity else { return }
         buffer.clear(keepingCapacity: true)
-        spareBuffers.withLock { spares in
-            if spares.count < Self.maximumSpareBuffers { spares.append(buffer) }
+        shards.with(shard >= 0 ? shard : ShardIndex.current) { shard in
+            if shard.spares.count < Self.maximumSpareBuffersPerShard { shard.spares.append(buffer) }
         }
     }
 
-    /// A cleared buffer for a new batch: a recycled one when there is one.
+    /// A cleared buffer for a new batch from the calling thread's shard, when it has one.
     func spareBuffer() -> ByteBuffer? {
-        spareBuffers.withLock { $0.popLast() }
+        shards.withCurrent { $0.spares.popLast() }
     }
 
-    /// Hands every buffered line to the writer: the open connections' and the shared buffer.
+    /// Hands every buffered line to the writer: the open connections', the shards' leftovers
+    /// and the shared buffer.
     func collect() {
         for batch in takeAll() { submit(batch) }
     }
 
-    /// Takes every buffered line (open connections, then the shared buffer).
+    /// Takes every buffered line (open connections, the shards' leftovers in the order their
+    /// connections closed, then the shared buffer), one shard at a time.
     func takeAll() -> [LogBatch] {
-        let connections = live.withLock { Array($0.values) }
         var batches: [LogBatch] = []
+        var connections: [AccessLogConnection] = []
+        var leftovers: [LogShard.Leftover] = []
+        shards.forEach { shard in
+            connections.append(contentsOf: shard.live.values)
+            leftovers += shard.takeLeftovers()
+        }
         for connection in connections {
             if let batch = connection.log.withLock({ $0.take() }) { batches.append(batch) }
         }
+        leftovers.sort { $0.closedAt < $1.closedAt }
+        if let batch = LogShard.coalesce(leftovers) { batches.append(batch) }
         if let batch = sharedConnection.log.withLock({ $0.take() }) { batches.append(batch) }
         return batches
+    }
+}
+
+/// One shard of an ``AccessLogCore`` (#0190).
+struct LogShard: Sendable {
+    /// Connections open on this shard.
+    var live: [ObjectIdentifier: AccessLogConnection] = [:]
+    /// Lines left by connections that closed on this shard, with when each closed, in order.
+    var leftovers: [Leftover] = []
+    var leftoverBytes = 0
+    /// Written batches' buffers, reused by this shard's connections for their next batch so
+    /// a batch costs no `malloc`/`free` pair (the free would be on the writer's thread).
+    var spares: [ByteBuffer] = []
+
+    struct Leftover: Sendable {
+        var closedAt: UInt64
+        var batch: LogBatch
+    }
+
+    /// Adds a closed connection's lines; returns this shard's leftovers as one batch once
+    /// they fill one.
+    mutating func appendLeftover(_ batch: LogBatch, closedAt: UInt64, batchSize: Int) -> LogBatch? {
+        leftovers.append(Leftover(closedAt: closedAt, batch: batch))
+        leftoverBytes += batch.bytes.readableBytes
+        guard leftoverBytes >= batchSize else { return nil }
+        return Self.coalesce(takeLeftovers())
+    }
+
+    /// Takes the leftovers, keeping the list's capacity.
+    mutating func takeLeftovers() -> [Leftover] {
+        guard !leftovers.isEmpty else { return [] }
+        let taken = leftovers
+        leftovers.removeAll(keepingCapacity: true)
+        leftoverBytes = 0
+        return taken
+    }
+
+    /// One batch of `leftovers`, in their order.
+    static func coalesce(_ leftovers: [Leftover]) -> LogBatch? {
+        guard !leftovers.isEmpty else { return nil }
+        if leftovers.count == 1 { return leftovers[0].batch }
+        var bytes = ByteBuffer(capacity: leftovers.reduce(0) { $0 + $1.batch.bytes.readableBytes })
+        var lines = 0
+        for leftover in leftovers {
+            bytes.append(leftover.batch.bytes)
+            lines &+= leftover.batch.lines
+        }
+        return LogBatch(bytes: bytes, lines: lines)
     }
 }
 

@@ -113,28 +113,54 @@ public final class AccessLogMetrics: Sendable {
             }
             latency.sumNanoseconds &+= shard.load(MetricShard.latencySumSlot)
         }
+
+        /// Adds another snapshot's request and connection counts (not ``log``).
+        mutating func add(_ other: borrowing Snapshot) {
+            for index in 0..<5 {
+                responsesByStatusClass[index] &+= other.responsesByStatusClass[index]
+            }
+            requestBodyBytes &+= other.requestBodyBytes
+            responseBodyBytes &+= other.responseBodyBytes
+            for index in 0..<LatencyHistogram.bucketCount {
+                latency.counts[index] &+= other.latency.counts[index]
+            }
+            latency.sumNanoseconds &+= other.latency.sumNanoseconds
+            connectionsOpened &+= other.connectionsOpened
+            connectionsClosed &+= other.connectionsClosed
+        }
     }
 
+    /// What is registered once, when an access log attaches.
     struct State {
-        /// Closed connections' shards, merged.
-        var total = Snapshot()
-        /// Open connections' shards.
-        var live: [ObjectIdentifier: MetricShard] = [:]
+        /// Shards that stay live: counts recorded outside any connection.
+        var attached: [MetricShard] = []
         /// Access logs whose writer statistics are reported here.
         var logs: [ObjectIdentifier: LogCounters] = [:]
     }
 
+    /// One shard's connections (#0190): a connection registers on its thread's shard when it
+    /// opens and is folded into that shard's total when it closes, so opening and closing
+    /// never take a lock that another shard's connections take. A scrape sums the shards.
+    struct ConnectionShard: Sendable {
+        /// Closed connections' counters, merged.
+        var total = Snapshot()
+        /// Open connections' counters.
+        var live: [ObjectIdentifier: MetricShard] = [:]
+    }
+
     let state = Mutex(State())
+    let connections = PerShard { ConnectionShard() }
 
     public init() {}
 
     /// The totals so far: closed connections plus the current counts of open ones.
     public func snapshot() -> Snapshot {
-        let (snapshot, logs) = state.withLock { state -> (Snapshot, [LogCounters]) in
-            var snapshot = state.total
-            for shard in state.live.values { snapshot.merge(shard) }
-            return (snapshot, Array(state.logs.values))
+        let (attached, logs) = state.withLock { state in (state.attached, Array(state.logs.values)) }
+        var snapshot = connections.reduce(Snapshot()) { snapshot, shard in
+            snapshot.add(shard.total)
+            for live in shard.live.values { snapshot.merge(live) }
         }
+        for shard in attached { snapshot.merge(shard) }
         var result = snapshot
         for log in logs {
             let statistics = log.statistics
@@ -149,27 +175,29 @@ public final class AccessLogMetrics: Sendable {
 
     // MARK: Shards
 
-    /// A connection opened: count it and start reading its shard on scrapes.
-    func open(_ shard: MetricShard) {
-        state.withLock { state in
-            state.total.connectionsOpened &+= 1
-            state.live[ObjectIdentifier(shard)] = shard
+    /// A connection opened on shard `home` (``ShardIndex``): count it and start reading its
+    /// counters on scrapes.
+    func open(_ shard: MetricShard, home: Int) {
+        connections.with(home) { connections in
+            connections.total.connectionsOpened &+= 1
+            connections.live[ObjectIdentifier(shard)] = shard
         }
     }
 
-    /// A connection closed: fold its shard into the total.
-    func close(_ shard: MetricShard) {
-        state.withLock { state in
-            guard state.live.removeValue(forKey: ObjectIdentifier(shard)) != nil else { return }
-            state.total.merge(shard)
-            state.total.connectionsClosed &+= 1
+    /// A connection that opened on shard `home` closed: fold its counters into that shard's
+    /// total.
+    func close(_ shard: MetricShard, home: Int) {
+        connections.with(home) { connections in
+            guard connections.live.removeValue(forKey: ObjectIdentifier(shard)) != nil else { return }
+            connections.total.merge(shard)
+            connections.total.connectionsClosed &+= 1
         }
     }
 
     /// Counts recorded outside any connection (a runner driven without connection observers)
     /// are merged on every scrape from this shard, which stays live.
     func attachShared(_ shard: MetricShard) {
-        state.withLock { $0.live[ObjectIdentifier(shard)] = shard }
+        state.withLock { $0.attached.append(shard) }
     }
 
     func attach(_ log: LogCounters) {

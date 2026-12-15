@@ -161,24 +161,36 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
         }
     }
 
+    /// Taken by reloads, by ``run(server:)``, and by a connection of an old generation when
+    /// it closes; never by a connection of the current generation.
     @usableFromInline
     struct State {
         /// Live generations, oldest first; the last is current.
         @usableFromInline var generations: [Generation]
-        /// Open connections per live generation number.
-        var connections: [UInt64: Int] = [:]
         /// Generations not yet started by ``run(server:)``.
         var pending: [Generation] = []
         var waiter: CheckedContinuation<Void, Never>?
     }
 
-    let state: SharedMutex<State>
+    /// One shard's view (#0190): the generation its new connections open on, and the
+    /// connections opened minus closed on this shard per generation number. A connection
+    /// opens and closes on its own thread's shard, so it never takes a lock that another
+    /// shard's connections take. A connection can close on another shard than it opened on,
+    /// so a shard's count can be negative; only the sum over the shards means anything.
+    struct Shard: Sendable {
+        var current: Generation
+        var connections: [UInt64: Int] = [:]
+    }
+
+    let state: Mutex<State>
+    let shards: PerShard<Shard>
     @usableFromInline let currentGeneration: ReloadCurrentGeneration
 
     /// Serves `handler` until the first ``replace(with:)``.
     public init(_ handler: Handler) {
         let first = Generation(number: 0, handler: handler)
-        state = SharedMutex(State(generations: [first], pending: [first]))
+        state = Mutex(State(generations: [first], pending: [first]))
+        shards = PerShard { Shard(current: first) }
         currentGeneration = ReloadCurrentGeneration(first)
     }
 
@@ -199,21 +211,28 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
             state.pending.append(next)
             previous.link(next)
             currentGeneration.store(next)
+            // Every shard opens new connections on `next` before the sums below, so a
+            // connection that opened on `previous` is in them.
+            shards.forEach { $0.current = next }
             let waiter = state.waiter
             state.waiter = nil
-            return (waiter, Self.retireIdle(&state))
+            return (waiter, retireIdle(&state))
         }
         for generation in retired { generation.retired.trigger() }
         waiter?.resume()
     }
 
-    /// Removes the oldest generations that are not current and have no open connections.
-    static func retireIdle(_ state: inout State) -> [Generation] {
+    /// Removes the oldest generations that are not current and have no open connections,
+    /// summing each one's counts over the shards (O(shards), at a reload or when a connection
+    /// of an old generation closes).
+    func retireIdle(_ state: inout State) -> [Generation] {
         var retired: [Generation] = []
-        while state.generations.count > 1, state.connections[state.generations[0].number, default: 0] == 0 {
-            let generation = state.generations.removeFirst()
-            state.connections[generation.number] = nil
-            retired.append(generation)
+        while state.generations.count > 1 {
+            let number = state.generations[0].number
+            let open = shards.reduce(0) { sum, shard in sum += shard.connections[number, default: 0] }
+            guard open == 0 else { break }
+            shards.forEach { _ = $0.connections.removeValue(forKey: number) }
+            retired.append(state.generations.removeFirst())
         }
         return retired
     }
@@ -240,10 +259,9 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
     // MARK: ConnectionObserver
 
     public func connectionWillStart(_ connection: inout ConnectionContext) {
-        let generation = state.withLock { state -> Generation in
-            let generation = state.generations.last!
-            state.connections[generation.number, default: 0] += 1
-            return generation
+        let generation = shards.withCurrent { shard -> Generation in
+            shard.connections[shard.current.number, default: 0] += 1
+            return shard.current
         }
         connection.requestContext[ReloadGenerationKey.self] = generation
         // The connection's runner styles and records its own responses with this chain's
@@ -258,10 +276,14 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
         guard let link = connection.requestContext[ReloadGenerationKey.self] else { return }
         let generation = unsafeDowncast(link, to: Generation.self)
         generation.observers.connectionDidEnd(connection)
-        let retired = state.withLock { state -> [Generation] in
-            state.connections[generation.number, default: 1] -= 1
-            return Self.retireIdle(&state)
+        let superseded = shards.withCurrent { shard -> Bool in
+            shard.connections[generation.number, default: 0] -= 1
+            return shard.current !== generation
         }
+        // Still current on this shard: a reload has not reached it, and when it does it sums
+        // this close. Otherwise this may have been the old generation's last connection.
+        guard superseded else { return }
+        let retired = state.withLock { retireIdle(&$0) }
         for generation in retired { generation.retired.trigger() }
     }
 
