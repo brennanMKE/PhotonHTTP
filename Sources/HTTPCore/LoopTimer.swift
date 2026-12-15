@@ -19,7 +19,7 @@ import Musl
 ///   That lock is shared only by the tasks that hash to the same shard (O(shards), not one
 ///   process-wide lock); the thread exits when its shard has been empty for a second.
 ///
-/// Like ``SharedTimer`` before it (#0169), a cancelled sleep resumes at once and its entry is
+/// Like `SharedTimer` before it (#0169), a cancelled sleep resumes at once and its entry is
 /// removed, so a closed connection holds no timer memory. Deadlines fire at most one tick
 /// (``granularity``) late, so nearby deadlines coalesce into one wake.
 public enum LoopTimer {
