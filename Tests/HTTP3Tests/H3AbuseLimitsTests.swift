@@ -239,7 +239,9 @@ struct H3AbuseLimitsTests {
 
     @Test func tooManyIdleConnectionsShutDownTheLongestIdle() async throws {
         let configuration = Self.configuration(H3AbuseLimits(maxIdleConnections: 2))
-        let http3 = HTTP3(configuration: configuration)
+        // An exact limit: every open re-reads the other shards (#0207; the server's default
+        // re-reads them at most every 50 ms per shard).
+        let http3 = HTTP3(configuration: configuration, tracker: H3ConnectionTracker(idleCheckInterval: 0))
         let shutdown = ShutdownSignal()
         let pairs = (0..<3).map { _ in InMemoryMultiplexedTransport.makePair() }
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -272,7 +274,9 @@ struct H3AbuseLimitsTests {
     /// connection idle longest, counting from its last request, not from when it opened.
     @Test func idleEvictionCountsFromTheLastRequest() async throws {
         let configuration = Self.configuration(H3AbuseLimits(maxIdleConnections: 2))
-        let http3 = HTTP3(configuration: configuration)
+        // An exact limit: every open re-reads the other shards (#0207; the server's default
+        // re-reads them at most every 50 ms per shard).
+        let http3 = HTTP3(configuration: configuration, tracker: H3ConnectionTracker(idleCheckInterval: 0))
         let shutdown = ShutdownSignal()
         let pairs = (0..<3).map { _ in InMemoryMultiplexedTransport.makePair() }
         try await withThrowingTaskGroup(of: Void.self) { group in

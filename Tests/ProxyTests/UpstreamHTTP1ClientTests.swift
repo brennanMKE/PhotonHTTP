@@ -165,19 +165,22 @@ func collect(_ body: UpstreamResponseBody) async throws -> String {
     }
 
     @Test(.timeLimit(.minutes(1))) func getContentLengthAndKeepAlive() async throws {
-        let upstream = try await TinyUpstream()
-        let client = UpstreamHTTP1Client()
-        let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: upstream.port))
-        let r1 = try await client.send(request(.get, "/cl", port: upstream.port), body: .empty, to: target)
-        #expect(r1.status.code == 200)
-        #expect(r1.body.knownLength == 5)
-        #expect(try await collect(r1.body) == "hello")
-        let r2 = try await client.send(request(.get, "/cl", port: upstream.port), body: .empty, to: target)
-        #expect(try await collect(r2.body) == "hello")
-        #expect(client.connectionsOpened == 1)
-        #expect(client.idleCount(for: target.address) == 1)
-        await client.shutdown()
-        await upstream.stop()
+        // One thread: pooled connections are reused per thread (#0207).
+        try await ProxyTestThread.run {
+            let upstream = try await TinyUpstream()
+            let client = UpstreamHTTP1Client()
+            let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: upstream.port))
+            let r1 = try await client.send(request(.get, "/cl", port: upstream.port), body: .empty, to: target)
+            #expect(r1.status.code == 200)
+            #expect(r1.body.knownLength == 5)
+            #expect(try await collect(r1.body) == "hello")
+            let r2 = try await client.send(request(.get, "/cl", port: upstream.port), body: .empty, to: target)
+            #expect(try await collect(r2.body) == "hello")
+            #expect(client.connectionsOpened == 1)
+            #expect(client.idleCount(for: target.address) == 1)
+            await client.shutdown()
+            await upstream.stop()
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func chunkedResponse() async throws {

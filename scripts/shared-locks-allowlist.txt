@@ -28,12 +28,14 @@ Sources/AccessLog/AccessLogMetrics.swift|AccessLogMetrics.state  startup-reload-
 Sources/AccessLog/AccessLogMetrics.swift|MetricShard.slots  per connection: each AccessLogConnection owns one; relaxed adds by its own requests, read by scrapes and the close merge.
 
 # --- Auth
+Sources/Auth/FailureLimiter.swift|FailureLimiter.buckets  off request path: per request one relaxed load (retryAfter) of a word written only by a failed attempt's compare-and-swap; no lock (#0207).
 Sources/Auth/CredentialStore.swift|CredentialStore.VerifiedCache.words  blocking-pool miss path: requests only load (seqlock read, no write to the line); stores only after a PBKDF2 miss (#0194).
 
-# --- Compression: see findings (EncoderPool.idle)
+# --- Compression: EncoderPool keeps one unlocked row per ThreadIndex (#0207); no lock left.
 
 # --- ConfigFile
 Sources/ConfigFile/ConfigReloader.swift|ConfigReloader.baseline  startup-reload-shutdown: the reload and file-watch task only.
+Sources/ConfigFile/ReloadableHandler.swift|ReloadableHandler.state  startup-reload-shutdown: reloads, run(server:), closes of an old generation's connections after a reload, and current/liveHandlers (tests, SIGHUP log reopen); connection starts read their shard's generation (#0207).
 Sources/ConfigFile/ConfigReloader.swift|ConfigReloader.plan  startup-reload-shutdown: adopted at reload, read by the watcher.
 Sources/ConfigFile/ReloadableHandler.swift|ReloadCurrentGeneration.current  startup-reload-shutdown: stored at reload; loaded only for contexts without a generation key (none in Photon).
 Sources/ConfigFile/ReloadableHandler.swift|ReloadCurrentGeneration.unretained  startup-reload-shutdown: written only at reload; per request one acquiring load of a line nobody writes.
@@ -54,6 +56,7 @@ Sources/HTTP2/HTTP2StreamTask.swift|HTTP2StreamTask.state  per stream: one per s
 Sources/HTTP2/HTTP2TunnelTransport.swift|HTTP2TunnelTransport.state  per stream: one per extended-CONNECT tunnel stream.
 
 # --- HTTP3
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.closed  per connection: set once when the connection ends on another thread than its shard's; read by its shard's compaction, sweeps and statistics.
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.bodyChannels  per connection: the connection's own record; others only read it for statistics.
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.deadlineSleeps  per connection: its own deadline checker adds; statistics read.
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.dynamicInserts  per connection: summed into the shard only at close; statistics read.
@@ -63,6 +66,9 @@ Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.handlers  per connection: w
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.idleSince  per connection: written by its own connection; read by a sweep at most once per 50 ms.
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.requestStreams  per connection: written only by its own streams.
 Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.timeoutTasks  per connection: written only by its own deadline checker.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.closed  per shard: one per ThreadIndex, added to only by its own thread when a connection ends there; summed by statistics and the idle check (once per 50 ms per shard) (#0207).
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.opened  per shard: one per ThreadIndex, added to only by its own thread when a connection opens there; summed as Shard.closed (#0207).
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.state  per shard: one per ThreadIndex (the engine or loop that owns the connection, or the NW thread); taken per open and same-thread close only by its own thread, and by sweeps (at most once per 50 ms per shard while over the idle limit) and statistics, one shard at a time (#0207).
 Sources/HTTP3/H3AbuseLimits.swift|H3SendBudget.state  per connection: one per driver (when maxConnectionSendBuffer is set); only its streams take it.
 Sources/HTTP3/H3Priorities.swift|H3Priorities.state  per connection: built in the driver's init.
 Sources/HTTP3/H3Priorities.swift|H3StreamPriority.packed  per stream: one cell per request stream.
@@ -83,7 +89,7 @@ Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.busy  per con
 Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.state  per connection: one client connection's reuse flags.
 
 # --- HTTPCore
-Sources/HTTPCore/BlockingPool.swift|BlockingPool.mutex  blocking-pool miss path: the approved exception of #0205 (cache misses, handler blocking{}); see the findings file for large-file reads.
+Sources/HTTPCore/BlockingPool.swift|BlockingPool.mutex  blocking-pool miss path: the approved exception of #0205 (cache misses, handler blocking{}, large-file pieces not in the page cache: RWF_NOWAIT on Linux, a per-thread record of recent pool reads on Apple platforms, #0207).
 Sources/HTTPCore/BlockingPool.swift|BlockingPool.sharedRequest  startup-reload-shutdown: one-time configuration of the shared pool.
 Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log. The ngtcp2 QUIC listener's listener-wide accept queue is used only by a `connections` consumer; the server accepts on each engine instead (#0209).
 Sources/HTTPCore/HandoffRing.swift|HandoffProducer.nextSlot  startup-reload-shutdown: taken once per BlockingPool thread as the pool starts (#0209).
@@ -96,6 +102,7 @@ Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.flag  startup-reload-sh
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.single  per connection: server-wide signals use init(perShard:); single-list signals belong to one connection or stream.
 Sources/HTTPCore/LoopTimer.swift|TimerNode.state  per connection: one node per sleep; its task, its canceller and its wheel's owner.
 Sources/HTTPCore/Shards.swift|PerShard.Slot.lock  per shard: its own thread takes it; merges and resets take each in turn, rarely.
+Sources/HTTPCore/ThreadIndex.swift|ThreadIndex.allocator  off request path: taken once per non-worker thread at its first per-thread lookup and at thread exit (#0207; was StaticFiles' ReaderThread).
 Sources/HTTPCore/Shards.swift|ShardIndex.nextFallback  off request path: taken once per non-worker thread, the first time it asks for a shard.
 
 # --- HTTPServer
@@ -152,11 +159,11 @@ Sources/Photon/Restart.swift|RunningState.value  startup-reload-shutdown: snapsh
 Sources/Proxy/ReverseProxy+Upgrade.swift|UpstreamTunnel.Activity.halfClosedAt  per stream: one Activity per tunnel.
 Sources/Proxy/ReverseProxy+Upgrade.swift|UpstreamTunnel.Activity.last  per stream: one Activity per tunnel; its pumps and watchdog.
 Sources/Proxy/UpstreamBalancer.swift|UpstreamBalancer.health  off request path: per request only relaxed loads of lines written on failure or a health flip.
+Sources/Proxy/UpstreamPool.swift|UpstreamPools.Row.state  per loop: one row per ThreadIndex (event loop, NW queue thread or other), taken at checkout and checkin only by its own thread, and by the idle sweep (once a second or less) (#0207).
 Sources/Proxy/UpstreamHTTP1Client.swift|BodyReader.busy  per stream: one BodyReader per proxied response body.
 
 # --- StaticFiles
-Sources/StaticFiles/FileCache.swift|FileCache.Shard.state  blocking-pool miss path: hits use the per-thread front table (#0193); the path-hash shard lock is taken on a miss, an eviction, or once per interval per thread. Uncached 404s take it per request (follow-up).
-Sources/StaticFiles/ReaderThread.swift|ReaderThread.allocator  off request path: taken once per non-worker thread at its first lookup and at thread exit.
+Sources/StaticFiles/FileCache.swift|FileCache.Shard.state  blocking-pool miss path: hits use the per-thread front table (#0193); the path-hash shard lock is taken on a miss, an eviction, or once per interval per thread. A 404 is remembered as a negative entry in the requesting thread's front table for one interval (#0207), so repeated 404s take no lock.
 
 # --- WebSockets
 Sources/WebSockets/WebSocket.swift|WebSocket.handlerError  per stream: one per WebSocket session, set once on a handler error.
