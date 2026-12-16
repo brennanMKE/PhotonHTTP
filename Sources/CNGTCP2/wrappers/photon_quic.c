@@ -190,6 +190,7 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = photon_quic_now();
+    if (params->ack_threshold > 0) settings.ack_thresh = (size_t)params->ack_threshold;
 
     ngtcp2_transport_params tp;
     ngtcp2_transport_params_default(&tp);
