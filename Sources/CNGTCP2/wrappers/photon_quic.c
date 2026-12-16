@@ -476,6 +476,12 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
     tp.max_idle_timeout = params->idle_timeout_ns;
     tp.original_dcid = hd->dcid;
     tp.original_dcid_present = 1;
+    // #0229: room for the client's connection IDs beyond RFC 9000's default 2. After a
+    // migration ngtcp2 keeps the old path's ID while it checks that path (up to about 3 s);
+    // with only 2 the client's next migration in that time found no unused ID and its
+    // PATH_CHALLENGE went unanswered. Costs the server nothing per connection (the IDs are the
+    // client's; the server's own routes depend on the client's limit).
+    tp.active_connection_id_limit = 4;
 
     ngtcp2_cid scid;
     scid.datalen = 18;
