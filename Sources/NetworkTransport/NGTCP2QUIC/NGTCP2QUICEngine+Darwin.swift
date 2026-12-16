@@ -79,7 +79,9 @@ extension NGTCP2QUICEngine {
             } else if ready == fd {
                 receiveDatagrams()
             } else if let socket = sockets[ready] {
-                receive(on: socket)
+                // The bytes the kernel holds for the socket (#0223): reading stops once they
+                // are read, without the recvfrom that only returns EAGAIN.
+                receive(on: socket, available: kqEvents[index].data)
             }
         }
         return count
@@ -90,7 +92,14 @@ extension NGTCP2QUICEngine {
     /// A datagram may come from another client: between the socket's `bind` and `connect` it
     /// was the newest socket on the port, so the kernel gave it every sender's datagrams. Those
     /// keep their real source address (and may be forwarded to another engine).
-    private func receive(on socket: QUICPathSocket) {
+    ///
+    /// `available` is the payload bytes `kevent` reported queued (EVFILT_READ's `data`): once
+    /// that many are read the socket is left, instead of reading until `EAGAIN`, one syscall
+    /// per wake-up for nothing (#0223). A datagram that arrived since is still reported by the
+    /// next `kevent` (level-triggered). 0 or less (unknown, or an error to report) reads until
+    /// `EAGAIN`.
+    private func receive(on socket: QUICPathSocket, available: Int = 0) {
+        var remaining = available > 0 ? available : Int.max
         var peer = socket.remote
         var local = socket.local
         let peerLength = Self.length(of: peer)
@@ -104,6 +113,7 @@ extension NGTCP2QUICEngine {
                 // it are still there (#0219).
                 continue
             }
+            remaining -= count
             let packet = UnsafeRawBufferPointer(rebasing: receiveBuffer[0..<count])
             if var (other, otherLength) = source {
                 // Never treated as this path's: routed (or forwarded) by its own address and ID.
@@ -114,7 +124,7 @@ extension NGTCP2QUICEngine {
                 dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength,
                          ownPath: !socket.isFree)
             }
-            if socket.isClosed { return }
+            if socket.isClosed || remaining <= 0 { return }
         }
     }
 
@@ -411,8 +421,10 @@ struct QUICPathRouter {
     /// before it spreads further (#0222): 64 connections opened at once get 4 engines (sws-bench
     /// h3load keep-alive: 132k req/s at 29–36 µs per request, against 128k at 46 µs over all 12
     /// engines at 4 each). A bigger burst still reaches every engine (16 each).
-    static let burstEngines = 4
-    static let burstPerEngine = 16
+    /// ``QUICConfiguration/burstEngines`` changes the 4 (#0223): each then takes up to
+    /// 64 / `burstEngines` (at least 16), so 64 still fit before the burst spreads further.
+    let burstEngines: Int
+    let burstPerEngine: Int
     static let burstWindow: UInt64 = 1_000_000
     /// How long an engine that reported busy takes no new paths: two of its busy-share windows
     /// (``LoopLoad/window``). Still busy after, it reports again on the next path it gets.
@@ -422,9 +434,11 @@ struct QUICPathRouter {
     static let lifetime: UInt64 = 10_000_000_000
     static let minimumPrune = 1024
 
-    init(engineCount: Int) {
-        precondition(engineCount > 0)
+    init(engineCount: Int, burstEngines: Int = 4) {
+        precondition(engineCount > 0 && burstEngines > 0)
         self.engineCount = engineCount
+        self.burstEngines = burstEngines
+        burstPerEngine = max(16, 64 / burstEngines)
         heldUntil = Array(repeating: 0, count: engineCount)
         inWindow = Array(repeating: 0, count: engineCount)
         heldAtBurst = heldUntil
@@ -468,7 +482,7 @@ struct QUICPathRouter {
             for engine in 0..<engineCount { inWindow[engine] = 0 }
         }
         let steady = max(Self.burstLimit, Int(rate >> 7))
-        let room = max(steady, min((windowCount + Self.burstEngines) / Self.burstEngines, Self.burstPerEngine))
+        let room = max(steady, min((windowCount + burstEngines) / burstEngines, burstPerEngine))
         // In a burst, engines its own handshakes made busy keep taking their share (#0222):
         // only an engine held when the burst began is skipped.
         if windowCount == steady && !burstGoesOn { heldAtBurst = heldUntil }

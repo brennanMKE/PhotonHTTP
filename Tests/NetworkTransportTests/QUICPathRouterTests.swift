@@ -61,6 +61,8 @@ import Testing
     /// engines, and every engine once it is big enough.
     @Test func aBigBurstTakesFewEngines() {
         let engines = 12
+        let perEngine = QUICPathRouter(engineCount: engines).burstPerEngine
+        #expect(perEngine == 16)
         func spread(_ paths: Int, from base: UInt16) -> [Int: Int] {
             var router = QUICPathRouter(engineCount: engines)
             var counts: [Int: Int] = [:]
@@ -73,10 +75,27 @@ import Testing
         #expect(sixteen == [0: 4, 1: 4, 2: 4, 3: 4])
         let sixtyFour = spread(64, from: 2000)
         #expect(sixtyFour.keys.sorted() == [0, 1, 2, 3], "\(sixtyFour)")
-        #expect(sixtyFour.values.allSatisfy { $0 == QUICPathRouter.burstPerEngine }, "\(sixtyFour)")
+        #expect(sixtyFour.values.allSatisfy { $0 == perEngine }, "\(sixtyFour)")
         let twoHundred = spread(200, from: 3000)
         #expect(twoHundred.count == engines, "\(twoHundred)")
-        #expect(twoHundred.values.allSatisfy { $0 >= QUICPathRouter.burstPerEngine }, "\(twoHundred)")
+        #expect(twoHundred.values.allSatisfy { $0 >= perEngine }, "\(twoHundred)")
+    }
+
+    /// ``QUICConfiguration/burstEngines`` (#0223): with 2, a burst of 64 fills 2 engines (32
+    /// each) and one of 16 takes 2 engines of 8; with 1, 64 stay on the first engine.
+    @Test func burstEnginesSetsHowManyEnginesABurstFills() {
+        func spread(_ paths: Int, burstEngines: Int) -> [Int: Int] {
+            var router = QUICPathRouter(engineCount: 12, burstEngines: burstEngines)
+            var counts: [Int: Int] = [:]
+            for index in 0..<paths {
+                counts[router.owner(of: Self.path(5000 + UInt16(index)), now: 10 * Self.ms + UInt64(index) * 1_000), default: 0] += 1
+            }
+            return counts
+        }
+        #expect(spread(64, burstEngines: 2) == [0: 32, 1: 32])
+        #expect(spread(16, burstEngines: 2) == [0: 8, 1: 8])
+        #expect(spread(64, burstEngines: 1) == [0: 64])
+        #expect(spread(100, burstEngines: 2).count > 2)
     }
 
     /// A steady stream of new paths (short connections) is not a burst once the recent rate

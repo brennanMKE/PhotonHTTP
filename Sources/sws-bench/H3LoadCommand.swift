@@ -15,6 +15,9 @@ enum H3LoadCommand {
           -z, --duration S     seconds to issue requests, e.g. 10, 10s, 500ms (default 10)
           -n, --requests N     stop after N requests instead (all must complete)
           --new-connection     a new QUIC connection (handshake) for every request
+          --resume             resume TLS sessions: each thread offers the newest session
+                               ticket it received on every new connection (the first one
+                               of each thread is a full handshake)
           --grace S            time for in-flight requests with -n (default 5)
           --tls-groups LIST    TLS key-exchange groups, e.g. X25519 (default OpenSSL's:
                                X25519MLKEM768 first, as current browsers)
@@ -42,6 +45,7 @@ enum H3LoadCommand {
         if let value = try args.int("requests") { options.requests = max(1, value) }
         if let value = try args.seconds("grace") { options.grace = value }
         options.newConnection = args.flag("new-connection") ?? false
+        options.resume = args.flag("resume") ?? false
         options.tlsGroups = args.string("tls-groups")
         options.logSlow = args.flag("log-slow") ?? false
         let json = args.flag("json") ?? false
@@ -84,7 +88,8 @@ enum H3LoadCommand {
         lines.append("  statuses     \(statuses.isEmpty ? "none" : statuses)")
         let errors = r.errorDistribution.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: " ")
         lines.append("  errors       \(r.errorDistribution.values.reduce(0, +))\(errors.isEmpty ? "" : "  (\(errors))")")
-        lines.append("  connections  \(c.connectionsOpened) opened, \(c.handshakes) handshakes, \(c.inFlightAtEnd) requests in flight at the end")
+        lines.append("  connections  \(c.connectionsOpened) opened, \(c.handshakes) handshakes (\(c.resumed) resumed), \(c.inFlightAtEnd) requests in flight at the end")
+        lines.append("  datagrams    \(c.datagramsSent) sent, \(c.datagramsReceived) received")
         lines.append("  client CPU   \(String(format: "%.2f", c.cpuUserSeconds)) s user + \(String(format: "%.2f", c.cpuSystemSeconds)) s sys, "
             + "\(String(format: "%.1f", c.cpuMicrosPerRequest)) µs per request")
         return lines.joined(separator: "\n")

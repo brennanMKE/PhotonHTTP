@@ -306,6 +306,16 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packShortConnections\": \"yes\"}}") }
     }
 
+    /// #0223: `burstEngines` is 4 unless set, 1...255.
+    @Test func http3BurstEnginesKey() throws {
+        let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).burstEngines == 4)
+        let file = try parse("{\(tls), \"http3\": {\"burstEngines\": 2}}")
+        #expect(file.warnings.isEmpty)
+        #expect(file.settings.http3?.burstEngines == 2)
+        #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"burstEngines\": 0}}") }
+    }
+
     /// #0106/#0124: the QPACK dynamic table is off unless `http3` sets a capacity.
     @Test func http3QPACKDynamicTableKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#

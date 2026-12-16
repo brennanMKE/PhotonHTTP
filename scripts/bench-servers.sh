@@ -28,7 +28,11 @@
 #            connections even with --disable-keepalive; `sws-bench h3load` (SWSBENCH, an
 #            sws-bench built with --traits default,NGTCP2) opens a new connection per request
 #            for the newconn mode (and for close), full TLS 1.3 + QUIC handshake each time. With
-#            CONTENTION=1 its cases are p1 and newconn at c=16 and c=64.
+#            CONTENTION=1 its cases are p1, newconn and resume at c=16 and c=64. resume is
+#            newconn with TLS session resumption (`h3load --resume`, #0223): each client thread
+#            offers the newest session ticket it received. nginx issues tickets by default
+#            (ssl_session_tickets on, one key per SSL_CTX shared by its workers); the config
+#            says so explicitly.
 #   NGINX_SENDFILE  on (default) or off. Over HTTP/2 on Linux, nginx with sendfile on stalls
 #            about 40 ms (a delayed ACK) on every small response, so h2c is run both ways.
 #
@@ -65,7 +69,7 @@ if [ -n "$CONTENTION" ]; then
     h1) DEF_CASES="small:keepalive:16 small:keepalive:64 small:close:16 small:close:64" ;;
     *) DEF_CASES="small:p1:16 small:p1:64 small:close:16 small:close:64" ;;
   esac
-  [ "$PROTO" = h3 ] && [ "${H3CLIENT:-oha}" = sws-bench ] && DEF_CASES="small:p1:16 small:p1:64 small:newconn:16 small:newconn:64"
+  [ "$PROTO" = h3 ] && [ "${H3CLIENT:-oha}" = sws-bench ] && DEF_CASES="small:p1:16 small:p1:64 small:newconn:16 small:newconn:64 small:resume:16 small:resume:64"
 fi
 SERVERS="${SERVERS:-$DEF_SERVERS}"
 CASES="${CASES:-$DEF_CASES}"
@@ -170,7 +174,8 @@ start_nginx() {
            listen="listen 127.0.0.1:$p http2;"
          else listen="listen 127.0.0.1:$p; http2 on;"; fi ;;
     h3) listen="listen 127.0.0.1:$p quic $NGINX_REUSEPORT; listen 127.0.0.1:$p ssl; http3 on;
-    ssl_certificate $IDENTITY/cert.pem; ssl_certificate_key $IDENTITY/key.pem; ssl_protocols TLSv1.3;" ;;
+    ssl_certificate $IDENTITY/cert.pem; ssl_certificate_key $IDENTITY/key.pem; ssl_protocols TLSv1.3;
+    ssl_session_tickets on;" ;;
   esac
   cat > "$d/nginx.conf" <<EOF
 daemon off;
@@ -311,10 +316,11 @@ one() {
   case $cs in small) path=/hello.txt ;; page) path=/index.html ;; large) path=/large.bin ;; esac
   if [ "$H3CLIENT" = sws-bench ]; then
     # newconn (and close): a new QUIC connection per request, handshake included (#0218).
-    case $mode in close|newconn) extra+=(--new-connection) ;; p*) extra+=(-p "${mode#p}") ;; esac
+    case $mode in close|newconn) extra+=(--new-connection) ;; resume) extra+=(--new-connection --resume) ;;
+      p*) extra+=(-p "${mode#p}") ;; esac
     client=("$SWSBENCH" h3load --json -z "${DUR}s" -c "$c" "${extra[@]}")
   else
-    [ "$mode" = newconn ] && { echo "mode newconn needs H3CLIENT=sws-bench (oha reuses QUIC connections)" >&2; exit 2; }
+    case $mode in newconn|resume) echo "mode $mode needs H3CLIENT=sws-bench (oha reuses QUIC connections)" >&2; exit 2 ;; esac
     # close: a new connection per request (h2c and h3 too: one request per connection).
     [ "$mode" = close ] && extra+=("${OHA_PROTO[@]}" --disable-keepalive)
     case $mode in p*) extra+=("${OHA_PROTO[@]}" -p "${mode#p}") ;; esac

@@ -73,6 +73,7 @@ Tests and local checks therefore bind loopback and port 0.
 | `http3.packEngines` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): new clients go to the lowest-numbered engine that is less than 75% busy and has not just taken a burst of new clients, so a server runs on as few engines as its load keeps busy (#0217, #0221). `false` spreads clients over every engine by address. Linux ignores it |
 | `http3.reusePathSockets` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): an engine keeps a client path's connected UDP socket after its last connection ended and connects it to the next new client instead of opening one (up to 32 per engine, #0221). `false` closes each one, which costs about half the new-connection rate and about 1 in 100,000 new connections a 1 s handshake stall. Linux ignores it |
 | `http3.packShortConnections` | boolean | `false` | macOS ngtcp2 (NGTCP2 trait), with `packEngines`: an engine takes new clients while its busy share averaged over the last 4 ms, not the last 1 ms, is below 75%, so short connections pack onto fewer, busier engines (#0222). On an M4 Pro with 12 engines: about 13–24% less server CPU per new connection (273–282 µs at c=16, 324–327 at c=64, about nginx's), at 30% (c=16) and 10% (c=64) lower new-connection rate under a closed-loop load. Linux ignores it |
+| `http3.burstEngines` | integer | `4` | macOS ngtcp2 (NGTCP2 trait), with `packEngines`: how many engines a burst of new clients (many connections opened at once) fills before it spreads further; each takes up to 64 / N of it (at least 16) (#0223). Fewer engines cost less CPU per request at a lower keep-alive rate: on an M4 Pro (`sws-bench h3load`, 64 keep-alive connections) 4 engines served 130–134k req/s at about 29–36 µs of server CPU per request, 2 engines 108k at 18.5 µs (nginx, one worker: 42k at 23 µs). 1–255. Linux ignores it |
 | `http3.engine` | `"network"` or `"ngtcp2"` | `ngtcp2` on Linux and in macOS builds with the `NGTCP2` trait (#0214), else `network` | QUIC implementation; `ngtcp2` on macOS needs a build with the `NGTCP2` trait |
 
 The full config reference is in [Running on a Mac](running-on-a-mac.md#tls-http2-and-http3).
@@ -429,8 +430,13 @@ starts sending it, the known issue stops being recorded and the test says so.
   `H3_EXCESSIVE_LOAD`, `H3_CLOSED_CRITICAL_STREAM`, ...) is not on the wire. The client sees
   the connection end, not why. Per-stream codes (RESET_STREAM, STOP_SENDING) do arrive.
   Details: [notes/nw-transport.md](../notes/nw-transport.md#spike-open-question-6-is-our-connection_close-code-on-the-wire-no).
-- **No 0-RTT and no session resumption.** The Network.framework listener issues no session
-  tickets and has no public server-side switch, so there is also no replay risk.
+- **No 0-RTT; session resumption on the ngtcp2 engine only.** The Network.framework listener
+  issues no session tickets and has no public server-side switch. The ngtcp2 engine (Linux,
+  and macOS with the NGTCP2 trait) issues TLS 1.3 session tickets that resume on any of its
+  engines (#0223): one random ticket key per TLS identity, made when the identity is loaded,
+  so every reload rotates it. A resumed handshake skips the certificate and its signature but
+  still runs the key exchange. Neither engine accepts 0-RTT early data, so there is no replay
+  risk.
 - **Priorities barely change delivery.** RFC 9218 priorities order only the sends that wait
   for the connection's send budget. Packet scheduling between streams belongs to
   Network.framework, which has no per-stream priority API; measured, two downloads finish
