@@ -72,6 +72,8 @@ struct H3WorkerStats: Sendable {
     var datagramsReordered = 0
     /// Connections moved to a new client port (`--rebind-every`, `--migrate-every`).
     var rebinds = 0
+    /// Idle keep-alive connections closed without a request in flight (not errors).
+    var idleCloses = 0
     /// `--migrate-every`: moves put off, the server had no spare connection ID for the client.
     var migrationsBlocked = 0
     var statusCounts: [Int: Int] = [:]
@@ -91,6 +93,7 @@ struct H3WorkerStats: Sendable {
         datagramsReordered += other.datagramsReordered
         rebinds += other.rebinds
         migrationsBlocked += other.migrationsBlocked
+        idleCloses += other.idleCloses
         statusCounts.merge(other.statusCounts, uniquingKeysWith: +)
         errors.merge(other.errors, uniquingKeysWith: +)
         inFlightAtEnd += other.inFlightAtEnd
@@ -143,6 +146,7 @@ struct H3LoadResult: Codable, Sendable {
         var datagramsReordered: Int = 0
         var rebinds: Int = 0
         var migrationsBlocked: Int = 0
+        var idleCloses: Int = 0
         var inFlightAtEnd: Int
         /// getrusage(RUSAGE_SELF) over the run: every client thread.
         var cpuUserSeconds: Double
@@ -198,6 +202,7 @@ enum H3LoadClient {
                           datagramsReceived: stats.datagramsReceived,
                           datagramsDropped: stats.datagramsDropped, datagramsReordered: stats.datagramsReordered,
                           rebinds: stats.rebinds, migrationsBlocked: stats.migrationsBlocked,
+                          idleCloses: stats.idleCloses,
                           inFlightAtEnd: stats.inFlightAtEnd,
                           cpuUserSeconds: user, cpuSystemSeconds: system,
                           cpuMicrosPerRequest: stats.requests > 0 ? (user + system) * 1e6 / Double(stats.requests) : 0))
@@ -463,6 +468,8 @@ final class H3Worker {
     /// one may start.
     let interval: UInt64
     var nextStart: UInt64 = 0
+    /// The slot `process` starts from on this pass (rotates).
+    var firstSlot = 0
     /// The path ngtcp2 wrote each packet for (`--migrate-every`: probes of the new path).
     let written = UnsafeMutablePointer<ngtcp2_path_storage>.allocate(capacity: 1)
 
@@ -560,8 +567,11 @@ final class H3Worker {
                     receive(slot, on: slot.migratingFD)
                 }
                 if slot.conn != nil && slot.expiry <= now { expire(slot) }
-                process(slot)
             }
+            // Requests start from a rotating slot (#0227): with --rate, the first slots would
+            // otherwise take every start, and the others sit idle until the server closes them.
+            for offset in slots.indices { process(slots[(offset + firstSlot) % slots.count]) }
+            firstSlot = (firstSlot + 1) % slots.count
         }
         finish()
     }
@@ -691,7 +701,14 @@ final class H3Worker {
     /// The connection failed: its requests count as errors of `kind`, and it reopens.
     private func fail(_ slot: H3Slot, _ kind: String) {
         let lost = slot.reserved ? 1 : slot.activeRequests
-        stats.errors[kind, default: 0] += max(lost, 1)
+        if lost == 0 && slot.handshakeDone && !options.newConnection
+            && (kind == "idle-timeout" || kind == "closed-by-server-h3-0x100") {
+            // An idle keep-alive connection the server (or the idle timer) closed: no request
+            // lost; it reopens (#0227).
+            stats.idleCloses += 1
+        } else {
+            stats.errors[kind, default: 0] += max(lost, 1)
+        }
         inFlight -= lost
         close(slot, notifyPeer: slot.handshakeDone)
         slot.retryAt = now + 10_000_000   // don't spin on a refused port

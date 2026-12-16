@@ -135,7 +135,8 @@ enum H3LoadCommand {
         lines.append("  statuses     \(statuses.isEmpty ? "none" : statuses)")
         let errors = r.errorDistribution.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: " ")
         lines.append("  errors       \(r.errorDistribution.values.reduce(0, +))\(errors.isEmpty ? "" : "  (\(errors))")")
-        lines.append("  connections  \(c.connectionsOpened) opened, \(c.handshakes) handshakes (\(c.resumed) resumed), \(c.inFlightAtEnd) requests in flight at the end")
+        lines.append("  connections  \(c.connectionsOpened) opened, \(c.handshakes) handshakes (\(c.resumed) resumed), \(c.inFlightAtEnd) requests in flight at the end"
+            + (c.idleCloses > 0 ? ", \(c.idleCloses) closed while idle" : ""))
         lines.append("  datagrams    \(c.datagramsSent) sent, \(c.datagramsReceived) received"
             + (c.datagramsDropped > 0 || c.datagramsReordered > 0 ? ", \(c.datagramsDropped) dropped, \(c.datagramsReordered) reordered" : ""))
         if c.rebinds > 0 || c.migrationsBlocked > 0 {
