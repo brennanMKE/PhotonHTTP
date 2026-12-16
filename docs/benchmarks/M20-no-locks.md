@@ -12,7 +12,7 @@ bisected to one issue and switched off with a SwiftPM trait.
   contention and wasted wake-ups even when oha, not the server, limits req/s, which is the
   case for HTTP/1.1 and h2c on the Mac.
 - nginx runs once per protocol as a reference (Mac nginx 1.31.11; Pi nginx built for #0163).
-- Raw TSVs are in `M20-no-locks/` (`mac/`, `yoyo/`).
+- Raw TSVs are in `M20-no-locks/` (`mac/`, `yoyo/`, `yoyo-0212/`).
 
 Machines:
 
@@ -84,10 +84,10 @@ shared kqueue threads if this ever regresses.
 | h3 | close | 64 | 6,793 | 5,095 | 419.6 | 195.6 | −53% | 43,593, 38.9 |
 | h3 | p1 | 16 | 5,743 | 6,205 | 463.4 | 160.0 | −65% | 37,828, 41.3 |
 | h3 | p1 | 64 | 6,904 | 5,140 | 419.2 | 193.8 | −54% | 41,848, 39.5 |
-| h3, 4 engines | close | 16 | | 11,585 | | 215.8 | | |
-| h3, 4 engines | close | 64 | | 9,734 | | 265.9 | | |
-| h3, 4 engines | p1 | 16 | | 11,592 | | 213.9 | | |
-| h3, 4 engines | p1 | 64 | | 9,926 | | 259.8 | | |
+| h3, #0212 default | close | 16 | 5,775 | 11,965 | 449.0 | 207.0 | −54% | |
+| h3, #0212 default | close | 64 | 6,928 | 10,279 | 419.4 | 253.5 | −40% | |
+| h3, #0212 default | p1 | 16 | 5,894 | 11,918 | 441.4 | 200.7 | −55% | |
+| h3, #0212 default | p1 | 64 | 6,858 | 10,290 | 412.5 | 246.9 | −40% | |
 
 The nginx h2c column is left out: that nginx build runs h2c at about 400–1,400 req/s, a
 configuration artifact rather than a result.
@@ -95,6 +95,9 @@ configuration artifact rather than a result.
 The ngtcp2 engine became its own executor thread (#0191) and was sharded (#0186). That cut
 h3 CPU per request by 53–65%.
 
-With the default single engine thread, though, one core caps throughput, so h3 at c=64
-loses 25% req/s against `main`. #0212 makes the default one engine per core. The 4-engine
-rows show the gain: 43–100% more req/s than `main`.
+With one engine thread, which was the default before #0212, one core caps throughput, so h3
+at c=64 lost 25% req/s against `main`. #0212 makes the default one engine per core.
+
+The "#0212 default" rows are a separate interleaved run against `main`, with no
+`engineThreads` set and load 2.1–2.9. They show 48–107% more req/s than `main` at 40–55%
+less CPU per request. In the same run, h1 measured +4% to +18% req/s.

@@ -1,0 +1,11 @@
+# machine	aarch64 | Cortex-A76 | 4 cores | 15.8 GB | Debian GNU/Linux 13 (trixie)
+# versions	nginx scripts/bench-servers.sh: line 317: : command not found | apache  | oha 1.17.0
+# load_before	2.12, 2.94, 2.45
+# run	7s x 1
+# proto	h3
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1
+photon	small	p1	16	11918	0.969	5.982	12.055	0	15	43.8	1	200.7	2.87
+photon	small	p1	64	10954	5.310	15.974	24.716	0	63	52.3	1	236.3	3.28
+photon	small	close	16	12663	1.055	4.987	8.879	0	15	51.9	1	197.8	3.85
+photon	small	close	64	10996	5.129	16.074	24.363	0	52	53.2	1	236.3	4.48
+# load_after	4.48, 3.44, 2.64
