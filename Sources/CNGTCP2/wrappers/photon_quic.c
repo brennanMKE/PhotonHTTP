@@ -232,6 +232,91 @@ fail:
     return NULL;
 }
 
+// MARK: Client (sws-bench h3load, #0218)
+
+SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == NULL) return NULL;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    if (groups != NULL && SSL_CTX_set1_groups_list(ctx, groups) != 1) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, const ngtcp2_callbacks *app,
+                                         const photon_quic_client_params *params, const char *server_name,
+                                         const unsigned char *alpn, unsigned int alpn_length,
+                                         void *user_data, int *error) {
+    *error = -1;
+    photon_quic_conn *c = calloc(1, sizeof *c);
+    if (c == NULL) return NULL;
+
+    ngtcp2_callbacks callbacks = *app;
+    callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
+    callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
+    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
+    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    callbacks.update_key = ngtcp2_crypto_update_key_cb;
+    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    callbacks.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    callbacks.rand = photon_quic_rand;
+    if (callbacks.get_new_connection_id == NULL) {
+        callbacks.get_new_connection_id = photon_quic_new_connection_id;
+    }
+
+    ngtcp2_settings settings;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = photon_quic_now();
+    settings.no_pmtud = 1;   // loopback: no path MTU probes
+    if (params->handshake_timeout_ns > 0) settings.handshake_timeout = params->handshake_timeout_ns;
+
+    ngtcp2_transport_params tp;
+    ngtcp2_transport_params_default(&tp);
+    tp.initial_max_streams_bidi = params->max_streams_bidi;
+    tp.initial_max_streams_uni = params->max_streams_uni;
+    tp.initial_max_data = params->max_data;
+    tp.initial_max_stream_data_bidi_local = params->max_stream_data_bidi_local;
+    tp.initial_max_stream_data_uni = params->max_stream_data_uni;
+    tp.max_idle_timeout = params->idle_timeout_ns;
+
+    ngtcp2_cid dcid, scid;
+    dcid.datalen = 18;
+    scid.datalen = 16;
+    if (RAND_bytes(dcid.data, (int)dcid.datalen) != 1 || RAND_bytes(scid.data, (int)scid.datalen) != 1) goto fail;
+
+    int rv = ngtcp2_conn_client_new(&c->conn, &dcid, &scid, path, NGTCP2_PROTO_VER_V1, &callbacks,
+                                    &settings, &tp, NULL, user_data);
+    if (rv != 0) {
+        *error = rv;
+        c->conn = NULL;
+        goto fail;
+    }
+    c->ssl = SSL_new(ctx);
+    if (c->ssl == NULL) goto fail;
+    c->ref.get_conn = photon_quic_get_conn;
+    c->ref.user_data = c;
+    SSL_set_app_data(c->ssl, &c->ref);
+    SSL_set_connect_state(c->ssl);
+    if (alpn_length > 0 && SSL_set_alpn_protos(c->ssl, alpn, alpn_length) != 0) goto fail;
+    if (server_name != NULL && SSL_set_tlsext_host_name(c->ssl, server_name) != 1) goto fail;
+    if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0) goto fail;
+    if (ngtcp2_crypto_ossl_ctx_new(&c->ossl, c->ssl) != 0) goto fail;
+    ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
+    *error = 0;
+    return c;
+fail:
+    photon_quic_conn_free(c);
+    return NULL;
+}
+
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn) { return conn->conn; }
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn) { return conn->ssl; }
 
@@ -274,6 +359,16 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
                                          const ngtcp2_callbacks *app, const photon_quic_params *params,
                                          uint8_t shard, void *user_data, int *error) {
     (void)ctx; (void)hd; (void)path; (void)app; (void)params; (void)shard; (void)user_data;
+    *error = -1;
+    return NULL;
+}
+SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups) { (void)groups; return NULL; }
+photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, const ngtcp2_callbacks *app,
+                                         const photon_quic_client_params *params, const char *server_name,
+                                         const unsigned char *alpn, unsigned int alpn_length,
+                                         void *user_data, int *error) {
+    (void)ctx; (void)path; (void)app; (void)params; (void)server_name; (void)alpn; (void)alpn_length;
+    (void)user_data;
     *error = -1;
     return NULL;
 }

@@ -72,6 +72,32 @@ photon_quic_conn *photon_quic_server_new(SSL_CTX *ctx, const ngtcp2_pkt_hd *hd, 
 /// new ID). 0 on success.
 int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen, uint8_t shard);
 
+/// A TLS 1.3-only client SSL_CTX for QUIC that does not verify the server's certificate: for
+/// the `sws-bench h3load` load client on loopback (#0218), never for a real client. `groups`
+/// (OpenSSL's list syntax, e.g. "X25519") replaces the default key-exchange groups unless NULL.
+/// NULL on failure. Free with photon_quic_identity_free.
+SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups);
+
+/// Client transport parameters and settings for photon_quic_client_new (#0218).
+typedef struct {
+    uint64_t max_streams_bidi;
+    uint64_t max_streams_uni;
+    uint64_t max_data;
+    uint64_t max_stream_data_bidi_local;
+    uint64_t max_stream_data_uni;
+    uint64_t idle_timeout_ns;
+    uint64_t handshake_timeout_ns;
+} photon_quic_client_params;
+
+/// A client connection on `path` (a connected UDP socket's addresses) with random connection
+/// IDs, ALPN `alpn` (wire format) and SNI `server_name` (may be NULL). Crypto, rand and
+/// connection-ID callbacks are filled in as for photon_quic_server_new. NULL on failure
+/// (`*error` is an ngtcp2 or -1 code). Free with photon_quic_conn_free. #0218.
+photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, const ngtcp2_callbacks *app,
+                                         const photon_quic_client_params *params, const char *server_name,
+                                         const unsigned char *alpn, unsigned int alpn_length,
+                                         void *user_data, int *error);
+
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn);
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn);
 void photon_quic_conn_free(photon_quic_conn *conn);

@@ -24,6 +24,11 @@
 #            keep-alive is p1 (one stream per connection) and close opens a connection per
 #            request. Read the cpu_us_req column: server CPU per request must not grow from
 #            c=16 to c=64; if it does, something is contended (profile it, docs/PRIORITY.md).
+#   H3CLIENT oha (default) or sws-bench: the HTTP/3 load client (#0218). oha reuses QUIC
+#            connections even with --disable-keepalive; `sws-bench h3load` (SWSBENCH, an
+#            sws-bench built with --traits default,NGTCP2) opens a new connection per request
+#            for the newconn mode (and for close), full TLS 1.3 + QUIC handshake each time. With
+#            CONTENTION=1 its cases are p1 and newconn at c=16 and c=64.
 #   NGINX_SENDFILE  on (default) or off. Over HTTP/2 on Linux, nginx with sendfile on stalls
 #            about 40 ms (a delayed ACK) on every small response, so h2c is run both ways.
 #
@@ -37,6 +42,7 @@
 # 1000 / 100 requests and the client reconnects); nothing else is tuned. Each case runs
 # `repeats` times with servers interleaved; the median run by req/s is reported.
 #
+# client_us_req is the load client's CPU time (user + system, from bash's time) per request.
 # cpu_us_req is the server's CPU time (user + system, its worker processes included) during the
 # run divided by the requests it answered, in microseconds; load1 is the 1-minute load average
 # when the run ended. Both come from the median run.
@@ -58,10 +64,18 @@ if [ -n "$CONTENTION" ]; then
     h1) DEF_CASES="small:keepalive:16 small:keepalive:64 small:close:16 small:close:64" ;;
     *) DEF_CASES="small:p1:16 small:p1:64 small:close:16 small:close:64" ;;
   esac
+  [ "$PROTO" = h3 ] && [ "${H3CLIENT:-oha}" = sws-bench ] && DEF_CASES="small:p1:16 small:p1:64 small:newconn:16 small:newconn:64"
 fi
 SERVERS="${SERVERS:-$DEF_SERVERS}"
 CASES="${CASES:-$DEF_CASES}"
 OHA="${OHA:-oha}"
+H3CLIENT="${H3CLIENT:-oha}"
+SWSBENCH="${SWSBENCH:-sws-bench}"
+case $H3CLIENT in
+  oha) ;;
+  sws-bench) [ "$PROTO" = h3 ] || { echo "H3CLIENT=sws-bench needs PROTO=h3" >&2; exit 2; } ;;
+  *) echo "H3CLIENT must be oha or sws-bench" >&2; exit 2 ;;
+esac
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bench-servers.XXXXXX")"
 PIDS=()
 OS="$(uname -s)"
@@ -100,7 +114,11 @@ fetch_ok() {
     h1) cmp -s <(curl -s --max-time 5 "$url") "$ROOT/$2" ;;
     h2c) [ "$(curl -s --max-time 5 --http2-prior-knowledge -o "$WORK/body" -w '%{http_version}' "$url")" = 2 ] &&
          cmp -s "$WORK/body" "$ROOT/$2" ;;
-    h3) "$OHA" --no-tui --output-format json -n 1 -c 1 -t 5s "${OHA_PROTO[@]}" "$url" > "$WORK/one.json" 2>/dev/null &&
+    h3) if [ "$H3CLIENT" = sws-bench ]; then
+        "$SWSBENCH" h3load --json -n 1 -c 1 --grace 5 "$url" > "$WORK/one.json" 2>/dev/null
+      else
+        "$OHA" --no-tui --output-format json -n 1 -c 1 -t 5s "${OHA_PROTO[@]}" "$url" > "$WORK/one.json" 2>/dev/null
+      fi &&
         python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -286,22 +304,35 @@ cpu_seconds() {
 }
 load1() { uptime | sed 's/.*load averages*: //; s/,/ /g' | awk '{print $1}'; }
 
-# one run: server case conns mode -> "rps p50 p99 p999 ok errs cpu_us_req load1" (ms)
+# one run: server case conns mode -> "rps p50 p99 p999 ok errs cpu_us_req load1 client_us_req" (ms)
 one() {
-  local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1 pidv=PID_$1 cpu0 cpu1
+  local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1 pidv=PID_$1 cpu0 cpu1 client=()
   case $cs in small) path=/hello.txt ;; page) path=/index.html ;; large) path=/large.bin ;; esac
-  # close: a new connection per request (h2c and h3 too: one request per connection).
-  [ "$mode" = close ] && extra+=("${OHA_PROTO[@]}" --disable-keepalive)
-  case $mode in p*) extra+=("${OHA_PROTO[@]}" -p "${mode#p}") ;; esac
+  if [ "$H3CLIENT" = sws-bench ]; then
+    # newconn (and close): a new QUIC connection per request, handshake included (#0218).
+    case $mode in close|newconn) extra+=(--new-connection) ;; p*) extra+=(-p "${mode#p}") ;; esac
+    client=("$SWSBENCH" h3load --json -z "${DUR}s" -c "$c" "${extra[@]}")
+  else
+    [ "$mode" = newconn ] && { echo "mode newconn needs H3CLIENT=sws-bench (oha reuses QUIC connections)" >&2; exit 2; }
+    # close: a new connection per request (h2c and h3 too: one request per connection).
+    [ "$mode" = close ] && extra+=("${OHA_PROTO[@]}" --disable-keepalive)
+    case $mode in p*) extra+=("${OHA_PROTO[@]}" -p "${mode#p}") ;; esac
+    client=("$OHA" --no-tui --output-format json -z "${DUR}s" -c "$c" "${extra[@]}")
+  fi
   cpu0=$(cpu_seconds "${!pidv}")
-  "$OHA" --no-tui --output-format json -z "${DUR}s" -c "$c" "${extra[@]}" "$SCHEME://127.0.0.1:${!pv}$path" > "$WORK/r.json" 2>/dev/null
+  local TIMEFORMAT='%U %S'
+  { time "${client[@]}" "$SCHEME://127.0.0.1:${!pv}$path" > "$WORK/r.json" 2>/dev/null; } 2> "$WORK/client.time"
   cpu1=$(cpu_seconds "${!pidv}")
-  python3 - "$WORK/r.json" "$cpu0" "$cpu1" "$(load1)" <<'PY'
+  python3 - "$WORK/r.json" "$cpu0" "$cpu1" "$(load1)" "$WORK/client.time" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1])); s = d["summary"]; p = d["latencyPercentiles"]
 ok = d.get("statusCodeDistribution", {}).get("200", 0); errs = sum(d.get("errorDistribution", {}).values())
 cpu = (float(sys.argv[3]) - float(sys.argv[2])) * 1e6 / ok if ok else 0
-print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs} {cpu:.1f} {sys.argv[4]}")
+try:
+    client = sum(float(x) for x in open(sys.argv[5]).read().split()[-2:]) * 1e6 / ok if ok else 0
+except (OSError, ValueError):
+    client = 0
+print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs} {cpu:.1f} {sys.argv[4]} {client:.1f}")
 PY
   if [ "$mode" = close ]; then drain; else sleep 1; fi
 }
@@ -314,11 +345,11 @@ else
   MEM=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo); OSV="$(. /etc/os-release; echo "$PRETTY_NAME")"
 fi
 echo "# machine	$(uname -m) | $CPU | $CORES cores | $MEM GB | $OSV"
-echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$APACHE" -v | head -1 | sed 's/.*Apache\///; s/ .*//') | oha $("$OHA" --version | awk '{print $2}')"
+echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$APACHE" -v | head -1 | sed 's/.*Apache\///; s/ .*//') | oha $("$OHA" --version 2>/dev/null | awk '{print $2}') | h3client $H3CLIENT"
 echo "# load_before	$(uptime | sed 's/.*load averages*: //')"
 echo "# run	${DUR}s x ${REPS}"
 echo "# proto	$PROTO"
-echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1"
+echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1	client_us_req"
 for cdef in $CASES; do
   IFS=: read -r cs mode c <<< "$cdef"
   for s in $SERVERS; do eval "RUNS_$s=''"; done
@@ -332,8 +363,8 @@ for cdef in $CASES; do
     pidv=PID_$s; rv=RUNS_$s; runs="${!rv}"
     med=$(printf "%s" "$runs" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
     spread=$(printf "%s" "$runs" | awk 'NR==1{mn=$1;mx=$1} {if($1<mn)mn=$1; if($1>mx)mx=$1} END{printf "%.0f", (mx>0 ? (mx-mn)*100/mx : 0)}')
-    read -r rps p50 p99 p999 ok errs cpu load <<< "$med"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")" "$cpu" "$load"
+    read -r rps p50 p99 p999 ok errs cpu load ccpu <<< "$med"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")" "$cpu" "$load" "$ccpu"
   done
 done
 echo "# load_after	$(uptime | sed 's/.*load averages*: //')"
