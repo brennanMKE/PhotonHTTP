@@ -1,0 +1,13 @@
+# machine	arm64 | Apple M4 Pro | 12 cores | 64 GB | macOS 27.0
+# versions	nginx 1.31.11 | apache  | oha 1.17.0 | h3client sws-bench
+# load_before	7.07 5.06 4.69
+# run	7s x 1
+# proto	h3
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1	client_us_req	slow
+nginx	small	p1	16	38328	0.411	0.501	0.637	0	0	17.7	2	26.0	6.99	16.2	0
+nginx	small	p1	64	37205	1.683	2.055	5.671	0	0	25.4	2	26.6	6.46	36.4	0
+nginx	small	newconn	16	3306	4.669	6.742	13.398	0	0	46.2	2	280.0	6.38	322.7	0
+nginx	small	newconn	64	2712	22.661	30.526	32.047	0	0	62.5	2	323.9	6.19	325.5	0
+nginx	small	resume	16	2882	5.466	7.574	9.899	0	0	62.5	2	300.9	6.07	260.9	0
+nginx	small	resume	64	2727	22.645	30.664	33.996	0	0	63.0	2	319.5	5.98	267.4	0
+# load_after	5.66 5.00 4.68

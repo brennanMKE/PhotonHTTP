@@ -84,6 +84,13 @@ package final class HandoffRing<Element>: @unchecked Sendable {
         = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     /// Serializes the two sides' pops once the consumer stopped (``drainAfterStop(_:)``).
     private let drainingLock = Mutex(())
+    /// Producer-owned byte storage, one buffer per slot (#0226), for
+    /// ``push(copying:_:)``: made on first use, a slot's buffer on the slot's first use, grown
+    /// only for a larger item, freed with the ring. A slot's buffer belongs to whichever side
+    /// owns the slot (the ring's own protocol), so it is reused with no lock and no allocation.
+    private var slotBytes: UnsafeMutablePointer<UnsafeMutableRawBufferPointer>?
+    /// The smallest buffer a slot gets: one full-size QUIC datagram on a 1,500-byte MTU.
+    package static var slotBytesMinimum: Int { 1_472 }
 
     /// A ring of `capacity` items, rounded up to a power of two.
     package init(capacity: Int) {
@@ -101,6 +108,10 @@ package final class HandoffRing<Element>: @unchecked Sendable {
             index &+= 1
         }
         buffer.deallocate()
+        if let slotBytes {
+            for slot in 0...mask where slotBytes[slot].baseAddress != nil { slotBytes[slot].deallocate() }
+            slotBytes.deallocate()
+        }
     }
 
     /// Producer: adds `item`, or returns it when the ring is full.
@@ -114,6 +125,59 @@ package final class HandoffRing<Element>: @unchecked Sendable {
         (buffer + (position & mask)).initialize(to: item)
         tail.store(position &+ 1, ordering: .sequentiallyConsistent)
         return nil
+    }
+
+    /// Producer: copies `bytes` into the byte storage of the slot the next item goes in and
+    /// adds `make(copy)`; false (nothing added) when the ring is full (#0226).
+    ///
+    /// The copy belongs to the slot: the consumer may read it only inside the ``popAll(_:)`` or
+    /// ``drainAfterStop(_:)`` body that receives the item, and the producer writes the slot's
+    /// buffer again only after the consumer has passed it. After the first lap (or the first
+    /// larger item) a push allocates nothing.
+    @inline(__always)
+    package func push(copying bytes: UnsafeRawBufferPointer, _ make: (UnsafeRawBufferPointer) -> Element) -> Bool {
+        let position = tail.load(ordering: .relaxed)
+        if position &- producerHead > mask {
+            producerHead = head.load(ordering: .acquiring)
+            if position &- producerHead > mask { return false }
+        }
+        let storage = slotStorage(position & mask, count: bytes.count)
+        if let source = bytes.baseAddress, bytes.count > 0 {
+            storage.baseAddress!.copyMemory(from: source, byteCount: bytes.count)
+        }
+        let copy = UnsafeRawBufferPointer(start: storage.baseAddress, count: bytes.count)
+        (buffer + (position & mask)).initialize(to: make(copy))
+        tail.store(position &+ 1, ordering: .sequentiallyConsistent)
+        return true
+    }
+
+    /// Producer: slot `slot`'s buffer, holding at least `count` bytes.
+    @inline(__always)
+    private func slotStorage(_ slot: Int, count: Int) -> UnsafeMutableRawBufferPointer {
+        if let slotBytes, slotBytes[slot].count >= count { return slotBytes[slot] }
+        return growSlotStorage(slot, count: count)
+    }
+
+    @inline(never)
+    private func growSlotStorage(_ slot: Int, count: Int) -> UnsafeMutableRawBufferPointer {
+        let table: UnsafeMutablePointer<UnsafeMutableRawBufferPointer>
+        if let slotBytes {
+            table = slotBytes
+        } else {
+            table = .allocate(capacity: mask + 1)
+            table.initialize(repeating: UnsafeMutableRawBufferPointer(start: nil, count: 0), count: mask + 1)
+            slotBytes = table
+        }
+        if table[slot].baseAddress != nil { table[slot].deallocate() }
+        table[slot] = .allocate(byteCount: max(count, Self.slotBytesMinimum), alignment: 16)
+        return table[slot]
+    }
+
+    /// Producer, tests: the byte storage slots have now (base address and size, by slot; empty
+    /// before the first ``push(copying:_:)``).
+    package var slotStorageForTesting: [UnsafeMutableRawBufferPointer] {
+        guard let slotBytes else { return [] }
+        return (0...mask).map { slotBytes[$0] }
     }
 
     /// Consumer: whether items are waiting (a sequentially consistent look, for the wake-up
