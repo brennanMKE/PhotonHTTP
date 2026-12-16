@@ -35,11 +35,14 @@ public import HTTPCore
 /// ## Hot path
 ///
 /// Resolved files are cached by raw request path (``StaticFilesConfiguration/maxCachedEntries``).
-/// A hit hashes the path bytes, takes one shard lock and returns a stored response: small
+/// A hit hashes the path bytes, finds the entry in the calling thread's own front table (#0193)
+/// and returns a stored response on the calling thread: small
 /// files (≤ ``StaticFilesConfiguration/smallFileLimit``) as bytes in memory, larger ones as a
 /// ``FileRegion`` over a descriptor the entry keeps open. No allocation, no system call, no
 /// `String`. Every ``StaticFilesConfiguration/revalidationInterval`` an entry is re-checked
-/// with `realpath` and `stat`, and rebuilt if the file changed.
+/// with `realpath` and `stat`, and rebuilt if the file changed. As a handler, a miss and a
+/// revalidation run those file system calls on ``BlockingPool`` (#0205) so they never block an
+/// event loop; a hit makes no hand-off.
 ///
 /// As an ``HTTPMiddleware`` it falls through to `next` for methods other than `GET` and
 /// `HEAD` and for paths it has no file for; refusals (`400`, `403`) are still answered here.
@@ -59,9 +62,12 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
         let cacheControl: [UInt8]?
         let smallFileLimit: Int
         let precompression: Precompression?
+        /// Where cache misses and revalidation run (#0205).
+        let pool: BlockingPool
 
-        init(resolver: PathResolver, configuration: StaticFilesConfiguration) {
+        init(resolver: PathResolver, configuration: StaticFilesConfiguration, pool: BlockingPool) {
             self.resolver = resolver
+            self.pool = pool
             cache = configuration.maxCachedEntries > 0
                 ? FileCache(maxEntries: configuration.maxCachedEntries,
                             revalidationInterval: configuration.revalidationInterval)
@@ -84,17 +90,24 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
     /// Serves the directory `root` (canonicalized now, so later changes to links in the
     /// root's own path do not move it).
     public init(root: String, configuration: StaticFilesConfiguration = StaticFilesConfiguration()) throws(InitError) {
+        try self.init(root: root, configuration: configuration, pool: .shared)
+    }
+
+    /// As ``init(root:configuration:)``, with cache misses and revalidation run on `pool`
+    /// (tests use a pool of their own to count hand-offs).
+    package init(root: String, configuration: StaticFilesConfiguration, pool: BlockingPool) throws(InitError) {
         guard let real = PathResolver.realPath(Array(root.utf8)) else { throw .rootUnavailable(errno: errno) }
         var info = stat()
         guard PathResolver.withCString(real, { stat($0, &info) }) == 0 else { throw .rootUnavailable(errno: errno) }
         guard info.st_mode & S_IFMT == S_IFDIR else { throw .rootNotADirectory }
-        core = Core(resolver: PathResolver(root: real, configuration: configuration), configuration: configuration)
+        core = Core(resolver: PathResolver(root: real, configuration: configuration), configuration: configuration,
+                    pool: pool)
     }
 
     // MARK: HTTPHandler and HTTPMiddleware
 
     public func handle(_ request: HTTPRequest, context: RequestContext) async throws -> HTTPResponse {
-        respond(to: request) ?? Self.notFound
+        await respondOffloadingMisses(to: request) ?? Self.notFound
     }
 
     public func handle<Next: HTTPHandler>(_ request: HTTPRequest, context: RequestContext,
@@ -102,25 +115,47 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
         guard request.method == .get || request.method == .head else {
             return try await next.handle(request, context: context)
         }
-        if let response = respond(to: request) { return response }
+        if let response = await respondOffloadingMisses(to: request) { return response }
         return try await next.handle(request, context: context)
     }
 
     /// The response for `request`, or `nil` when there is no file for its path (`404`).
-    /// Synchronous; `handle` adds nothing but the `404`.
+    /// Synchronous: a cache miss or revalidation runs its file system calls on the calling
+    /// thread. `handle` uses ``respondOffloadingMisses(to:)`` instead.
     public func respond(to request: HTTPRequest) -> HTTPResponse? {
-        let isGet: Bool
-        switch request.method {
-        case .get: isGet = true
-        case .head: isGet = false
-        default: return Self.methodNotAllowed
-        }
-        let entry: CachedFile
+        guard request.method == .get || request.method == .head else { return Self.methodNotAllowed }
         switch cachedOrResolved(request) {
-        case .file(let file): entry = file
+        case .file(let file): return respond(to: request, with: file)
         case .response(let response): return response
         case .notFound: return nil
         }
+    }
+
+    /// As ``respond(to:)``, but only a cache hit is answered on the calling thread (the event
+    /// loop): a miss, a revalidation, or any lookup without a cache runs its `realpath`,
+    /// `stat`, `open`, `fstat` and reads on the blocking pool (#0205, docs/BLOCKING-WORK.md),
+    /// and the task resumes on its own loop. A hit makes no hand-off.
+    public func respondOffloadingMisses(to request: HTTPRequest) async -> HTTPResponse? {
+        guard request.method == .get || request.method == .head else { return Self.methodNotAllowed }
+        let outcome: Outcome
+        switch cachedLookup(request) {
+        case .hit(let file):
+            return respond(to: request, with: file)
+        case .cold(let hash, let now, let stale):
+            outcome = await runBlocking(on: core.pool) { [self] in resolveCold(request, hash: hash, now: now, stale: stale) }
+        case .uncached:
+            outcome = await runBlocking(on: core.pool) { [self] in resolveUncached(request) }
+        }
+        switch outcome {
+        case .file(let file): return respond(to: request, with: file)
+        case .response(let response): return response
+        case .notFound: return nil
+        }
+    }
+
+    /// The response for `request` (a `GET` or `HEAD`) from the resolved `entry`.
+    func respond(to request: HTTPRequest, with entry: CachedFile) -> HTTPResponse {
+        let isGet = request.method == .get
         // Precompressed variants (#0091): negotiated per request, rendered once; equal weights
         // get the smallest variant. A Range request is answered from the unencoded file.
         if !entry.variants.isEmpty, request.headers.contains(.acceptEncoding),
@@ -156,30 +191,51 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
         }
     }
 
-    enum Outcome {
+    enum Outcome: Sendable {
         case file(CachedFile)
         case response(HTTPResponse)
         case notFound
     }
 
-    func cachedOrResolved(_ request: HTTPRequest) -> Outcome {
-        let core = core
-        guard let cache = core.cache else {
-            return request.withSpan(of: request.path) { raw in
-                request.withSpan(of: request.query) { query in resolve(raw, query: query, stale: nil) }
-            }
-        }
+    /// What the cache has for a request, without touching the file system.
+    enum Cached {
+        case hit(CachedFile)
+        /// Not cached, or due for revalidation (`stale`, which this caller then does).
+        case cold(hash: UInt64, now: UInt64, stale: CachedFile?)
+        /// Caching is off.
+        case uncached
+    }
+
+    /// The cache lookup alone: the per-thread front table, then the shard (#0193). Runs on the
+    /// calling thread; its front table is that thread's.
+    func cachedLookup(_ request: HTTPRequest) -> Cached {
+        guard let cache = core.cache else { return .uncached }
         let now = FileCache.now()
         let hash = request.withSpan(of: request.path) { FileCache.hash($0) }
         var stale: CachedFile?
         switch cache.lookup(hash, now: now) {
         case .hit(let file):
-            if request.withSpan(of: request.path, { file.hasKey($0) }) { return .file(file) }
+            if request.withSpan(of: request.path, { file.hasKey($0) }) { return .hit(file) }
         case .stale(let file):
             if request.withSpan(of: request.path, { file.hasKey($0) }) { stale = file }
         case .miss:
             break
         }
+        return .cold(hash: hash, now: now, stale: stale)
+    }
+
+    func cachedOrResolved(_ request: HTTPRequest) -> Outcome {
+        switch cachedLookup(request) {
+        case .hit(let file): .file(file)
+        case .cold(let hash, let now, let stale): resolveCold(request, hash: hash, now: now, stale: stale)
+        case .uncached: resolveUncached(request)
+        }
+    }
+
+    /// Resolves a cache miss or revalidates `stale`, and updates the cache. Blocks (file
+    /// system calls): runs on the blocking pool from ``respondOffloadingMisses(to:)``.
+    func resolveCold(_ request: HTTPRequest, hash: UInt64, now: UInt64, stale: CachedFile?) -> Outcome {
+        guard let cache = core.cache else { return resolveUncached(request) }
         let outcome = request.withSpan(of: request.path) { raw in
             request.withSpan(of: request.query) { query in resolve(raw, query: query, stale: stale) }
         }
@@ -190,6 +246,13 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
             if stale != nil { cache.remove(hash) }
         }
         return outcome
+    }
+
+    /// Resolves without a cache. Blocks (file system calls).
+    func resolveUncached(_ request: HTTPRequest) -> Outcome {
+        request.withSpan(of: request.path) { raw in
+            request.withSpan(of: request.query) { query in resolve(raw, query: query, stale: nil) }
+        }
     }
 
     /// The cold path: resolve, then reuse `stale` if the file is unchanged or open it anew.

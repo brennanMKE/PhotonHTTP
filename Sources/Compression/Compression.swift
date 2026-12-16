@@ -180,22 +180,13 @@ public struct Compression: HTTPMiddleware {
             let compressing = CompressingBodyWriter(sink: sink, encoder: encoder, chunkSize: chunkSize)
             var remaining = region.length
             var offset = region.offset
-            let fd = region.file.rawValue
-            var buffer = ByteBuffer(capacity: Int(min(Int64(chunkSize), max(remaining, 1))))
+            // A long region is read on the blocking pool in larger pieces (#0205).
+            let pieceSize = region.readSize(chunkSize: chunkSize)
+            var buffer = ByteBuffer(capacity: Int(min(Int64(pieceSize), max(remaining, 1))))
             while remaining > 0 {
                 try Task.checkCancellation()
-                let want = Int(min(Int64(chunkSize), remaining))
-                buffer.clear()
-                let read: Int = buffer.withUnsafeMutableWritableBytes(minimumWritableBytes: want) { tail in
-                    while true {
-                        let n = pread(fd, tail.baseAddress, want, off_t(offset))
-                        if n >= 0 { return n }
-                        if errno != EINTR { return -Int(errno) }
-                    }
-                }
-                if read < 0 { throw TransportError.fileReadFailed(errno: Int32(-read)) }
-                if read == 0 { throw TransportError.unexpectedEndOfFile }
-                buffer.commitWritten(read)
+                let want = Int(min(Int64(pieceSize), remaining))
+                let read = try await region.read(at: offset, count: want, into: &buffer)
                 try await compressing.write(buffer)
                 offset += Int64(read)
                 remaining -= Int64(read)

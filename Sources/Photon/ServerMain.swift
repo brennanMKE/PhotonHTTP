@@ -226,6 +226,15 @@ enum ServerMain {
             print(serving ? serveUsage : usage)
             return 0
         }
+        // #0205: threads of the pool blocking work runs on (cache misses, large reads, handler
+        // `blocking { }`); fixed for the life of the process.
+        if let value = environment["PHOTON_BLOCKING_THREADS"], !value.isEmpty {
+            guard let threads = Int(value), (1...256).contains(threads) else {
+                printError("\(name): PHOTON_BLOCKING_THREADS must be 1...256 (got \(value))")
+                return 2
+            }
+            BlockingPool.configureShared(threads: threads)
+        }
         do {
             let loaded = try loadSettings(options, environment: environment)
             let settings = loaded.settings

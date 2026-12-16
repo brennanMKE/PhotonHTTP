@@ -1214,29 +1214,19 @@ final class HTTP2ConnectionDriver<Transport: ByteStreamTransport, Handler: HTTPH
     }
 
     /// Sends a file region as DATA frames, reading at most ``HTTP2Configuration/fileChunkSize``
-    /// bytes at a time into one reused buffer.
+    /// bytes at a time into one reused buffer. A long region is read on the blocking pool in
+    /// larger pieces (``FileRegion/read(at:count:into:)``, #0205), each sent as several frames.
     func sendFile(_ region: FileRegion, on id: HTTP2StreamID) async throws -> Bool {
         var remaining = region.length
         var offset = region.offset
-        let fd = region.file.rawValue
-        let chunkSize = configuration.fileChunkSize
-        var buffer = ByteBuffer(capacity: Int(Swift.min(Int64(chunkSize), remaining)))
+        let pieceSize = region.readSize(chunkSize: configuration.fileChunkSize)
+        var buffer = ByteBuffer(capacity: Int(Swift.min(Int64(pieceSize), remaining)))
         while remaining > 0 {
             try Task.checkCancellation()
-            let want = Int(Swift.min(Int64(chunkSize), remaining))
-            buffer.clear()
-            let result: Int = buffer.withUnsafeMutableWritableBytes(minimumWritableBytes: want) { tail in
-                while true {
-                    let n = pread(fd, tail.baseAddress, want, off_t(offset))
-                    if n >= 0 { return n }
-                    if errno != EINTR { return -Int(errno) }
-                }
-            }
-            if result < 0 { throw TransportError.fileReadFailed(errno: Int32(-result)) }
-            if result == 0 { throw TransportError.unexpectedEndOfFile }
-            buffer.commitWritten(result)
-            offset += Int64(result)
-            remaining -= Int64(result)
+            let want = Int(Swift.min(Int64(pieceSize), remaining))
+            let read = try await region.read(at: offset, count: want, into: &buffer)
+            offset += Int64(read)
+            remaining -= Int64(read)
             guard try await sendData(buffer, endStream: remaining == 0, on: id) else { return false }
         }
         return true
