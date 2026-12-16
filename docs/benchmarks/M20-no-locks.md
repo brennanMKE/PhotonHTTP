@@ -140,3 +140,70 @@ How to read it:
   request, and 4 engines reach 3.3× its req/s.
 - **CPU per request rises with engine count.** #0217 packs connections onto busy engines,
   as #0211 did for the kqueue loops.
+
+## Mac HTTP/3 after #0221–#0226
+
+The Mac HTTP/3 record at the end of the ngtcp2 work (#0221 path-socket reuse, #0222
+`packShortConnections`, #0223 session resumption, #0224 keep-alive engine jobs, #0225 shard 0
+for steady new connections, #0226 allocation-free forwarding). Three release builds:
+
+- **main** (2307f3f), default traits: Network.framework's QUIC, the only engine `main` has on
+  macOS.
+- **exp** (1489b04, after #0225), `--traits default,NGTCP2`: Photon's ngtcp2 engines, 12 (one
+  per core), default `http3` settings.
+- **branch** (#0226 on exp), same traits and settings.
+- **nginx** 1.31.11 (Homebrew), one worker, HTTP/3 with session tickets.
+
+Setup: `CONTENTION=1 PROTO=h3 H3CLIENT=sws-bench scripts/bench-servers.sh 7 1`, the branch's
+release `sws-bench h3load` as the client for every server, loopback, M4 Pro (12 cores, 64 GB),
+macOS 27.0. Two rounds, interleaved main / exp / branch / nginx; load1 3.3–9.2 at run ends.
+`p1` is one request at a time on each of c keep-alive connections; `newconn` opens a new QUIC
+connection (full TLS 1.3 handshake) per request; `resume` does the same with TLS session
+resumption. Each cell is req/s (round 1 / round 2), then server µs of CPU per request (or per
+connection, for newconn and resume). Raw TSVs: `M20-no-locks/mac-h3-final/`.
+
+| case | main (Network.framework) | exp 1489b04 (ngtcp2) | branch #0226 (ngtcp2) | nginx |
+|---|---|---|---|---|
+| p1 c=16 | 8.4k / 8.4k, 227 / 221 | 128.6k / 129.0k, 22.9 / 22.8 | 129.7k / 130.5k, 22.7 / 22.5 | 38.3k / 38.4k, 26.0 / 26.0 |
+| p1 c=64 | 8.0k / 8.0k, 235 / 227 | 147.8k / 146.8k, 20.3 / 20.5 | 147.8k / 147.2k, 20.4 / 20.5 | 37.2k / 37.5k, 26.6 / 26.5 |
+| newconn c=16 | 708 / 698, 1962 / 1960 | 5.3k / 5.3k, 275 / 272 | 5.3k / 5.3k, 269 / 272 | 3.3k / 3.3k, 280 / 281 |
+| newconn c=64 | 591 / 573, 2197 / 2231 | 6.9k / 6.9k, 320 / 321 | 7.1k / 7.5k, 318 / 316 | 2.7k / 2.7k, 324 / 324 |
+| resume c=16 | 569 / 561, 2295 / 2306 | 5.5k / 5.5k, 256 / 258 | 5.5k / 5.5k, 258 / 256 | 2.9k / 3.0k, 301 / 293 |
+| resume c=64 | 526 / 510, 2411 / 2456 | 7.4k / 7.8k, 297 / 292 | 7.2k / 7.0k, 296 / 297 | 2.7k / 2.8k, 320 / 311 |
+
+Requests that took 900 ms or more (a lost first-flight datagram): main 4–8 per new-connection
+run, exp 1 in one resume c=64 run, branch and nginx none.
+
+How to read it:
+
+- **Network.framework's QUIC is single-threaded.** It keeps about one core busy however many
+  connections there are: 8k keep-alive req/s at 221–235 µs each, and about 2 ms of CPU per new
+  connection (0.5–0.7k a second). It issues no session tickets, so `resume` is a full handshake
+  too. Photon can only shard its state per connection (#0211); it cannot spread the QUIC work.
+- **The ngtcp2 engines use all cores.** macOS does not spread one UDP port over several
+  sockets, so shard 0 owns the listening socket and hands each new client to an engine, which
+  opens a UDP socket on the same port *connected* to that client (#0214); the kernel then
+  delivers that client's datagrams straight to the engine's own socket, and every engine runs
+  on its own core with no shared lock (docs/PRIORITY.md). Engines are packed: new clients go to
+  the first engine that is not busy, so light load runs on few engines (#0217, #0222).
+- **Against nginx** (one worker): keep-alive 3.4× (c=16) and 3.9× (c=64) the requests a
+  second at 13–23% less CPU per request; new connections 1.6× (c=16) and 2.6–2.8× (c=64) at
+  the same or less CPU per connection (269–272 against 280; 316–318 against 324); resumed
+  connections 1.9× and 2.6× at 6–14% less CPU (256–258 against 293–301; 296–297 against
+  311–320).
+- **#0226 against exp:** within noise on every case (newconn 269–272 / 316–318 µs against
+  272–275 / 320–321; resume 256–258 / 296–297 against 256–258 / 292–297). Removing two
+  allocations per handed-off connection on shard 0 (and their cross-thread frees) is below
+  what this machine can resolve; it is a correctness-of-design change (no allocator traffic
+  between engines), not a measurable speed-up.
+
+The `http3` settings a user can tune (docs/guide/http3.md):
+
+| key | default | what it does |
+|---|---|---|
+| `engine` | `ngtcp2` in builds with the `NGTCP2` trait, else `network` | QUIC implementation: `network` is Network.framework (one core), `ngtcp2` Photon's engines |
+| `engineThreads` | `0` (one per core) | ngtcp2 engine threads per listener |
+| `packEngines` | `true` | give new clients to as few engines as the load keeps busy; `false` spreads them by address hash |
+| `burstEngines` | `3` | how many engines a burst of new clients fills before spreading further (shard 0 last) |
+| `packShortConnections` | `true` | judge "busy" over 4 ms, not 1 ms, so short connections pack onto fewer engines: less CPU per connection; `false` gives 10–40% more new connections a second at 15–27% more CPU each |
+| `reusePathSockets` | `true` | keep an ended client path's connected socket for the next new client (up to 32 per engine) instead of closing it |
