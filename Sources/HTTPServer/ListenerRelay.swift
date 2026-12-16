@@ -182,19 +182,61 @@ final class AcceptRelay<Element: Sendable>: Sendable {
     }
 }
 
-/// A byte-stream listener behind an ``AcceptRelay`` (#0144).
+/// The connections of a relayed listener: the base listener's own iterator when it is a
+/// ``DetachableListener`` (#0208: no relay task, no hand-off per connection), the relay's
+/// otherwise.
+struct RelayedConnections<Base: AsyncSequence>: AsyncSequence
+where Base.Element: Sendable, Base.Failure == any Error {
+    typealias Element = Base.Element
+    typealias Failure = any Error
+
+    enum Source {
+        case direct(Base)
+        case relay(AcceptRelay<Base.Element>)
+    }
+
+    let source: Source
+
+    func makeAsyncIterator() -> Iterator {
+        switch source {
+        case .direct(let base): Iterator(direct: base.makeAsyncIterator(), relay: nil)
+        case .relay(let relay): Iterator(direct: nil, relay: AcceptRelay.Connections(relay: relay).makeAsyncIterator())
+        }
+    }
+
+    struct Iterator: AsyncIteratorProtocol {
+        var direct: Base.AsyncIterator?
+        var relay: AcceptRelay<Base.Element>.Connections.Iterator?
+
+        mutating func next() async throws -> Element? {
+            if var relay { return try await relay.next() }
+            guard var iterator = direct else { return nil }
+            defer { direct = iterator }
+            return try await iterator.next()
+        }
+    }
+}
+
+/// A byte-stream listener that can be handed to the next generation (#0144): directly when it
+/// is a ``DetachableListener`` (the Network.framework listeners, #0208), behind an
+/// ``AcceptRelay`` otherwise.
 final class RelayedListener<Base: TransportListener>: TransportListener, ListenerRelay {
     typealias Transport = Base.Transport
     let base: Base
     let relay: AcceptRelay<Base.Transport>
+    /// The base listener, when it can detach its own accept loop.
+    let detachable: (any DetachableListener)?
 
     init(_ base: Base) {
         self.base = base
+        detachable = base as? any DetachableListener
         relay = AcceptRelay { transport in await transport.close(.shutdown) }
     }
 
     func listen() async throws -> TransportAddress { try await base.listen() }
-    var connections: AcceptRelay<Base.Transport>.Connections { .init(relay: relay) }
+    var connections: RelayedConnections<Base.Connections> {
+        RelayedConnections(source: detachable == nil ? .relay(relay) : .direct(base.connections))
+    }
 
     func close() async {
         await base.close()
@@ -202,23 +244,34 @@ final class RelayedListener<Base: TransportListener>: TransportListener, Listene
         await relay.finish(nil)
     }
 
-    func run() async { await relay.run(base.connections) }
-    func detach() { relay.detach() }
+    func run() async {
+        guard detachable == nil else { return }
+        await relay.run(base.connections)
+    }
+
+    func detach() {
+        if let detachable { detachable.detach() } else { relay.detach() }
+    }
 }
 
-/// A multiplexed listener behind an ``AcceptRelay`` (#0144).
+/// A multiplexed listener that can be handed to the next generation (#0144), as
+/// ``RelayedListener``.
 final class RelayedMultiplexedListener<Base: MultiplexedTransportListener>: MultiplexedTransportListener, ListenerRelay {
     typealias Connection = Base.Connection
     let base: Base
     let relay: AcceptRelay<Base.Connection>
+    let detachable: (any DetachableListener)?
 
     init(_ base: Base) {
         self.base = base
+        detachable = base as? any DetachableListener
         relay = AcceptRelay { connection in await base.refuse(connection) }
     }
 
     func listen() async throws -> TransportAddress { try await base.listen() }
-    var connections: AcceptRelay<Base.Connection>.Connections { .init(relay: relay) }
+    var connections: RelayedConnections<Base.Connections> {
+        RelayedConnections(source: detachable == nil ? .relay(relay) : .direct(base.connections))
+    }
     func connectionInfo(_ connection: Base.Connection) -> ConnectionInfo { base.connectionInfo(connection) }
     func refuse(_ connection: Base.Connection) async { await base.refuse(connection) }
 
@@ -227,6 +280,12 @@ final class RelayedMultiplexedListener<Base: MultiplexedTransportListener>: Mult
         await relay.finish(nil)
     }
 
-    func run() async { await relay.run(base.connections) }
-    func detach() { relay.detach() }
+    func run() async {
+        guard detachable == nil else { return }
+        await relay.run(base.connections)
+    }
+
+    func detach() {
+        if let detachable { detachable.detach() } else { relay.detach() }
+    }
 }

@@ -119,7 +119,7 @@ public struct HTTP3: MultiplexedConnectionProtocol {
         }
         let driver = H3ConnectionDriver(
             transport: t, handler: handler, context: context, configuration: configuration, tracker: tracker)
-        await driver.run()
+        await LoopTimer.withConnectionTimers { await driver.run() }   // #0208: off the loops (Network.framework QUIC)
     }
 }
 

@@ -81,7 +81,7 @@ public final class QUICListener: Sendable {
             throw TransportError(error)
         }
         queue = DispatchQueue(label: "sws.quic.listener")
-        let core = Core(configuration: configuration)
+        let core = Core(configuration: configuration, queue: queue)
         self.core = core
 
         listener.stateUpdateHandler = { [core, weak listener] state in
@@ -99,61 +99,33 @@ public final class QUICListener: Sendable {
     /// Binds and starts listening; returns the bound port once the listener is ready.
     @discardableResult
     public func start() async throws -> UInt16 {
-        let alreadyStarted = core.state.withLock { state in
-            defer { state.started = true }
-            return state.started
-        }
-        if !alreadyStarted { listener.start(queue: queue) }
-        try await withTaskCancellationHandler {
-            try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Void, any Error>) in
-                let immediate: Result<Void, any Error>? = core.state.withLock { state in
-                    switch state.phase {
-                    case .ready: return .success(())
-                    case .failed(let error): return .failure(error)
-                    case .closed: return .failure(TransportError.closed)
-                    case .setup:
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        state.readyWaiters.append(continuation)
-                        return nil
-                    }
-                }
-                if let immediate { continuation.resume(with: immediate) }
-            }
-        } onCancel: {
-            listener.cancel()
-        }
-        return core.state.withLock { $0.port }
+        try await core.accept.start({ [listener, queue] in listener.start(queue: queue) },
+                                    onCancel: { [listener] in listener.cancel() })
     }
 
     /// The bound UDP port (0 until the listener is ready).
-    public var port: UInt16 { core.state.withLock { $0.port } }
+    public var port: UInt16 { core.accept.read { $0.port } }
 
     /// Connections closed because the pending-accept queue was full.
-    public var rejectedConnectionCount: Int { core.state.withLock { $0.rejected } }
+    public var rejectedConnectionCount: Int { core.accept.read { $0.rejected } }
 
     /// Connections handed over by Network.framework and not yet taken by ``connections``.
-    public var pendingConnectionCount: Int { core.state.withLock { $0.pendingCount } }
+    public var pendingConnectionCount: Int { core.accept.read { $0.pendingCount } }
 
     /// Accepted, usable connections in the order they became usable. One consumer at a time.
-    /// Iteration ends when the listener is closed and throws if it fails.
+    /// Iteration ends when the listener is closed and throws if it fails, or returns `nil`
+    /// after ``detach()``.
     public var connections: Connections { Connections(core: core) }
 
     /// Stops listening, closes connections not yet taken, and ends ``connections``.
     /// Connections already taken are unaffected. Idempotent.
     public func close() async {
-        let (pending, first) = core.markClosed()
+        let (pending, first) = await core.accept.markClosed()
         for connection in pending {
             await connection.close(applicationError: configuration.closeApplicationError)
         }
         guard first else { return }
-        await withUnsafeContinuation { (continuation: UnsafeContinuation<Void, Never>) in
-            let done = core.state.withLock { state -> Bool in
-                if state.didCancel { return true }
-                state.cancelWaiters.append(continuation)
-                return false
-            }
-            if done { continuation.resume() } else { listener.cancel() }
-        }
+        await core.accept.waitUntilCancelled { [listener] in listener.cancel() }
     }
 
     // MARK: Connections
@@ -163,19 +135,20 @@ public final class QUICListener: Sendable {
         public typealias Failure = any Error
         let core: Core
 
-        public func makeAsyncIterator() -> Iterator { Iterator(core: core) }
+        public func makeAsyncIterator() -> Iterator { Iterator(core: core, epoch: core.accept.currentEpoch) }
 
         public struct Iterator: AsyncIteratorProtocol {
             public typealias Element = QUICConnection
             public typealias Failure = any Error
             let core: Core
+            let epoch: UInt64
 
             public mutating func next() async throws -> QUICConnection? {
-                try await core.next()
+                try await core.accept.next(epoch: epoch)
             }
 
             public mutating func next(isolation actor: isolated (any Actor)?) async throws -> QUICConnection? {
-                try await core.next()
+                try await core.accept.next(epoch: epoch)
             }
         }
     }
@@ -183,72 +156,35 @@ public final class QUICListener: Sendable {
 
 // MARK: - Core
 
+extension QUICListener: DetachableListener {
+    /// Ends the current ``connections`` iteration (its `next()` returns `nil`) without closing
+    /// the listener; a new iterator continues with the connections that follow (#0144).
+    public func detach() { core.accept.detach() }
+}
+
 extension QUICListener {
-    enum Phase {
-        case setup
-        case ready
-        case failed(TransportError)
-        case closed
-    }
-
+    /// The listener's accept state, confined to its queue (#0208): `newConnectionGroupHandler`
+    /// and each connection's usability hop run there, so nothing per connection takes a lock.
     final class Core: Sendable {
-        struct State {
-            var phase: Phase = .setup
-            var started = false
-            var port: UInt16 = 0
-            var readyWaiters: [UnsafeContinuation<Void, any Error>] = []
-            /// Connections still in the handshake, keyed by identity (holding them keeps them
-            /// alive).
-            var preparing: [ObjectIdentifier: QUICConnection] = [:]
-            var ready: [QUICConnection] = []
-            var readyHead = 0
-            var consumer: UnsafeContinuation<QUICConnection?, any Error>?
-            var rejected = 0
-            var closeCalled = false
-            var didCancel = false
-            var cancelWaiters: [UnsafeContinuation<Void, Never>] = []
-
-            var pendingCount: Int { preparing.count + ready.count - readyHead }
-
-            mutating func popReady() -> QUICConnection? {
-                guard readyHead < ready.count else { return nil }
-                let connection = ready[readyHead]
-                readyHead += 1
-                if readyHead == ready.count {
-                    ready.removeAll(keepingCapacity: true)
-                    readyHead = 0
-                } else if readyHead >= 32 && readyHead * 2 >= ready.count {
-                    ready.removeFirst(readyHead)
-                    readyHead = 0
-                }
-                return connection
-            }
-        }
-
-        let state = Mutex(State())
+        let accept: NWAcceptQueue<QUICConnection>
         let configuration: Configuration
 
-        init(configuration: Configuration) {
+        init(configuration: Configuration, queue: DispatchQueue) {
             self.configuration = configuration
+            accept = NWAcceptQueue(queue: queue, limit: configuration.pendingConnectionLimit)
         }
 
-        // MARK: Accept
+        // MARK: Accept (on the listener queue)
 
         /// `newConnectionGroupHandler`: admit the connection into the bounded queue or close it.
         func accept(_ group: NWConnectionGroup) {
-            let admitted = state.withLock { state -> Bool in
-                guard case .ready = state.phase, !state.closeCalled,
-                      state.pendingCount < configuration.pendingConnectionLimit
-                else {
-                    state.rejected += 1
-                    return false
-                }
-                return true
-            }
-            let box = SettleBox()
+            let admitted = accept.admit()
+            let box = NWSettleBox()
             var onUsable: (@Sendable (Bool) -> Void)?
             if admitted {
-                onUsable = { [self] usable in self.settled(box.id, usable: usable) }
+                let queue = accept.queue
+                // On the connection's own queue: hop to the listener queue (#0208).
+                onUsable = { [self] usable in queue.async { self.settled(box.id, usable: usable) } }
             }
             // The peer's address, so requests see it from the start (a proxy's
             // X-Forwarded-For, #0124); streams fill it in later otherwise.
@@ -261,125 +197,26 @@ extension QUICListener {
                 connection.core.abandon()
                 return
             }
-            let id = ObjectIdentifier(connection)
-            box.set(id)
-            state.withLock { $0.preparing[id] = connection }
+            box.id = ObjectIdentifier(connection)
+            accept.prepare(connection)
             connection.startGroup()
         }
 
         /// A connection became usable (hand it over) or ended before that (drop it).
         private func settled(_ id: ObjectIdentifier?, usable: Bool) {
-            guard let id else { return }
-            let handoff = state.withLock { state -> (UnsafeContinuation<QUICConnection?, any Error>, QUICConnection)? in
-                guard let connection = state.preparing.removeValue(forKey: id) else { return nil }
-                guard usable, !state.closeCalled else { return nil }
-                if let consumer = state.consumer {
-                    state.consumer = nil
-                    return (consumer, connection)
-                }
-                state.ready.append(connection)
-                return nil
-            }
-            if let (consumer, connection) = handoff { consumer.resume(returning: connection) }
-        }
-
-        // MARK: Consume
-
-        func next() async throws -> QUICConnection? {
-            try await withTaskCancellationHandler {
-                try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<QUICConnection?, any Error>) in
-                    let immediate: Result<QUICConnection?, any Error>? = state.withLock { state in
-                        if let connection = state.popReady() { return .success(connection) }
-                        if state.closeCalled { return .success(nil) }
-                        switch state.phase {
-                        case .failed(let error): return .failure(error)
-                        case .closed: return .success(nil)
-                        case .setup, .ready: break
-                        }
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        precondition(state.consumer == nil, "QUICListener.connections: concurrent next() calls")
-                        state.consumer = continuation
-                        return nil
-                    }
-                    if let immediate { continuation.resume(with: immediate) }
-                }
-            } onCancel: {
-                let consumer = state.withLock { state in
-                    defer { state.consumer = nil }
-                    return state.consumer
-                }
-                consumer?.resume(throwing: CancellationError())
-            }
-        }
-
-        // MARK: Close
-
-        /// Returns the connections not yet taken and whether this was the first close.
-        func markClosed() -> ([QUICConnection], Bool) {
-            let taken = state.withLock { state -> ([QUICConnection], UnsafeContinuation<QUICConnection?, any Error>?, Bool) in
-                let first = !state.closeCalled
-                state.closeCalled = true
-                var pending = Array(state.preparing.values)
-                pending += state.ready[state.readyHead...]
-                state.preparing = [:]
-                state.ready = []
-                state.readyHead = 0
-                defer { state.consumer = nil }
-                return (pending, state.consumer, first)
-            }
-            taken.1?.resume(returning: nil)
-            return (taken.0, taken.2)
+            guard let id, let connection = accept.removePreparing(id), usable else { return }
+            accept.deliver(connection)
         }
 
         // MARK: State
 
         func handle(_ newState: NWListener.State, listener: NWListener?) {
-            switch newState {
-            case .ready:
-                let port = listener?.port?.rawValue ?? 0
-                let waiters = state.withLock { state in
-                    if case .setup = state.phase { state.phase = .ready }
-                    state.port = port
-                    defer { state.readyWaiters = [] }
-                    return state.readyWaiters
-                }
-                for waiter in waiters { waiter.resume() }
-            case .waiting(let error), .failed(let error):
-                let mapped = TransportError(error)
-                let (waiters, consumer) = state.withLock { state in
-                    state.phase = .failed(mapped)
-                    defer { state.readyWaiters = []; state.consumer = nil }
-                    return (state.readyWaiters, state.consumer)
-                }
-                for waiter in waiters { waiter.resume(throwing: mapped) }
-                consumer?.resume(throwing: mapped)
-                listener?.cancel()
-            case .cancelled:
-                let (readyWaiters, consumer, cancelWaiters) = state.withLock { state in
-                    if case .failed = state.phase {} else { state.phase = .closed }
-                    state.didCancel = true
-                    defer { state.readyWaiters = []; state.consumer = nil; state.cancelWaiters = [] }
-                    return (state.readyWaiters, state.consumer, state.cancelWaiters)
-                }
-                for waiter in readyWaiters { waiter.resume(throwing: TransportError.closed) }
-                consumer?.resume(returning: nil)
-                for waiter in cancelWaiters { waiter.resume() }
+            accept.handle(newState, listener: listener)
+            if case .cancelled = newState {
                 listener?.stateUpdateHandler = nil
                 listener?.newConnectionGroupHandler = nil
-            case .setup:
-                break
-            @unknown default:
-                break
             }
         }
-    }
-
-    /// Carries a connection's identity into its own usability callback, which is created
-    /// before the connection exists.
-    final class SettleBox: Sendable {
-        private let storage = Mutex<ObjectIdentifier?>(nil)
-        var id: ObjectIdentifier? { storage.withLock { $0 } }
-        func set(_ id: ObjectIdentifier) { storage.withLock { $0 = id } }
     }
 }
 #endif
