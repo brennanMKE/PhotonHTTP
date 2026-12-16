@@ -70,7 +70,7 @@ Tests and local checks therefore bind loopback and port 0.
 | `http3.qpackMaxTableCapacity` | integer 0–1048576 | `0` | QPACK dynamic table offered to clients; `0` decodes with the static table only |
 | `http3.qpackBlockedStreams` | integer 0–1000 | `0` | Request streams that may wait for QPACK inserts at once (only with a table) |
 | `http3.engineThreads` | integer 0–255 | `0` | ngtcp2 QUIC engine threads per listener; `0` = one per core, as many as the event loops. On Linux each engine has its own UDP socket on the port; on macOS (NGTCP2 trait) each client address gets a connected UDP socket on the engine that owns it (#0214). Network.framework ignores it |
-| `http3.engine` | `"network"` or `"ngtcp2"` | `network` on macOS, `ngtcp2` on Linux | QUIC implementation; `ngtcp2` on macOS needs a build with the `NGTCP2` trait |
+| `http3.engine` | `"network"` or `"ngtcp2"` | `ngtcp2` on Linux and in macOS builds with the `NGTCP2` trait (#0214), else `network` | QUIC implementation; `ngtcp2` on macOS needs a build with the `NGTCP2` trait |
 
 The full config reference is in [Running on a Mac](running-on-a-mac.md#tls-http2-and-http3).
 `http3` is a restart-only key: `SIGHUP` reports a change to it and ignores it.
