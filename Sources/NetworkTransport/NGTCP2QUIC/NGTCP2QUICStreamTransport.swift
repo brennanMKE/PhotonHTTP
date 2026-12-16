@@ -1,9 +1,11 @@
-#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+// ngtcp2 QUIC (#0162): on Linux with OpenSSL, and on macOS with the NGTCP2 trait next to
+// Network.framework's QUIC (#0186). Both only with the HTTP3 trait.
+#if HTTP3 && canImport(CNGTCP2) && ((os(Linux) && OpenSSL) || NGTCP2)
 public import HTTPCore
 import CNGTCP2
 import Synchronization
 
-/// One QUIC stream of a Linux ``QUICConnection`` (M19 #0162).
+/// One QUIC stream of a Linux ``NGTCP2QUICConnection`` (M19 #0162).
 ///
 /// ## Buffers and flow control
 ///
@@ -22,15 +24,15 @@ import Synchronization
 ///
 /// ## Threads (#0191)
 ///
-/// The connection's tasks normally run on its engine's thread (``QUICEngine``), so these calls
+/// The connection's tasks normally run on its engine's thread (``NGTCP2QUICEngine``), so these calls
 /// reach ngtcp2 directly and only mark the connection for the engine's end-of-pass flush. From
-/// any other thread they queue the same work with ``QUICEngine/perform(_:)``. The `state` lock
+/// any other thread they queue the same work with ``NGTCP2QUICEngine/perform(_:)``. The `state` lock
 /// is this stream's own: only the stream's task and its engine take it.
-public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortObserving,
+public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortObserving,
     @unchecked Sendable {
     // @unchecked: all mutable state is in `state`; `chunks` memory is freed on the engine thread.
 
-    let connection: QUICConnection
+    let connection: NGTCP2QUICConnection
     let id: Int64
     public var streamID: UInt64 { UInt64(id) }
 
@@ -72,10 +74,10 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
     }
     let state = Mutex(State())
     /// Credit taken by the reader and not yet granted (engine-confined; see
-    /// ``QUICConnection/queueCredit(_:for:)``).
+    /// ``NGTCP2QUICConnection/queueCredit(_:for:)``).
     var pendingCredit: UInt64 = 0
 
-    init(connection: QUICConnection, id: Int64) {
+    init(connection: NGTCP2QUICConnection, id: Int64) {
         self.connection = connection
         self.id = id
     }

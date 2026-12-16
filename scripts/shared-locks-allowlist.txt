@@ -85,7 +85,7 @@ Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.state  per co
 # --- HTTPCore
 Sources/HTTPCore/BlockingPool.swift|BlockingPool.mutex  blocking-pool miss path: the approved exception of #0205 (cache misses, handler blocking{}); see the findings file for large-file reads.
 Sources/HTTPCore/BlockingPool.swift|BlockingPool.sharedRequest  startup-reload-shutdown: one-time configuration of the shared pool.
-Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log; see the findings file for the Linux QUIC accept queue.
+Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log; see the findings file for the ngtcp2 QUIC listener's accept queue.
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.flag  startup-reload-shutdown: written once by trigger(); per request a load of a line nobody writes.
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.single  per connection: server-wide signals use init(perShard:); single-list signals belong to one connection or stream.
 Sources/HTTPCore/LoopTimer.swift|TimerNode.state  per connection: one node per sleep; its task, its canceller and its wheel's owner.
@@ -104,13 +104,11 @@ Sources/NetworkTransport/BSDEventLoop.swift|KQueueTarget.epollRegistered  per co
 Sources/NetworkTransport/BSDEventLoop.swift|WorkerIndices.borrowed  startup-reload-shutdown: taken only when a QUIC engine starts and ends.
 Sources/NetworkTransport/BSDSocketCore.swift|SocketCore.state  per connection: one per socket; its tasks and its owning loop's eventFired.
 Sources/NetworkTransport/BSDSocketListener.swift|BSDSocketListener.state  per loop: one per listener, taken per accept only by its single accept loop, plus start, close and statistics.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICConnection.swift|QUICConnection.shared  per connection: its own engine callbacks and its task.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICEngine.swift|QUICEngine.commands  per loop: one per engine; only cross-thread perform, stopListening and the drain (connection tasks run on the engine).
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICEngine.swift|QUICEngine.commandsPending  per loop: set with a cross-thread perform, read once per engine pass.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICEngine.swift|QUICEngine.started  startup-reload-shutdown: stored at start, read in deinit.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICListener.swift|QUICListener.closed  startup-reload-shutdown: start and close.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICListener.swift|QUICListener.engine  startup-reload-shutdown: start, port, once per accept loop, close.
-Sources/NetworkTransport/LinuxQUIC/LinuxQUICStreamTransport.swift|QUICStreamTransport.state  per stream: the stream's task and its engine.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICConnection.swift|NGTCP2QUICConnection.shared  per connection: its own engine callbacks and its task.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.started  startup-reload-shutdown: stored at start, read in deinit.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.engines  startup-reload-shutdown: the listener's shard list (#0186), written at start; read by port, once per accept loop (connections) and close. The engines never take it.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.state  per stream: the stream's task and its engine.
 Sources/NetworkTransport/QUICConnection.swift|QUICConnection.Core.state  per connection: its own NW callbacks (own serial queue) and its tasks.
 Sources/NetworkTransport/QUICListener.swift|QUICListener.SettleBox.storage  per connection: one box per accepted group, written once, read at settle.
 Sources/NetworkTransport/QUICStreamTransport.swift|QUICStreamTransport.Core.state  per stream: that stream's NW callbacks and its task.

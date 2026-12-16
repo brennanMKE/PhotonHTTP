@@ -246,6 +246,22 @@ import Testing
         #expect(ServerSettings.HTTP3Settings().altSvcMaxAge == 86_400)
     }
 
+    /// #0186: `engineThreads` and `engine` (which QUIC implementation serves HTTP/3).
+    @Test func http3EngineKeys() throws {
+        let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
+        let defaults = try #require(try parse("{\(tls), \"http3\": true}").settings.http3)
+        #expect(defaults.engineThreads == 1)
+        #expect(defaults.engine == .platformDefault)
+        let file = try parse("{\(tls), \"http3\": {\"engine\": \"ngtcp2\", \"engineThreads\": 0}}")
+        #expect(file.warnings.isEmpty, "\(file.warnings)")
+        #expect(file.settings.http3?.engine == .ngtcp2)
+        #expect(file.settings.http3?.engineThreads == 0)
+        #expect(try parse("{\(tls), \"http3\": {\"engine\": \"network\"}}").settings.http3?.engine == .network)
+        for bad in [#"{"engine": "msquic"}"#, #"{"engine": 1}"#, #"{"engineThreads": 256}"#] {
+            #expect(throws: ConfigFileError.self, "\(bad)") { try parse("{\(tls), \"http3\": \(bad)}") }
+        }
+    }
+
     /// #0106/#0124: the QPACK dynamic table is off unless `http3` sets a capacity.
     @Test func http3QPACKDynamicTableKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
