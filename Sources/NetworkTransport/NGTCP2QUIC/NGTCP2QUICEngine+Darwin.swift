@@ -62,9 +62,15 @@ extension NGTCP2QUICEngine {
 
     /// Waits up to `timeout` ms (-1: forever) for the engine's descriptors and handles what is
     /// ready: the wake pipe, the listener socket and the paths' sockets.
-    func waitForEvents(timeout: Int32) -> Int32 {
+    ///
+    /// A blocking wait (`blocking`) counts as idle time in the engine's busy share (#0217)
+    /// before the events are handled (#0221): a new path routed, or a connection accepted,
+    /// right after a long sleep must not see that sleep as busy time.
+    func waitForEvents(timeout: Int32, blocking: Bool) -> Int32 {
         var spec = timespec(tv_sec: Int(timeout / 1000), tv_nsec: Int(timeout % 1000) * 1_000_000)
+        let blockedAt = blocking ? Libc.uptimeNanoseconds() : 0
         let count = timeout < 0 ? kevent(kq, nil, 0, kqEvents, Self.kqEventCapacity, nil) : kevent(kq, nil, 0, kqEvents, Self.kqEventCapacity, &spec)
+        if blocking { load.idled(from: blockedAt, to: Libc.uptimeNanoseconds()) }
         guard count > 0 else { return count }
         for index in 0..<Int(count) {
             let ready = Int32(kqEvents[index].ident)

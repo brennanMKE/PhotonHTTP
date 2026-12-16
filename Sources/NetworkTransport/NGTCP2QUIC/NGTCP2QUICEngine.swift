@@ -460,12 +460,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // kqueue (#0214): the wake pipe, the listener and the connections' own sockets.
             // A blocking wait is timed (#0217): the engine's busy share decides whether it takes
             // more client paths.
-            let blockedAt = block ? Libc.uptimeNanoseconds() : 0
-            let ready = waitForEvents(timeout: timeout)
-            if block {
-                runQueue.didWake()
-                load.idled(from: blockedAt, to: Libc.uptimeNanoseconds())
-            }
+            let ready = waitForEvents(timeout: timeout, blocking: block)
+            if block { runQueue.didWake() }
             if ready < 0 && errno != EINTR { break }
             #endif
             handleExpiries(&due)

@@ -2,6 +2,7 @@
 import Darwin
 import HTTPCore
 @testable import NetworkTransport
+import Synchronization
 import Testing
 
 /// The ngtcp2 QUIC listener on macOS, next to Network.framework's (#0186), with a
@@ -110,12 +111,14 @@ import Testing
     }
 
     /// #0217: an engine that is busy passes new clients on. After its echo, each connection
-    /// keeps its engine busy for 30 ms (CPU-bound work in 1 ms slices, as a heavy handler
-    /// would), so clients that connect one at a time still land on more than one engine.
+    /// keeps its engine busy (CPU-bound work in 1 ms slices, as a heavy handler would) until
+    /// every client has connected, so clients that connect one at a time still land on more
+    /// than one engine. Busy until released, not for a fixed time (#0221): a fixed 30 ms ended
+    /// before the next client arrived when the machine was loaded, and nothing spilled.
     @Test(.timeLimit(.minutes(1)))
     func aBusyEngineSpillsNewClientsToTheNext() async throws {
-        let counts = try await Self.acceptCounts(engines: 4, pack: true, clients: 8, busyMilliseconds: 30)
-        #expect(counts.reduce(0, +) == 8)
+        let counts = try await Self.acceptCounts(engines: 4, pack: true, clients: 4, busyUntilDone: true)
+        #expect(counts.reduce(0, +) == 4)
         #expect(counts.filter { $0 > 0 }.count > 1, "spilled: \(counts)")
     }
 
@@ -159,9 +162,9 @@ import Testing
     }
 
     /// Connects `clients` one at a time to a listener of `engines` engines; each echoes one
-    /// stream, then keeps its engine busy for `busyMilliseconds`. Returns how many connections
-    /// each engine accepted.
-    static func acceptCounts(engines: Int, pack: Bool, clients: Int, busyMilliseconds: Int = 0) async throws -> [Int] {
+    /// stream, then, with `busyUntilDone`, keeps its engine busy until the last client is done
+    /// (at most 20 s). Returns how many connections each engine accepted.
+    static func acceptCounts(engines: Int, pack: Bool, clients: Int, busyUntilDone: Bool = false) async throws -> [Int] {
         let (identity, _) = try quicTestIdentity()
         var quic = testQUICConfiguration()
         quic.engineThreads = engines
@@ -170,6 +173,7 @@ import Testing
         let port = try await listener.start()
         let acceptors = try listener.loopAcceptors()
         let clientQUIC = testQUICConfiguration()
+        let done = Atomic<Bool>(false)
         return try await withThrowingTaskGroup(of: Int.self) { group in
             for acceptor in acceptors {
                 group.addTask(executorPreference: acceptor.executor) {
@@ -183,7 +187,8 @@ import Testing
                                     let request = try await receiveAll(peer)
                                     try await peer.send(request, endOfStream: true)
                                     // CPU-bound on the engine thread, yielding every 1 ms.
-                                    for _ in 0..<busyMilliseconds {
+                                    let deadline = Libc.uptimeNanoseconds() + 20_000_000_000
+                                    while busyUntilDone && !done.load(ordering: .relaxed) && Libc.uptimeNanoseconds() < deadline {
                                         let until = Libc.uptimeNanoseconds() + 1_000_000
                                         while Libc.uptimeNanoseconds() < until {}
                                         await Task.yield()
@@ -206,6 +211,7 @@ import Testing
                     await client.close(applicationError: 0x100)
                     try await Task.sleep(for: .milliseconds(2))   // past the burst window
                 }
+                done.store(true, ordering: .relaxed)
                 await listener.close()
                 return -1
             }
