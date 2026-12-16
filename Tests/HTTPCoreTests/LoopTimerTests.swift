@@ -59,7 +59,7 @@ private final class TestLoop: TaskExecutor, @unchecked Sendable {
     }
 }
 
-@Suite("LoopTimer (#0169, #0187)")
+@Suite("LoopTimer (#0169, #0187, #0208)")
 struct LoopTimerTests {
     // MARK: Off a loop (timer shards)
 
@@ -141,15 +141,118 @@ struct LoopTimerTests {
         #expect(!shard.isRunning)
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<500 { group.addTask { try? await shard.sleep(for: .seconds(60)) } }
-            while shard.count < 500 { await Task.yield() }
+            while shard.count < 500 { try? await Task.sleep(for: .milliseconds(5)) }
             #expect(shard.isRunning)
             group.cancelAll()
         }
-        #expect(shard.count == 0)
+        // Each sleep was a connection of its own: dropped at the shard's next scan.
+        try await waitUntil { shard.count == 0 }
         try await shard.sleep(for: .milliseconds(10))
-        let deadline = ContinuousClock.now + .seconds(5)
-        while shard.isRunning && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitUntil { !shard.isRunning }
         #expect(!shard.isRunning)
+    }
+
+    // MARK: Per-connection timers (#0208)
+
+    /// A connection registers with its shard once, however many sleeps it makes.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionRegistersOnceForAllItsSleeps() async throws {
+        let shard = TimerShard()
+        let timers = ConnectionTimers(shard: shard)
+        try await ConnectionTimers.$current.withValue(timers) {
+            for _ in 0..<10 { try await LoopTimer.sleep(for: .milliseconds(3)) }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for ms in [5, 1, 3, 8] { group.addTask { try await LoopTimer.sleep(for: .milliseconds(ms)) } }
+                try await group.waitForAll()
+            }
+        }
+        #expect(timers.registrations == 1)
+        #expect(timers.count == 0)
+        timers.close()
+        try await waitUntil { shard.count == 0 }
+    }
+
+    /// One connection's concurrent sleeps fire in deadline order, none early.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionSleepsFireInDeadlineOrder() async throws {
+        let order = try await connectionScope { _ in
+            try await withThrowingTaskGroup(of: Int.self) { group in
+                for (index, ms) in [120, 10, 60, 30].enumerated() {
+                    group.addTask {
+                        let clock = ContinuousClock()
+                        let elapsed = try await clock.measure { try await LoopTimer.sleep(for: .milliseconds(ms)) }
+                        #expect(elapsed >= .milliseconds(ms))
+                        return index
+                    }
+                }
+                var order: [Int] = []
+                for try await index in group { order.append(index) }
+                return order
+            }
+        }
+        #expect(order == [1, 3, 2, 0])
+    }
+
+    /// A connection's cancelled sleeps leave its list at once; once its scope ends its shard
+    /// drops it, and the shard's thread exits when idle.
+    @Test(.timeLimit(.minutes(1)))
+    func closedConnectionHoldsNoTimerMemory() async throws {
+        let shard = TimerShard(idleExit: .milliseconds(100))
+        let timers = ConnectionTimers(shard: shard)
+        await ConnectionTimers.$current.withValue(timers) {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<200 { group.addTask { try? await LoopTimer.sleep(for: .seconds(60)) } }
+                while timers.count < 200 { try? await Task.sleep(for: .milliseconds(5)) }
+                group.cancelAll()
+            }
+        }
+        #expect(timers.count == 0)
+        #expect(timers.registrations == 1)
+        try await waitUntil { shard.count == 1 }
+        timers.close()
+        try await waitUntil { shard.count == 0 }
+        try await waitUntil { !shard.isRunning }
+        #expect(!shard.isRunning)
+    }
+
+    /// A sleep from a task that outlives its connection's scope still fires (it registers again).
+    @Test(.timeLimit(.minutes(1)))
+    func sleepAfterTheConnectionClosedStillFires() async throws {
+        let shard = TimerShard(idleExit: .milliseconds(50))
+        let timers = ConnectionTimers(shard: shard)
+        timers.close()
+        try await ConnectionTimers.$current.withValue(timers) {
+            try await LoopTimer.sleep(for: .milliseconds(5))
+            try await waitUntil { shard.count == 0 }
+            try await LoopTimer.sleep(for: .milliseconds(5))
+        }
+        #expect(timers.registrations == 2)
+        try await waitUntil { shard.count == 0 }
+    }
+
+    /// `withConnectionTimers` binds one per connection off the loops.
+    @Test(.timeLimit(.minutes(1)))
+    func withConnectionTimersBindsTheConnection() async throws {
+        nonisolated(unsafe) var bound: ConnectionTimers?
+        await LoopTimer.withConnectionTimers {
+            bound = ConnectionTimers.current
+            try? await LoopTimer.sleep(for: .milliseconds(2))
+        }
+        #expect(bound != nil)
+        #expect(bound?.registrations == 1)
+        #expect(ConnectionTimers.current == nil)
+    }
+
+    private func connectionScope<T: Sendable>(_ body: @Sendable (ConnectionTimers) async throws -> T) async throws -> T {
+        let timers = ConnectionTimers(shard: TimerShard())
+        defer { timers.close() }
+        return try await ConnectionTimers.$current.withValue(timers) { try await body(timers) }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(condition())
     }
 
     // MARK: On a loop (the loop's own wheel)

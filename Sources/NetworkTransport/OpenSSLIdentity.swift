@@ -257,20 +257,23 @@ func peerCertificateChain(of ssl: OpaquePointer) -> [[UInt8]]? {
 /// The identity the TLS listeners present, replaceable while they run (#0140): each new
 /// handshake takes the identity current at that moment; established connections keep theirs.
 public final class TLSIdentityStore: Sendable {
-    private let current: Mutex<TLSIdentity>
+    /// Read on every handshake without a lock; replaced only by a reload or a renewal (#0208).
+    /// Every identity published stays alive with the store (see ``PublishedValue``).
+    private let current: PublishedValue<TLSIdentity>
 
     public init(_ identity: TLSIdentity) {
-        current = Mutex(identity)
+        current = PublishedValue(identity)
     }
 
-    /// The identity new handshakes use.
+    /// The identity new handshakes use. Lock-free.
     public var identity: TLSIdentity {
-        current.withLock { $0 }
+        current.value
     }
 
-    /// Makes `identity` the one new handshakes present.
+    /// Makes `identity` the one new handshakes present. The replaced identity is kept until
+    /// the store is freed, so handshakes never lock (#0208).
     public func replace(with identity: TLSIdentity) {
-        current.withLock { $0 = identity }
+        current.replace(with: identity)
     }
 }
 

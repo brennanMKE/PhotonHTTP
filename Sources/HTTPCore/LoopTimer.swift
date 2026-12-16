@@ -1,3 +1,4 @@
+import Dispatch   // DispatchSemaphore only: the timer shards' wake-up (#0208)
 import Synchronization
 #if canImport(Darwin)
 import Darwin
@@ -14,14 +15,16 @@ import Musl
 ///   installed): the sleep goes into that loop's timer wheel, which only that thread touches.
 ///   No lock, no atomic shared with another connection, no wake-up: the loop checks the wheel in
 ///   its `kevent`/`epoll_wait` timeout, like nginx's per-worker timers.
-/// - **Anywhere else** (Network.framework's queues, the global pool): the sleep goes into one of
-///   N ``TimerShard``s, picked by the sleeping task, each with its own lock, wheel and thread.
-///   That lock is shared only by the tasks that hash to the same shard (O(shards), not one
-///   process-wide lock); the thread exits when its shard has been empty for a second.
+/// - **Anywhere else** (Network.framework's queues, the global pool): the sleep goes into its
+///   connection's ``ConnectionTimers`` (bound by ``withConnectionTimers(_:)``): the connection's
+///   own list and lock, and its own deadline word, which one of N ``TimerShard`` threads reads
+///   (#0208). The connection registers with the shard once, not per sleep. A sleep outside any
+///   connection gets a ``ConnectionTimers`` of its own.
 ///
 /// Like `SharedTimer` before it (#0169), a cancelled sleep resumes at once and its entry is
-/// removed, so a closed connection holds no timer memory. Deadlines fire at most one tick
-/// (``granularity``) late, so nearby deadlines coalesce into one wake.
+/// removed, so a closed connection holds no timer memory (off the loops, the connection's own
+/// record is dropped by its shard within ``TimerShard/reapInterval``). Loop deadlines fire at
+/// most one tick (``granularity``) late, so nearby deadlines coalesce into one wake.
 public enum LoopTimer {
     /// How late a deadline may fire.
     public static let granularity: Duration = .nanoseconds(Int64(1) << TimerWheel.tickShift)
@@ -58,18 +61,27 @@ public enum LoopTimer {
                 if node.isLinked, LoopTimers.current === wheel { wheel.remove(node) }
                 throw CancellationError()
             }
+        } else if let timers = ConnectionTimers.current {
+            // The connection's own timers (#0208): no lock or word another connection touches.
+            if !(await timers.sleep(node)) { throw CancellationError() }
         } else {
-            let shard = TimerShard.forCurrentTask()
-            let elapsed = await withTaskCancellationHandler {
-                await withUnsafeContinuation { continuation in
-                    node.continuation = continuation
-                    shard.add(node, now: now)
-                }
-            } onCancel: {
-                shard.cancel(node)
-            }
-            if !elapsed { throw CancellationError() }
+            // No connection bound: a connection of its own for this one sleep.
+            let hash = withUnsafeCurrentTask { $0?.hashValue } ?? 0
+            let timers = ConnectionTimers(shard: .shard(for: hash), closed: true)
+            if !(await timers.sleep(node)) { throw CancellationError() }
         }
+    }
+
+    /// Runs `body` with its own ``ConnectionTimers`` for the sleeps of its task tree (#0208):
+    /// a connection's sleeps off the event loops then touch only that connection's state. On an
+    /// event loop's thread it just runs `body` (the loop's wheel serves those sleeps). Servers
+    /// call it once per connection.
+    public static func withConnectionTimers(_ body: () async -> Void) async {
+        if LoopTimers.current != nil { return await body() }
+        let hash = withUnsafeCurrentTask { $0?.hashValue } ?? 0
+        let timers = ConnectionTimers(shard: .shard(for: hash))
+        await ConnectionTimers.$current.withValue(timers) { await body() }
+        timers.close()
     }
 }
 
@@ -91,10 +103,11 @@ package enum TimerClock {
 }
 
 /// One pending sleep. `state` is the only field touched by more than one thread, and only by
-/// the sleeping task, its canceller and its wheel's owner: one connection's own state.
+/// the sleeping task, its canceller and its wheel's owner (or its connection's shard thread):
+/// one connection's own state.
 package final class TimerNode: @unchecked Sendable {
-    // @unchecked: the links and `slot` belong to the wheel's owner (its loop thread, or the
-    // shard's lock); `continuation` is written before `arm()` and read after a successful
+    // @unchecked: the links and `slot` belong to the wheel's owner (its loop thread, or its
+    // connection's lock off the loops, #0208); `continuation` is written before `arm()` and read after a successful
     // transition out of `armed`.
     let deadline: UInt64
     var continuation: UnsafeContinuation<Bool, Never>?
@@ -305,110 +318,256 @@ package final class LoopTimers: @unchecked Sendable {
     }
 }
 
-/// Timers for sleeps that run off the event loops (#0187): Network.framework transports (macOS
-/// TLS and QUIC), tasks on the global pool. One of N shards is picked by the sleeping task, so
-/// a connection's sleeps keep to one shard and connections spread over all of them.
+/// The timers of one connection whose tasks run off the event loops (#0208): Network.framework
+/// transports (macOS TLS and QUIC), tasks on the global pool.
 ///
-/// Each shard has its own lock, wheel and thread. The thread starts on the first sleep and exits
-/// when the shard has been empty for ``idleExit``. The lock is taken per sleep (add, and cancel
-/// or expiry): Network.framework hands Photon no thread of its own to keep timers on, so the
-/// alternative (per-connection deadline words registered at open and close) would need a
-/// connection object in every caller. Striped this way, a shard is shared only by the tasks
-/// that hash to it.
+/// The connection keeps its pending sleeps in its own list, under its own lock, and publishes
+/// the earliest deadline in its own atomic word (``earliest``). It registers with one
+/// ``TimerShard`` once, at its first off-loop sleep, and leaves it after it closed and its last
+/// sleep ended; the shard's thread reads the registered connections' words at its tick and takes
+/// a connection's lock only when that connection has a deadline due. So a sleep or a cancel
+/// touches only its own connection's state: nothing another connection touches.
+///
+/// ``LoopTimer/withConnectionTimers(_:)`` binds one to a connection's task tree (a task-local).
+/// A sleep outside any binding gets a connection of its own (registered for that sleep only).
+package final class ConnectionTimers: @unchecked Sendable {
+    // @unchecked: `inboxNext` is written before the push that publishes it (a releasing CAS)
+    // and read by the shard's thread after the acquiring exchange that takes the inbox.
+    struct State {
+        /// Pending sleeps (linked through `TimerNode.next`/`previous`, `slot == 0`).
+        var head: TimerNode?
+        var count = 0
+        /// The value of ``ConnectionTimers/earliest``.
+        var earliest = UInt64.max
+        /// The connection's scope ended: leave the shard once no sleep is pending.
+        var closed: Bool
+        /// In the shard's inbox or list.
+        var registered = false
+        /// Times it registered with its shard (tests).
+        var registrations = 0
+    }
+
+    /// Per connection: its own tasks and, when one of its deadlines is due, its shard's thread.
+    let state: Mutex<State>
+    /// Earliest pending deadline (monotonic ns): `.max` when none, 0 when closed and empty (the
+    /// shard drops it at its next scan). Written under ``state``, read by the shard's thread.
+    let earliest = Atomic<UInt64>(.max)
+    let shard: TimerShard
+    /// Next connection in the shard's inbox (an `Unmanaged` pointer's bits, retained).
+    var inboxNext: UInt = 0
+
+    @TaskLocal package static var current: ConnectionTimers?
+
+    package init(shard: TimerShard, closed: Bool = false) {
+        self.shard = shard
+        state = Mutex(State(closed: closed))
+    }
+
+    /// Pending sleeps (tests).
+    package var count: Int { state.withLock { $0.count } }
+    /// Times it registered with its shard (tests): once per connection, however many sleeps.
+    package var registrations: Int { state.withLock { $0.registrations } }
+
+    /// Sleeps until `node`'s deadline. False when cancelled.
+    func sleep(_ node: TimerNode) async -> Bool {
+        await withTaskCancellationHandler {
+            await withUnsafeContinuation { continuation in
+                node.continuation = continuation
+                add(node)
+            }
+        } onCancel: {
+            cancel(node)
+        }
+    }
+
+    /// Arms and links `node` (its continuation is set), or resumes it if it was cancelled.
+    private func add(_ node: TimerNode) {
+        enum Outcome { case cancelled, added(lowered: Bool, register: Bool) }
+        let outcome = state.withLock { state -> Outcome in
+            guard node.arm() else { return .cancelled }
+            node.slot = 0
+            node.previous = nil
+            node.next = state.head
+            state.head?.previous = node
+            state.head = node
+            state.count += 1
+            var register = false
+            if !state.registered {
+                state.registered = true
+                state.registrations += 1
+                register = true
+            }
+            let lowered = state.count == 1 || node.deadline < state.earliest
+            if lowered {
+                state.earliest = node.deadline
+                earliest.store(node.deadline, ordering: .sequentiallyConsistent)
+            }
+            return .added(lowered: lowered, register: register)
+        }
+        switch outcome {
+        case .cancelled:
+            node.continuation?.resume(returning: false)
+        case .added(let lowered, let register):
+            if register { shard.register(self) }
+            if lowered { shard.wake(before: node.deadline) }
+        }
+    }
+
+    private func cancel(_ node: TimerNode) {
+        let continuation = node.takeForCancel()
+        state.withLock { state in
+            guard node.isLinked else { return }
+            unlink(node, &state)
+            if node.deadline <= state.earliest { republish(&state) }
+        }
+        continuation?.resume(returning: false)
+    }
+
+    /// The connection's scope ended. It leaves its shard once its last sleep ends.
+    func close() {
+        state.withLock { state in
+            state.closed = true
+            if state.registered && state.count == 0 { republish(&state) }
+        }
+    }
+
+    /// Shard thread: unlinks the sleeps due at `now` into `due`. Returns the new earliest
+    /// deadline, or `nil` when the connection left the shard (closed, nothing pending).
+    func expire(now: UInt64, into due: inout [TimerNode]) -> UInt64? {
+        state.withLock { state -> UInt64? in
+            var node = state.head
+            while let current = node {
+                node = current.next
+                if current.deadline <= now {
+                    unlink(current, &state)
+                    due.append(current)
+                }
+            }
+            if state.closed && state.count == 0 {
+                state.registered = false
+                state.earliest = .max
+                earliest.store(.max, ordering: .sequentiallyConsistent)
+                return nil
+            }
+            republish(&state)
+            return state.earliest
+        }
+    }
+
+    private func unlink(_ node: TimerNode, _ state: inout State) {
+        if let previous = node.previous { previous.next = node.next } else { state.head = node.next }
+        node.next?.previous = node.previous
+        node.next = nil
+        node.previous = nil
+        node.slot = -1
+        state.count -= 1
+    }
+
+    /// Recomputes and publishes the earliest deadline (O(pending), a handful per connection).
+    private func republish(_ state: inout State) {
+        var earliest = UInt64.max
+        var node = state.head
+        while let current = node {
+            earliest = Swift.min(earliest, current.deadline)
+            node = current.next
+        }
+        if state.closed && state.count == 0 { earliest = 0 }   // the shard drops it next scan
+        state.earliest = earliest
+        self.earliest.store(earliest, ordering: .sequentiallyConsistent)
+    }
+}
+
+/// A thread that fires the deadlines of the connections registered with it (#0187, #0208), for
+/// sleeps that run off the event loops. There are N shards (N = cores, at most 64); a
+/// connection is assigned one by its identity and keeps it.
+///
+/// Nothing is taken per sleep: a connection registers once (one CAS push onto the shard's
+/// inbox) and leaves when the shard's thread finds it closed and empty. The shard's thread reads
+/// each registered connection's ``ConnectionTimers/earliest`` word when it wakes, expires the
+/// due ones under their own locks, and sleeps until the earliest deadline (at most
+/// ``reapInterval``, so closed connections are dropped promptly). A sleep that lowers its
+/// connection's earliest deadline below the shard's planned wake signals it (rare: timeouts
+/// mostly lie beyond the earliest pending one). The thread starts with the first registration
+/// and exits when the shard has had no connection for ``idleExit``.
 package final class TimerShard: @unchecked Sendable {
-    // @unchecked: `wheel`, `running` and `plannedWake` are guarded by `mutex`.
-    private let mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
-    private let condition = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
-    private let wheel = TimerWheel()
-    private var running = false
-    private var plannedWake = UInt64.max
+    // @unchecked: `connections` belongs to the shard's thread (one at a time, handed over by
+    // `running`); everything else is atomic or the semaphore.
+    /// Connections pushed by ``register(_:)`` and not yet taken by the thread (a Treiber
+    /// stack of retained `Unmanaged` pointers' bits; 0 is empty).
+    private let inbox = Atomic<UInt>(0)
+    private let running = Atomic<Bool>(false)
+    /// When the thread will next look (monotonic ns); `.max` while it scans, so a sleep that
+    /// publishes meanwhile signals it.
+    private let plannedWake = Atomic<UInt64>(.max)
+    private let wakeRequested = Atomic<Bool>(false)
+    /// Connections the thread holds (tests): written by the thread after each scan.
+    private let registeredCount = Atomic<Int>(0)
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var connections: [ConnectionTimers] = []
     private let idleExit: UInt64
 
     /// How long an empty shard keeps its thread.
     package static let idleExit: Duration = .seconds(1)
+    /// The longest the thread sleeps while it holds connections, so a closed connection's
+    /// record is freed within about this long.
+    package static let reapInterval: UInt64 = 250_000_000
 
     package static let shards: [TimerShard] = {
         let cores = Int(sysconf(Int32(_SC_NPROCESSORS_ONLN)))
         return (0..<Swift.max(1, Swift.min(cores, 64))).map { _ in TimerShard() }
     }()
 
-    /// The current task's shard.
-    static func forCurrentTask() -> TimerShard {
-        let hash = withUnsafeCurrentTask { $0?.hashValue } ?? 0
+    /// The shard for `hash` (a task's or a connection's identity).
+    static func shard(for hash: Int) -> TimerShard {
         let shards = Self.shards
-        return shards[Int(UInt(bitPattern: hash) % UInt(shards.count))]
+        // Object addresses are 16-byte aligned: drop the low bits so they spread.
+        return shards[Int((UInt(bitPattern: hash) >> 4) % UInt(shards.count))]
     }
 
     package init(idleExit: Duration = TimerShard.idleExit) {
         self.idleExit = TimerClock.nanoseconds(idleExit)
-        pthread_mutex_init(mutex, nil)
-        #if canImport(Darwin)
-        pthread_cond_init(condition, nil)
-        #else
-        var attributes = pthread_condattr_t()
-        pthread_condattr_init(&attributes)
-        pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC)
-        pthread_cond_init(condition, &attributes)
-        pthread_condattr_destroy(&attributes)
-        #endif
     }
 
     /// Whether the shard's thread is running (tests).
-    package var isRunning: Bool {
-        pthread_mutex_lock(mutex)
-        defer { pthread_mutex_unlock(mutex) }
-        return running
-    }
+    package var isRunning: Bool { running.load(ordering: .sequentiallyConsistent) }
 
-    /// Pending sleeps (tests).
-    package var count: Int {
-        pthread_mutex_lock(mutex)
-        defer { pthread_mutex_unlock(mutex) }
-        return wheel.count
-    }
+    /// Connections the shard's thread held after its last scan (tests).
+    package var count: Int { registeredCount.load(ordering: .relaxed) }
 
-    /// Sleeps in this shard (tests; ``LoopTimer`` picks the shard itself).
+    /// Sleeps in this shard, as a connection of its own (tests; ``LoopTimer`` picks the shard).
     package func sleep(for duration: Duration) async throws {
         try Task.checkCancellation()
-        let now = TimerClock.now()
-        let node = TimerNode(deadline: now &+ TimerClock.nanoseconds(duration))
-        let elapsed = await withTaskCancellationHandler {
-            await withUnsafeContinuation { continuation in
-                node.continuation = continuation
-                add(node, now: now)
-            }
-        } onCancel: {
-            cancel(node)
-        }
-        if !elapsed { throw CancellationError() }
+        let deadline = TimerClock.now() &+ TimerClock.nanoseconds(duration)
+        let timers = ConnectionTimers(shard: self, closed: true)
+        if !(await timers.sleep(TimerNode(deadline: deadline))) { throw CancellationError() }
     }
 
-    /// Arms and inserts `node` (its continuation is set), or resumes it if it was cancelled.
-    func add(_ node: TimerNode, now: UInt64) {
-        pthread_mutex_lock(mutex)
-        guard node.arm() else {
-            pthread_mutex_unlock(mutex)
-            node.continuation?.resume(returning: false)
-            return
+    /// Hands `timers` to the shard's thread (once per connection), starting it if needed.
+    func register(_ timers: ConnectionTimers) {
+        let raw = UInt(bitPattern: Unmanaged.passRetained(timers).toOpaque())
+        var head = inbox.load(ordering: .relaxed)
+        while true {
+            timers.inboxNext = head
+            let (exchanged, original) = inbox.compareExchange(
+                expected: head, desired: raw, ordering: .sequentiallyConsistent)
+            if exchanged { break }
+            head = original
         }
-        wheel.insert(node, now: now)
-        if !running {
-            running = true
+        if !running.load(ordering: .sequentiallyConsistent),
+           running.compareExchange(expected: false, desired: true, ordering: .sequentiallyConsistent).exchanged {
             startThread()
-        } else if wheel.nextCheck < plannedWake {
-            plannedWake = wheel.nextCheck
-            pthread_cond_signal(condition)
         }
-        pthread_mutex_unlock(mutex)
     }
 
-    func cancel(_ node: TimerNode) {
-        // Under the lock, so that an add cannot insert the node after it was removed here.
-        pthread_mutex_lock(mutex)
-        let continuation = node.takeForCancel()
-        wheel.remove(node)
-        pthread_mutex_unlock(mutex)
-        continuation?.resume(returning: false)
+    /// A connection's earliest deadline dropped to `deadline`: signals the thread if it planned
+    /// to look later.
+    @inline(__always)
+    func wake(before deadline: UInt64) {
+        guard deadline < plannedWake.load(ordering: .sequentiallyConsistent) else { return }
+        if !wakeRequested.load(ordering: .relaxed),
+           !wakeRequested.exchange(true, ordering: .sequentiallyConsistent) {
+            semaphore.signal()
+        }
     }
 
     private func startThread() {
@@ -435,50 +594,70 @@ package final class TimerShard: @unchecked Sendable {
         #endif
     }
 
-    private func run() {
-        var due: [TimerNode] = []
-        pthread_mutex_lock(mutex)
-        var emptySince = UInt64.max
-        while true {
-            let now = TimerClock.now()
-            wheel.expire(now: now, into: &due)
-            if !due.isEmpty {
-                plannedWake = 0   // adds need not signal while this thread is awake
-                pthread_mutex_unlock(mutex)
-                for node in due { node.fire() }
-                due.removeAll(keepingCapacity: true)
-                pthread_mutex_lock(mutex)
-                continue
-            }
-            if wheel.count == 0 {
-                if emptySince == .max { emptySince = now }
-                if now &- emptySince >= idleExit {
-                    running = false
-                    plannedWake = .max
-                    pthread_mutex_unlock(mutex)
-                    return
-                }
-                plannedWake = emptySince &+ idleExit
-            } else {
-                emptySince = .max
-                plannedWake = wheel.nextCheck
-            }
-            if plannedWake > now { wait(nanoseconds: plannedWake &- now) }
+    /// Moves the inbox's connections into `connections`.
+    private func drainInbox() {
+        var raw = inbox.exchange(0, ordering: .sequentiallyConsistent)
+        while raw != 0 {
+            let timers = Unmanaged<ConnectionTimers>.fromOpaque(UnsafeRawPointer(bitPattern: raw)!).takeRetainedValue()
+            raw = timers.inboxNext
+            timers.inboxNext = 0
+            connections.append(timers)
         }
     }
 
-    /// Waits on the condition for at most `nanoseconds` (`mutex` is held).
-    private func wait(nanoseconds: UInt64) {
-        #if canImport(Darwin)
-        var relative = timespec(tv_sec: Int(nanoseconds / 1_000_000_000),
-                                tv_nsec: Int(nanoseconds % 1_000_000_000))
-        pthread_cond_timedwait_relative_np(condition, mutex, &relative)
-        #else
-        let target = TimerClock.now() &+ nanoseconds
-        var absolute = timespec()
-        absolute.tv_sec = Int(target / 1_000_000_000)
-        absolute.tv_nsec = Int(target % 1_000_000_000)
-        pthread_cond_timedwait(condition, mutex, &absolute)
-        #endif
+    private func run() {
+        var due: [TimerNode] = []
+        var emptySince = UInt64.max
+        while true {
+            wakeRequested.store(false, ordering: .sequentiallyConsistent)
+            plannedWake.store(.max, ordering: .sequentiallyConsistent)
+            drainInbox()
+            let now = TimerClock.now()
+            var next = UInt64.max
+            var index = 0
+            while index < connections.count {
+                let timers = connections[index]
+                var earliest = timers.earliest.load(ordering: .sequentiallyConsistent)
+                if earliest <= now {
+                    guard let remaining = timers.expire(now: now, into: &due) else {
+                        connections.swapAt(index, connections.count - 1)
+                        connections.removeLast()
+                        continue
+                    }
+                    earliest = remaining
+                }
+                next = Swift.min(next, earliest)
+                index += 1
+            }
+            registeredCount.store(connections.count, ordering: .relaxed)
+            if !due.isEmpty {
+                for node in due { node.fire() }
+                due.removeAll(keepingCapacity: true)
+            }
+            let wakeAt: UInt64
+            if connections.isEmpty {
+                if emptySince == .max { emptySince = now }
+                if now &- emptySince >= idleExit {
+                    running.store(false, ordering: .sequentiallyConsistent)
+                    // A registration that saw `running` still true is in the inbox: keep going.
+                    if inbox.load(ordering: .sequentiallyConsistent) != 0,
+                       running.compareExchange(expected: false, desired: true, ordering: .sequentiallyConsistent).exchanged {
+                        emptySince = .max
+                        continue
+                    }
+                    plannedWake.store(.max, ordering: .sequentiallyConsistent)
+                    return
+                }
+                wakeAt = emptySince &+ idleExit
+            } else {
+                emptySince = .max
+                wakeAt = Swift.min(next, now &+ Self.reapInterval)
+            }
+            plannedWake.store(wakeAt, ordering: .sequentiallyConsistent)
+            let current = TimerClock.now()
+            if wakeAt > current {
+                _ = semaphore.wait(timeout: .now() + .nanoseconds(Int(clamping: wakeAt &- current)))
+            }
+        }
     }
 }
