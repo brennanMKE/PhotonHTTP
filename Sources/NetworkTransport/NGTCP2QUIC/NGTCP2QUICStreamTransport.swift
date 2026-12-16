@@ -28,8 +28,8 @@ import Synchronization
 /// reach ngtcp2 directly and only mark the connection for the engine's end-of-pass flush. From
 /// any other thread they queue the same work with ``NGTCP2QUICEngine/perform(_:)``. The `state` lock
 /// is this stream's own: only the stream's task and its engine take it.
-public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortObserving,
-    @unchecked Sendable {
+public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortNotifying,
+    InputCompletionReporting, @unchecked Sendable {
     // @unchecked: all mutable state is in `state`; `chunks` memory is freed on the engine thread.
 
     let connection: NGTCP2QUICConnection
@@ -73,6 +73,15 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
         var resetSent = false
     }
     let state = Mutex(State())
+
+    /// The ``PeerAbortNotifying`` handler (#0215). Its own lock, also only this stream's: the
+    /// handler runs under it (so ``clearPeerAbortHandler()`` returning means it is not running)
+    /// and may cancel a task whose cancellation handlers take `state`.
+    struct AbortNotification {
+        var handler: (@Sendable () -> Void)?
+        var fired = false
+    }
+    let abortNotification = Mutex(AbortNotification())
     /// Credit taken by the reader and not yet granted (engine-confined; see
     /// ``NGTCP2QUICConnection/queueCredit(_:for:)``).
     var pendingCredit: UInt64 = 0
@@ -88,6 +97,38 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
     public var peerStopSendingCode: UInt64? { state.withLock { $0.peerStopSendingCode } }
 
     public var info: ConnectionInfo { connection.info }
+
+    public var isInputFullyConsumed: Bool {
+        state.withLock { $0.receivedFin && $0.readIndex == $0.received.count && $0.peerResetCode == nil }
+    }
+
+    public func setPeerAbortHandler(_ handler: @escaping @Sendable () -> Void) -> Bool {
+        let aborted = state.withLock { $0.peerResetCode != nil || $0.peerStopSendingCode != nil || $0.failure != nil }
+        return abortNotification.withLock { notification in
+            if aborted || notification.fired { notification.fired = true; return false }
+            notification.handler = handler
+            return true
+        }
+    }
+
+    public func clearPeerAbortHandler() -> Bool {
+        abortNotification.withLock { notification in
+            notification.handler = nil
+            return notification.fired
+        }
+    }
+
+    /// The peer aborted or the stream failed: runs the handler once (engine thread; outside
+    /// `state`'s lock).
+    private func notifyAbort() {
+        abortNotification.withLock { notification in
+            guard !notification.fired else { return }
+            notification.fired = true
+            let handler = notification.handler
+            notification.handler = nil
+            handler?()
+        }
+    }
 
     public var isIdleAndOpen: Bool {
         state.withLock { $0.failure == nil && !$0.closedLocally && $0.readIndex == $0.received.count && !$0.receivedFin }
@@ -339,6 +380,7 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
         }
         receiver?.resume()
         for waiter in aborts { waiter.resume() }
+        notifyAbort()
     }
 
     func peerStopSending(_ code: UInt64) {
@@ -349,10 +391,12 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
             return state.sendWaiters.map(\.continuation) + state.abortWaiters
         }
         for waiter in waiters { waiter.resume() }
+        notifyAbort()
     }
 
     /// ngtcp2 closed the stream (both directions done, or reset).
     func closedByTransport(applicationError: UInt64?) {
+        var failed = false
         let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
             state.writeEnded = true
             state.chunks.removeAll()
@@ -363,9 +407,11 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
             var waiters = state.sendWaiters.map(\.continuation)
             state.sendWaiters.removeAll()
             if let receiver = state.receiveWaiter.take() { waiters.append(receiver) }
+            failed = state.failure != nil
             return waiters
         }
         for waiter in waiters { waiter.resume() }
+        if failed { notifyAbort() }
     }
 
     /// The connection ended: every pending call fails with `failure`.
@@ -380,6 +426,7 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
             return waiters
         }
         for waiter in waiters { waiter.resume() }
+        notifyAbort()
     }
 
     private static func takeReadySenders(_ state: inout State) -> [CheckedContinuation<Void, Never>] {
