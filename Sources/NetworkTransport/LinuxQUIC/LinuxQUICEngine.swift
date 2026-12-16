@@ -6,20 +6,48 @@ import Glibc
 import HTTPCore
 import Synchronization
 
-/// The thread that runs a Linux ``QUICListener``'s QUIC connections over ngtcp2 (M19 #0162).
+/// The thread that runs a Linux ``QUICListener``'s QUIC connections over ngtcp2 (M19 #0162),
+/// and the `TaskExecutor` their HTTP/3 tasks run on (#0191).
 ///
 /// ## Threading
 ///
 /// ngtcp2 is I/O-free and not thread-safe, so one thread owns the UDP socket and every
 /// `ngtcp2_conn` of the listener: it receives datagrams, routes them by destination connection
 /// ID, runs the connections' timers and writes their packets. It sleeps in `poll` on the socket
-/// and an `eventfd` until the earliest connection expiry. Tasks never call ngtcp2: they queue
-/// work with ``perform(_:)`` (which wakes the thread), or move bytes through a stream's own
-/// bounded buffers (see ``QUICStreamTransport``). Like ``BSDEventLoop``'s threads, it is a
-/// Foundation `Thread`; it ends once the listener is closed and its last connection is gone.
+/// and an `eventfd` until the earliest connection expiry (an indexed min-heap,
+/// ``QUICExpiryQueue``). Like ``BSDEventLoop``'s threads, it is a Foundation `Thread`; it ends
+/// once the listener is closed and its last connection is gone.
+///
+/// ## Task executor (#0191)
+///
+/// The engine is also a `TaskExecutor`, like the socket loops (#0173, #0192), with the same run
+/// queue (``LoopRunQueue``). Each connection's task tree prefers it
+/// (``QUICConnection/preferredTaskExecutor``), so HTTP/3 and the handlers run on this thread,
+/// and a stream's `receive`, `send`, credit grant, close or reset calls ngtcp2 directly: no
+/// lock shared with other connections, no closure, no `eventfd` write. A continuation the
+/// engine resumes (data arrived, bytes were sent) is queued thread-locally and runs right after
+/// the pass that resumed it. Writes and credit grants are batched: they mark the connection
+/// (``QUICConnection/markNeedsFlush()``) and every marked connection is flushed once per pass,
+/// after the jobs ran.
+///
+/// The thread borrows a ``WorkerThread`` index (``WorkerIndices``) while it runs, so per-worker
+/// state (proxy pools, HTTP/3 abuse limits, shards) is lock-free on it too, and installs its own
+/// ``LoopTimers`` wheel (#0187): `LoopTimer.sleep` from a task on the engine goes in it, and the
+/// engine's `poll` timeout is the earlier of its connections' expiry and the wheel's.
+///
+/// Only genuinely cross-thread calls use ``perform(_:)`` (its lock is this engine's, and is
+/// taken only when another thread queued work): a call from a task that does not run on the
+/// engine, ``QUICListener/close()``, and the hand-off of a new connection to the server's
+/// acceptor. Jobs enqueued from other threads (the new connection's first job, a cancellation
+/// from another task) take the run queue's remote path and wake the thread with the `eventfd`.
+///
+/// **Handler code that blocks this thread stalls every connection of the engine** (the nginx
+/// worker model): run blocking work as `docs/BLOCKING-WORK.md` describes (#0205).
+///
+/// When the thread ends, jobs still queued and any enqueued later go to the global executor.
 ///
 /// State marked *engine-confined* is only touched on this thread.
-final class QUICEngine: @unchecked Sendable {
+final class QUICEngine: TaskExecutor, @unchecked Sendable {
     // @unchecked: the mutable state is engine-confined or behind `commands`.
 
     let fd: Int32
@@ -31,7 +59,11 @@ final class QUICEngine: @unchecked Sendable {
     let acceptQueue: BoundedAsyncQueue<QUICConnection>
     let closeApplicationError: UInt64
     let maxHandshaking: Int
+    /// The ``WorkerThread`` index the engine thread runs as, if one was free.
+    let workerIndex: Int?
+    let runQueue: LoopRunQueue
 
+    /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
     struct Commands {
         var queue: [@Sendable () -> Void] = []
         var listening = true
@@ -41,17 +73,32 @@ final class QUICEngine: @unchecked Sendable {
         var finished = false
     }
     let commands = Mutex(Commands())
+    /// Set after a command is queued, so the engine takes `commands`' lock only when there is
+    /// something in it.
+    let commandsPending = Atomic<Bool>(false)
 
     // Engine-confined.
     var connections: [ObjectIdentifier: QUICConnection] = [:]
     var routes: [QUICConnectionID: QUICConnection] = [:]
     var listening = true
+    /// Connections whose handshake has not completed (bounded by `maxHandshaking`).
+    var handshaking = 0
+    /// Connection expiries, earliest first.
+    var expiries = QUICExpiryQueue()
+    /// Connections to flush at the end of this pass (``QUICConnection/markNeedsFlush()``).
+    var needFlush: [QUICConnection] = []
+    /// Work ``perform(_:)`` queued on the engine thread itself, run after the current pass's
+    /// ngtcp2 calls (never from inside an ngtcp2 callback).
+    var deferred: [() -> Void] = []
+    /// Set when the thread ends; later work on it runs at once.
+    var finishedLocally = false
     /// QUIC TLS contexts made from the identity's SSL_CTX, newest last. Old ones stay until the
     /// engine ends: an SSL keeps its SSL_CTX (and its ALPN list) in use after a certificate swap.
     var tlsContexts: [(identity: ObjectIdentifier, context: OpaquePointer)] = []
     let receiveBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 65_536, alignment: 16)
     let sendBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 65_536, alignment: 16)
     let pathStorage = UnsafeMutablePointer<ngtcp2_path_storage>.allocate(capacity: 1)
+    private let started = Atomic<Bool>(false)
 
     static let initialized: Bool = photon_quic_global_init() == 0
 
@@ -96,32 +143,64 @@ final class QUICEngine: @unchecked Sendable {
         self.acceptQueue = BoundedAsyncQueue(capacity: pendingConnectionLimit)
         self.closeApplicationError = closeApplicationError
         self.maxHandshaking = max(64, pendingConnectionLimit * 4)
+        // No index (all taken): the run queue's owner check never matches, so every call takes
+        // the cross-thread path. Correct, only slower.
+        self.workerIndex = WorkerIndices.borrow()
+        self.runQueue = LoopRunQueue(index: workerIndex ?? -1)
         ngtcp2_path_storage_zero(pathStorage)
+        needFlush.reserveCapacity(64)
+        deferred.reserveCapacity(16)
     }
 
     func start() {
+        started.store(true, ordering: .relaxed)
         let thread = Thread { [self] in run() }
         thread.name = "photon-quic"
         thread.start()
     }
 
     deinit {
+        // A started engine returns its index when its thread ends.
+        if !started.load(ordering: .relaxed), let workerIndex { WorkerIndices.giveBack(workerIndex) }
         Glibc.close(wakeFD)
         receiveBuffer.deallocate()
         sendBuffer.deallocate()
         pathStorage.deallocate()
     }
 
-    // MARK: Commands (any thread)
+    /// True on the engine thread (outside it, engine-confined state must not be touched).
+    @inline(__always)
+    var isEngineThread: Bool { runQueue.isLoopThread }
 
-    /// Runs `work` on the engine thread.
+    // MARK: TaskExecutor
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        switch runQueue.enqueue(job) {
+        case .queued: return
+        case .wake: wake()
+        case .closed: globalConcurrentExecutor.enqueue(ExecutorJob(job))
+        }
+    }
+
+    // MARK: Commands
+
+    /// Runs `work` on the engine thread, never inline: on the engine thread it runs after the
+    /// ngtcp2 call in progress returns (no lock, no wake-up); from another thread it takes
+    /// `commands`' lock and wakes the engine. Prefer a direct call when ``isEngineThread``.
     func perform(_ work: @escaping @Sendable () -> Void) {
+        if isEngineThread && !finishedLocally {
+            deferred.append(work)
+            return
+        }
         let runNow = commands.withLock { state -> Bool in
             if state.finished { return true }
             state.queue.append(work)
             return false
         }
-        if runNow { work() } else { wake() }
+        if runNow { return work() }
+        commandsPending.store(true, ordering: .releasing)
+        wake()
     }
 
     func wake() {
@@ -139,39 +218,84 @@ final class QUICEngine: @unchecked Sendable {
                 state.stopped.append(continuation)
                 return false
             }
-            if finished { continuation.resume() } else { wake() }
+            if finished { return continuation.resume() }
+            commandsPending.store(true, ordering: .releasing)
+            wake()
         }
     }
 
     // MARK: Engine thread
 
     private func run() {
+        if let workerIndex { WorkerThread.register(workerIndex) }
+        // This thread's timeouts (#0187): HTTP/3 stream and connection timers of the tasks that
+        // run here take no shard lock.
+        let timers = LoopTimers()
+        timers.install()
+        let executor = asUnownedTaskExecutor()
         var fds = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)]
+        var work: [@Sendable () -> Void] = []
+        var stopped: [CheckedContinuation<Void, Never>] = []
+        var flushing: [QUICConnection] = []
+        var due: [QUICConnection] = []
+        flushing.reserveCapacity(64)
         while true {
-            let (work, stillListening, stopped) = commands.withLock { state -> ([@Sendable () -> Void], Bool, [CheckedContinuation<Void, Never>]) in
-                defer { state.queue.removeAll(keepingCapacity: true); state.stopped.removeAll() }
-                return (state.queue, state.listening, state.stopped)
+            // Work from other threads, only when some was queued.
+            if commandsPending.load(ordering: .relaxed), commandsPending.exchange(false, ordering: .acquiringAndReleasing) {
+                let stillListening = commands.withLock { state -> Bool in
+                    swap(&work, &state.queue)
+                    if !state.stopped.isEmpty {
+                        stopped.append(contentsOf: state.stopped)
+                        state.stopped.removeAll()
+                    }
+                    return state.listening
+                }
+                for item in work { item() }
+                work.removeAll(keepingCapacity: true)
+                if listening && !stillListening { stopAccepting() }
+                for continuation in stopped { continuation.resume() }
+                stopped.removeAll()
             }
-            for item in work { item() }
-            if listening && !stillListening { stopAccepting() }
-            for continuation in stopped { continuation.resume() }
-            if !listening && connections.isEmpty { break }
+            runDeferred()
+            // Tasks the last pass resumed (and jobs other threads queued); they call ngtcp2
+            // directly and mark connections to flush.
+            runQueue.runJobs(on: executor)
+            runDeferred()
+            // Ends after the last connection, once no task sleeps on this thread's wheel (the
+            // connections' tasks cancel their sleeps as they end).
+            if !listening && connections.isEmpty && timers.count == 0 { break }
 
-            flushAll()
-            let now = photon_quic_now()
-            var earliest = UInt64.max
-            for connection in connections.values { earliest = min(earliest, connection.expiry) }
-            let timeout: Int32 = earliest == .max ? -1 : Int32(clamping: earliest <= now ? 0 : (earliest - now + 999_999) / 1_000_000)
+            // One flush per marked connection per pass (writes and credit grants batched).
+            swap(&flushing, &needFlush)
+            for connection in flushing {
+                connection.needsFlush = false
+                connection.flush()
+            }
+            flushing.removeAll(keepingCapacity: true)
+
+            // Block only when nothing is queued; otherwise only collect what is ready.
+            let block = deferred.isEmpty && needFlush.isEmpty && runQueue.prepareToBlock()
+            var timeout: Int32 = 0
+            if block {
+                let earliest = expiries.earliest
+                let now = photon_quic_now()
+                var wait: UInt64? = earliest == .max ? nil : (earliest <= now ? 0 : earliest - now)
+                if let timer = timers.timeout() { wait = min(wait ?? .max, timer) }
+                // Milliseconds, rounded up so a wake is never early.
+                timeout = wait.map { Int32(min(($0 + 999_999) / 1_000_000, 1 << 30)) } ?? -1
+            }
             fds[0].revents = 0
             fds[1].revents = 0
             let ready = poll(&fds, 2, timeout)
+            if block { runQueue.didWake() }
             if ready < 0 && errno != EINTR { break }
             if fds[1].revents != 0 {
                 var value: UInt64 = 0
                 _ = Glibc.read(wakeFD, &value, 8)
             }
             if fds[0].revents != 0 { receiveDatagrams() }
-            handleExpiries()
+            handleExpiries(&due)
+            timers.fireDue()   // resumed tasks run at the top of the next pass
         }
         for connection in Array(connections.values) { connection.terminate(nil) }
         for (_, context) in tlsContexts { photon_quic_ssl_ctx_free(context) }
@@ -180,13 +304,26 @@ final class QUICEngine: @unchecked Sendable {
         // Work queued after the last loop pass would never run: run it here, and from now on at
         // once in perform(_:). A task awaiting close() of a connection that already ended would
         // otherwise wait forever (#0162: a SIGTERM shutdown hung after load).
-        let (work, stopped) = commands.withLock { state -> ([@Sendable () -> Void], [CheckedContinuation<Void, Never>]) in
+        finishedLocally = true
+        runDeferred()
+        let (lastWork, lastStopped) = commands.withLock { state -> ([@Sendable () -> Void], [CheckedContinuation<Void, Never>]) in
             state.finished = true
             defer { state.queue.removeAll(); state.stopped.removeAll() }
             return (state.queue, state.stopped)
         }
-        for item in work { item() }
-        for continuation in stopped { continuation.resume() }
+        for item in lastWork { item() }
+        for continuation in lastStopped { continuation.resume() }
+        // Tasks still running (draining, observers) continue on the global executor.
+        for job in runQueue.close() { globalConcurrentExecutor.enqueue(ExecutorJob(job)) }
+        if let workerIndex { WorkerIndices.giveBack(workerIndex) }
+    }
+
+    private func runDeferred() {
+        while !deferred.isEmpty {
+            let items = deferred
+            deferred.removeAll(keepingCapacity: true)
+            for item in items { item() }
+        }
     }
 
     private func stopAccepting() {
@@ -198,15 +335,14 @@ final class QUICEngine: @unchecked Sendable {
         }
     }
 
-    private func flushAll() {
-        for connection in Array(connections.values) { connection.flush() }
-    }
-
-    private func handleExpiries() {
+    /// Runs the timers of the connections whose expiry has passed. Each leaves the queue first
+    /// and goes back in when its flush sets the next expiry.
+    private func handleExpiries(_ due: inout [QUICConnection]) {
         let now = photon_quic_now()
-        for connection in Array(connections.values) where connection.expiry <= now {
-            connection.handleExpiry(now: now)
-        }
+        guard expiries.earliest <= now else { return }
+        expiries.popDue(now: now, into: &due)
+        for connection in due { connection.handleExpiry(now: now) }
+        due.removeAll(keepingCapacity: true)
     }
 
     private func receiveDatagrams() {
@@ -254,13 +390,15 @@ final class QUICEngine: @unchecked Sendable {
     private func accept(_ bytes: UnsafePointer<UInt8>, count: Int, path: inout ngtcp2_path,
                         remote: sockaddr_storage, local: sockaddr_storage) {
         guard listening else { return }
-        guard connections.values.lazy.filter({ !$0.isHandedOver }).count < maxHandshaking else { return }
+        guard handshaking < maxHandshaking else { return }
         var header = ngtcp2_pkt_hd()
         guard ngtcp2_accept(&header, bytes, count) == 0 else { return }
         guard let context = currentTLSContext() else { return }
         let connection = QUICConnection(engine: self, remote: remote, local: local)
         guard connection.open(context: context, header: &header, path: &path) else { return }
         connections[ObjectIdentifier(connection)] = connection
+        handshaking += 1
+        connection.countsAsHandshaking = true
         connection.addInitialRoutes(original: QUICConnectionID(header.dcid))
         connection.receive(bytes, count: count, path: &path)
     }
@@ -287,6 +425,8 @@ final class QUICEngine: @unchecked Sendable {
 
     func remove(_ connection: QUICConnection) {
         connections.removeValue(forKey: ObjectIdentifier(connection))
+        connection.handshakeEnded()
+        expiries.remove(connection)
         for id in connection.routeIDs where routes[id] === connection { routes.removeValue(forKey: id) }
     }
 
@@ -296,6 +436,86 @@ final class QUICEngine: @unchecked Sendable {
         _ = photon_udp_send(fd, sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count,
                             path.remote.addr, socklen_t(path.remote.addrlen),
                             path.local.addr, socklen_t(path.local.addrlen))
+    }
+}
+
+/// The engine's connection expiries: an indexed binary min-heap (engine-confined). Each
+/// connection keeps its own position (``QUICConnection/expiryIndex``), so a connection whose
+/// expiry changes after every flush moves in O(log n), and the engine finds the next timeout
+/// without scanning every connection on each pass (#0191).
+struct QUICExpiryQueue {
+    private var heap: [QUICConnection] = []
+
+    /// The earliest expiry, or `.max` when no connection has one.
+    var earliest: UInt64 { heap.first?.expiry ?? .max }
+
+    var count: Int { heap.count }
+
+    /// Puts `connection` where its current ``QUICConnection/expiry`` belongs (out of the queue
+    /// when it has none).
+    mutating func update(_ connection: QUICConnection) {
+        if connection.expiry == .max { return remove(connection) }
+        let index = connection.expiryIndex
+        if index < 0 {
+            connection.expiryIndex = heap.count
+            heap.append(connection)
+            siftUp(heap.count - 1)
+        } else {
+            siftUp(index)
+            siftDown(connection.expiryIndex)
+        }
+    }
+
+    mutating func remove(_ connection: QUICConnection) {
+        let index = connection.expiryIndex
+        guard index >= 0 else { return }
+        connection.expiryIndex = -1
+        let last = heap.removeLast()
+        guard index < heap.count else { return }
+        heap[index] = last
+        last.expiryIndex = index
+        siftUp(index)
+        siftDown(last.expiryIndex)
+    }
+
+    /// Moves every connection whose expiry is at or before `now` out of the queue into `due`.
+    mutating func popDue(now: UInt64, into due: inout [QUICConnection]) {
+        while let first = heap.first, first.expiry <= now {
+            remove(first)
+            due.append(first)
+        }
+    }
+
+    private mutating func siftUp(_ start: Int) {
+        var index = start
+        let item = heap[index]
+        while index > 0 {
+            let parent = (index - 1) / 2
+            guard heap[parent].expiry > item.expiry else { break }
+            heap[index] = heap[parent]
+            heap[index].expiryIndex = index
+            index = parent
+        }
+        heap[index] = item
+        item.expiryIndex = index
+    }
+
+    private mutating func siftDown(_ start: Int) {
+        var index = start
+        let item = heap[index]
+        let count = heap.count
+        while true {
+            let left = 2 * index + 1
+            guard left < count else { break }
+            let right = left + 1
+            let child = right < count && heap[right].expiry < heap[left].expiry ? right : left
+            guard heap[child].expiry < item.expiry else { break }
+            heap[index] = heap[child]
+            heap[index].expiryIndex = index
+            index = child
+        }
+        heap[index] = item
+        item.expiryIndex = index
     }
 }
 

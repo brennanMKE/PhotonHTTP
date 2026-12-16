@@ -7,9 +7,10 @@ import Synchronization
 /// One QUIC connection of a Linux ``QUICListener``, over ngtcp2 (M19 #0162).
 ///
 /// Every ngtcp2 call happens on the listener's ``QUICEngine`` thread; this class's
-/// engine-confined state (`conn`, `streams`, …) is only touched there. The public API queues work
-/// on the engine (``QUICEngine/perform(_:)``) and waits for it, or goes through the streams'
-/// own locked buffers.
+/// engine-confined state (`conn`, `streams`, …) is only touched there. The connection's tasks
+/// prefer the engine as their executor (``preferredTaskExecutor``, #0191), so the public API
+/// normally runs on that thread and calls ngtcp2 directly; called from any other thread it
+/// queues the work on the engine (``QUICEngine/perform(_:)``) and waits for it.
 ///
 /// Peer-opened streams arrive on ``inboundStreams`` (bounded by
 /// ``QUICConfiguration/effectivePendingStreamLimit``; a stream beyond it is refused with
@@ -39,7 +40,16 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     var grantedBidirectional: UInt64
     var grantedUnidirectional: UInt64
     var expiry: UInt64 = .max
-    var closeWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Position in the engine's ``QUICExpiryQueue`` (-1: not in it).
+    var expiryIndex = -1
+    /// In the engine's list of connections to flush this pass.
+    var needsFlush = false
+    /// Counted in the engine's `handshaking` (until the handshake completes or the connection ends).
+    var countsAsHandshaking = false
+    /// Receive credit taken by readers since the last flush, granted to the peer at the flush:
+    /// streams with some (each holds its own `pendingCredit`), and the connection-level total.
+    var creditStreams: [QUICStreamTransport] = []
+    var pendingConnectionCredit: UInt64 = 0
 
     init(engine: QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
         self.engine = engine
@@ -74,25 +84,32 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         }
     }
 
+    /// The engine: the connection's task tree runs on its thread (#0191).
+    public var preferredTaskExecutor: (any TaskExecutor)? { engine }
+
     public func openUnidirectionalStream() async throws -> QUICStreamTransport {
+        if engine.isEngineThread { return try openUnidirectionalStreamNow().get() }
         let result: Result<QUICStreamTransport, TransportError> = await withCheckedContinuation { continuation in
-            engine.perform { [self] in
-                guard let conn else { return continuation.resume(returning: .failure(.closed)) }
-                var id: Int64 = -1
-                let rv = ngtcp2_conn_open_uni_stream(conn, &id, nil)
-                guard rv == 0 else { return continuation.resume(returning: .failure(.failed(code: rv))) }
-                let stream = QUICStreamTransport(connection: self, id: id)
-                streams[id] = stream
-                continuation.resume(returning: .success(stream))
-            }
+            engine.perform { [self] in continuation.resume(returning: openUnidirectionalStreamNow()) }
         }
         return try result.get()
     }
 
+    /// Engine thread.
+    private func openUnidirectionalStreamNow() -> Result<QUICStreamTransport, TransportError> {
+        guard let conn else { return .failure(.closed) }
+        var id: Int64 = -1
+        let rv = ngtcp2_conn_open_uni_stream(conn, &id, nil)
+        guard rv == 0 else { return .failure(.failed(code: rv)) }
+        let stream = QUICStreamTransport(connection: self, id: id)
+        streams[id] = stream
+        return .success(stream)
+    }
+
     public func close(applicationError: UInt64) async {
+        if engine.isEngineThread { return closeNow(applicationError: applicationError) }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             engine.perform { [self] in
-                guard conn != nil else { return continuation.resume() }
                 closeNow(applicationError: applicationError)
                 continuation.resume()
             }
@@ -100,17 +117,58 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     }
 
     public func raiseMaxStreams(bidirectional: UInt64?, unidirectional: UInt64?) {
-        engine.perform { [self] in
-            guard let conn else { return }
-            if let bidirectional, bidirectional > grantedBidirectional {
-                ngtcp2_conn_extend_max_streams_bidi(conn, Int(bidirectional - grantedBidirectional))
-                grantedBidirectional = bidirectional
-            }
-            if let unidirectional, unidirectional > grantedUnidirectional {
-                ngtcp2_conn_extend_max_streams_uni(conn, Int(unidirectional - grantedUnidirectional))
-                grantedUnidirectional = unidirectional
-            }
+        if engine.isEngineThread { return raiseMaxStreamsNow(bidirectional: bidirectional, unidirectional: unidirectional) }
+        engine.perform { [self] in raiseMaxStreamsNow(bidirectional: bidirectional, unidirectional: unidirectional) }
+    }
+
+    /// Engine thread.
+    private func raiseMaxStreamsNow(bidirectional: UInt64?, unidirectional: UInt64?) {
+        guard let conn else { return }
+        if let bidirectional, bidirectional > grantedBidirectional {
+            ngtcp2_conn_extend_max_streams_bidi(conn, Int(bidirectional - grantedBidirectional))
+            grantedBidirectional = bidirectional
         }
+        if let unidirectional, unidirectional > grantedUnidirectional {
+            ngtcp2_conn_extend_max_streams_uni(conn, Int(unidirectional - grantedUnidirectional))
+            grantedUnidirectional = unidirectional
+        }
+        markNeedsFlush()
+    }
+
+    // MARK: Batched work (engine thread)
+
+    /// Flushes the connection at the end of the engine's current pass (once, however many
+    /// streams wrote or granted credit meanwhile).
+    @inline(__always)
+    func markNeedsFlush() {
+        guard !needsFlush, conn != nil else { return }
+        needsFlush = true
+        engine.needFlush.append(self)
+    }
+
+    /// Asks for a flush from any thread: directly on the engine thread, else through
+    /// ``QUICEngine/perform(_:)``.
+    func requestFlush() {
+        if engine.isEngineThread { return markNeedsFlush() }
+        engine.perform { [self] in markNeedsFlush() }
+    }
+
+    /// A reader of `stream` took `count` bytes: the peer may send that many more on the stream
+    /// and on the connection. Granted at the next flush, together with the others.
+    func queueCredit(_ count: Int, for stream: QUICStreamTransport) {
+        guard conn != nil, count > 0 else { return }
+        if stream.pendingCredit == 0 { creditStreams.append(stream) }
+        stream.pendingCredit += UInt64(count)
+        pendingConnectionCredit += UInt64(count)
+        markNeedsFlush()
+    }
+
+    /// The handshake completed or the connection ended: no longer counts against the engine's
+    /// handshake limit.
+    func handshakeEnded() {
+        guard countsAsHandshaking else { return }
+        countsAsHandshaking = false
+        engine.handshaking -= 1
     }
 
     /// Addresses and security properties (TLS 1.3, ALPN once the handshake completed).
@@ -190,6 +248,15 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
     /// control frames. Stops when ngtcp2 has nothing more (or congestion control says wait).
     func flush() {
         guard let conn else { return }
+        if pendingConnectionCredit > 0 {
+            for stream in creditStreams {
+                _ = ngtcp2_conn_extend_max_stream_offset(conn, stream.id, stream.pendingCredit)
+                stream.pendingCredit = 0
+            }
+            creditStreams.removeAll(keepingCapacity: true)
+            ngtcp2_conn_extend_max_offset(conn, pendingConnectionCredit)
+            pendingConnectionCredit = 0
+        }
         let path = engine.pathStorage
         var info = ngtcp2_pkt_info()
         let buffer = engine.sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
@@ -241,6 +308,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         }
         ngtcp2_conn_update_pkt_tx_time(conn, now)
         expiry = ngtcp2_conn_get_expiry(conn)
+        engine.expiries.update(self)
     }
 
     private func failWrite(_ rv: Int32) {
@@ -281,6 +349,9 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         shared.withLock { $0.closed = true }
         for stream in streams.values { stream.connectionEnded(failure ?? .closed) }
         streams.removeAll()
+        for stream in creditStreams { stream.pendingCredit = 0 }
+        creditStreams.removeAll()
+        pendingConnectionCredit = 0
         inbound.finish()
         engine.remove(self)
         if let quic { photon_quic_conn_free(quic) }
@@ -321,6 +392,7 @@ public final class QUICConnection: MultiplexedTransport, StreamCreditGranting, @
         photon_quic_conn_alpn(quic, &data, &length)
         let alpn = data.map { String(decoding: UnsafeBufferPointer(start: $0, count: Int(length)), as: UTF8.self) }
         shared.withLock { $0.alpn = alpn; $0.handedOver = true }
+        handshakeEnded()
         if !engine.acceptQueue.trySend(self) {
             // Over the accept limit or the listener closed: close it once the call returns.
             engine.perform { [self] in closeNow(applicationError: engine.closeApplicationError) }
