@@ -23,6 +23,7 @@ enum H3LoadCommand {
                                X25519MLKEM768 first, as current browsers)
           --log-slow           print the client port and timings of each request that took
                                900 ms or more to stderr
+          --rate R             at most R requests a second over all threads (default: no limit)
           --rebind-every N     NAT rebinding (#0227): after every N responses on a connection,
                                move it to a new UDP socket (a new client port) without telling
                                the server, as a NAT that rebinds does (reuse mode only)
@@ -50,7 +51,7 @@ enum H3LoadCommand {
     static func run(_ argv: [String]) throws -> Int32 {
         let expanded = argv.map { shortOptions[$0] ?? $0 }
         var args = try Arguments(expanded, valueOptions: ["connections", "threads", "parallel", "duration", "requests", "grace", "url", "tls-groups",
-                                                         "rebind-every", "migrate-every", "drop-percent", "reorder-percent", "verify"])
+                                                         "rebind-every", "migrate-every", "rate", "drop-percent", "reorder-percent", "verify"])
         if args.flag("help") == true { print(usage); return 0 }
         var options = H3LoadOptions()
         if let value = try args.int("connections") { options.connections = max(1, value) }
@@ -63,6 +64,13 @@ enum H3LoadCommand {
         options.resume = args.flag("resume") ?? false
         options.tlsGroups = args.string("tls-groups")
         options.logSlow = args.flag("log-slow") ?? false
+        if let text = args.string("rate") {
+            guard let value = Double(text), value > 0 else {
+                printError("sws-bench h3load: --rate takes a positive number of requests a second")
+                return 2
+            }
+            options.rate = value
+        }
         if let value = try args.int("rebind-every") { options.rebindEvery = max(0, value) }
         if let value = try args.int("migrate-every") { options.migrateEvery = max(0, value) }
         if let text = args.string("drop-percent") {

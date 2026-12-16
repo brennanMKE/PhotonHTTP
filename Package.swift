@@ -162,6 +162,18 @@ targets += [
 ]
 #endif
 
+// `h3load` on Linux (#0227): sws-bench's HTTP/3 load client alone (Sources/H3LoadLinux: a
+// main.swift and links to sws-bench's files), until sws-bench is ported (#0156). macOS runs it
+// as `sws-bench h3load`.
+#if os(Linux)
+products.append(.executable(name: "h3load", targets: ["H3Load"]))
+targets.append(.executableTarget(
+    name: "H3Load",
+    dependencies: [.target(name: "CNGTCP2", condition: .when(platforms: [.linux], traits: ["HTTP3"]))],
+    path: "Sources/H3LoadLinux",
+    swiftSettings: modernSwiftSettings))
+#endif
+
 let package = Package(
     name: "PhotonHTTP",
     platforms: [.macOS(.v15)],

@@ -46,6 +46,9 @@ struct H3LoadOptions: Sendable {
     var expectedBody: [UInt8]?
     /// Linux only: a server address that is not loopback (#0227).
     var allowRemote = false
+    /// Requests per second over all threads (#0227: soak runs at a moderate rate); 0: as fast
+    /// as the connections allow.
+    var rate = 0.0
 
     var effectiveThreads: Int { max(1, min(connections, threads > 0 ? threads : 4)) }
 }
@@ -456,6 +459,10 @@ final class H3Worker {
     let reorderThreshold: UInt64
     var random: UInt64
     let expected: UnsafeMutableBufferPointer<UInt8>?
+    /// `--rate`: nanoseconds between this worker's requests (0: no limit), and when the next
+    /// one may start.
+    let interval: UInt64
+    var nextStart: UInt64 = 0
     /// The path ngtcp2 wrote each packet for (`--migrate-every`: probes of the new path).
     let written = UnsafeMutablePointer<ngtcp2_path_storage>.allocate(capacity: 1)
 
@@ -479,6 +486,7 @@ final class H3Worker {
         self.deadline = deadline
         self.hardStop = hardStop
         ngtcp2_path_storage_zero(written)
+        interval = options.rate > 0 ? UInt64(1e9 * Double(options.effectiveThreads) / options.rate) : 0
         dropThreshold = UInt64(options.dropPercent / 100 * 4_294_967_296)
         reorderThreshold = UInt64(options.reorderPercent / 100 * 4_294_967_296)
         random = 0x9E37_79B9_7F4A_7C15 ^ UInt64(UInt(bitPattern: ObjectIdentifier(H3Worker.self).hashValue)) ^ photon_quic_now()
@@ -535,6 +543,7 @@ final class H3Worker {
             for slot in slots {
                 if slot.conn != nil { next = min(next, slot.expiry) } else if issuing { next = min(next, slot.retryAt) }
             }
+            if interval > 0 && issuing { next = min(next, max(nextStart, now)) }
             let timeout: Int32 = next <= now ? 0 : Int32(min((next - now + 999_999) / 1_000_000, 1_000))
             for index in slots.indices {
                 fds[index].fd = slots[index].fd
@@ -571,6 +580,11 @@ final class H3Worker {
     /// Takes one request from the budget.
     private func reserve() -> Bool {
         guard issuing, budget > 0 else { return false }
+        if interval > 0 {
+            guard now >= nextStart else { return false }
+            // A late start does not bank credit for a burst.
+            nextStart = max(nextStart &+ interval, now &- interval)
+        }
         if budget != Int.max { budget -= 1 }
         inFlight += 1
         return true
@@ -581,7 +595,10 @@ final class H3Worker {
     func open(_ slot: H3Slot) {
         guard issuing else { return }
         if options.newConnection {
-            guard reserve() else { return }
+            guard reserve() else {
+                if interval > 0 { slot.retryAt = nextStart }   // --rate: wait for the next start
+                return
+            }
             slot.reserved = true
         }
         var remote = remoteAddress
