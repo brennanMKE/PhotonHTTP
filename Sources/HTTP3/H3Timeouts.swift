@@ -65,22 +65,30 @@ public struct H3Timeouts: Sendable, Hashable {
     public static let disabled = H3Timeouts(
         header: nil, idle: nil, body: nil, unreadBody: nil, send: nil, drain: nil, goawayGrace: nil, closeLinger: nil)
 
-    /// The shortest per-stream limit, or `nil` when none is set (no watch is needed).
+    /// The shortest per-stream limit, or `nil` when none is set (no deadline checker is needed).
     var streamTick: Duration? {
         [header, body, unreadBody, send].compactMap { $0 }.min()
     }
 }
 
-/// The per-stream deadline that ``H3Timeouts`` imposes, shared by the stream's tasks and one
-/// watchdog task (#0102).
+
+/// The per-stream deadlines that ``H3Timeouts`` imposes, for every request stream of one
+/// connection, checked by one task per connection (#0188).
 ///
-/// The stream publishes its phase: ``Phase/head`` (a fixed deadline from the stream's
-/// arrival), ``Phase/body`` (a deadline only while the handler waits for body bytes, renewed
-/// per wait), ``Phase/drain`` (a fixed deadline once the response is complete). The watchdog
-/// (``run()``) sleeps until the current deadline, re-reading it at least every
-/// ``H3Timeouts/streamTick``; when one passes it marks the watch fired and returns the phase,
-/// unless the stream ``finish()``ed first. All of it is one lock with no suspension inside.
-final class H3StreamWatch: Sendable {
+/// Each stream publishes its phase in its slot of this table: ``Phase/head`` (a fixed deadline
+/// from the stream's arrival), ``Phase/body`` (a deadline only while the handler waits for body
+/// bytes, renewed per wait), ``Phase/drain`` (a fixed deadline once the response is complete),
+/// and a ``Phase/send`` deadline while a response send waits (any phase).
+///
+/// ``run()`` is the connection's deadline checker: it sleeps (``LoopTimer``) until the earliest
+/// deadline, at most ``tick`` at a time so that a deadline armed meanwhile (never earlier than
+/// `now + tick`) is not missed, and parks while no deadline is armed (the next one wakes it).
+/// When a stream's deadline passed it marks the stream fired and cancels the stream's task.
+/// The stream's tasks end; the stream then hands the timeout's I/O (a `408`, a reset) to a
+/// task the checker started for it, which is not cancelled, and waits for it. A stream creates
+/// no task and no timer registration of its own: in the common case it only takes this lock,
+/// which belongs to its connection, when its phase changes.
+final class H3StreamDeadlines: Sendable {
     enum Phase: Sendable, Hashable {
         case head
         case body
@@ -89,7 +97,23 @@ final class H3StreamWatch: Sendable {
         case send
     }
 
-    struct State {
+    /// A stream's deadline passed.
+    struct Fired: Sendable {
+        var phase: Phase
+        var responseStarted: Bool
+    }
+
+    /// The timeout's I/O, which a fired stream hands to the checker's task for it.
+    typealias TimeoutWork = @Sendable () async -> Void
+
+    /// The task serving a stream, cancelled by the checker when the stream's deadline passed.
+    /// Used only under the lock while the stream is registered, so the task is alive.
+    private struct TaskHandle: @unchecked Sendable {
+        let task: UnsafeCurrentTask
+    }
+
+    private struct Entry {
+        var inUse = false
         var phase = Phase.head
         /// The head or drain deadline.
         var fixed: ContinuousClock.Instant?
@@ -97,124 +121,296 @@ final class H3StreamWatch: Sendable {
         var body: ContinuousClock.Instant?
         /// The deadline of the response send in progress.
         var send: ContinuousClock.Instant?
-        var finished = false
         var responseStarted = false
+        var fired: Phase?
+        var task: TaskHandle?
+        /// The hand-off between a fired stream and the checker's task for it.
+        var work: TimeoutWork?
+        var streamWaiter: UnsafeContinuation<Void, Never>?
+        var timeoutWaiter: UnsafeContinuation<TimeoutWork, Never>?
+    }
+
+    private struct State {
+        var entries: [Entry] = []
+        var free: [Int] = []
+        /// The checker, parked while no deadline is armed.
+        var parked: UnsafeContinuation<Void, Never>?
+        /// A deadline was armed since the checker last looked.
+        var wake = false
+        var stopped = false
     }
 
     let timeouts: H3Timeouts
     let tick: Duration
-    private let state: Mutex<State>
+    /// The connection's own counters (``H3ConnectionRecord/deadlineSleeps``).
+    let record: H3ConnectionRecord?
+    private let state = Mutex(State())
 
-    /// A watch for a stream that arrived `now`, or `nil` when no per-stream limit is set.
-    static func make(_ timeouts: H3Timeouts, now: ContinuousClock.Instant = .now) -> H3StreamWatch? {
+    /// A table for a connection, or `nil` when no per-stream limit is set (no checker needed).
+    static func make(_ timeouts: H3Timeouts, record: H3ConnectionRecord? = nil) -> H3StreamDeadlines? {
         guard let tick = timeouts.streamTick else { return nil }
-        return H3StreamWatch(timeouts: timeouts, tick: tick, now: now)
+        return H3StreamDeadlines(timeouts: timeouts, tick: tick, record: record)
     }
 
-    private init(timeouts: H3Timeouts, tick: Duration, now: ContinuousClock.Instant) {
+    private init(timeouts: H3Timeouts, tick: Duration, record: H3ConnectionRecord?) {
         self.timeouts = timeouts
         self.tick = tick
-        var initial = State()
-        initial.fixed = timeouts.header.map { now.advanced(by: $0) }
-        state = Mutex(initial)
+        self.record = record
+    }
+
+    /// Takes the parked checker to resume (after the lock), or notes the new deadline for it.
+    private static func wakeChecker(_ state: inout State) -> UnsafeContinuation<Void, Never>? {
+        guard let parked = state.parked else {
+            state.wake = true
+            return nil
+        }
+        state.parked = nil
+        return parked
     }
 
     // MARK: Stream side
 
-    /// The head arrived: from now on only the handler's waits for body bytes are limited.
-    func enterBody() {
+    /// Registers a stream that arrived `now`, served by the calling task (which the checker
+    /// cancels when a deadline passes). The stream must call ``finish(_:)`` before its task
+    /// ends.
+    func register(now: ContinuousClock.Instant = .now) -> H3StreamWatch {
+        let deadline = timeouts.header.map { now.advanced(by: $0) }
+        let task = withUnsafeCurrentTask { $0.map(TaskHandle.init) }
+        let (slot, waiter) = state.withLock { state -> (Int, UnsafeContinuation<Void, Never>?) in
+            let slot: Int
+            if let reused = state.free.popLast() {
+                slot = reused
+            } else {
+                slot = state.entries.count
+                state.entries.append(Entry())
+            }
+            state.entries[slot].inUse = true
+            state.entries[slot].fixed = deadline
+            state.entries[slot].task = task
+            return (slot, deadline == nil ? nil : Self.wakeChecker(&state))
+        }
+        waiter?.resume()
+        return H3StreamWatch(deadlines: self, slot: slot)
+    }
+
+    func enterBody(_ slot: Int) {
         state.withLock { state in
-            state.phase = .body
-            state.fixed = nil
-            state.body = nil
+            state.entries[slot].phase = .body
+            state.entries[slot].fixed = nil
+            state.entries[slot].body = nil
         }
     }
 
-    /// The handler starts waiting for body bytes.
-    func armBody() {
+    func armBody(_ slot: Int) {
         guard let limit = timeouts.body else { return }
         let deadline = ContinuousClock.now.advanced(by: limit)
-        state.withLock { state in
-            if state.phase == .body { state.body = deadline }
+        let waiter = state.withLock { state -> UnsafeContinuation<Void, Never>? in
+            guard state.entries[slot].phase == .body else { return nil }
+            state.entries[slot].body = deadline
+            return Self.wakeChecker(&state)
         }
+        waiter?.resume()
     }
 
-    /// The handler's wait for body bytes ended.
-    func disarmBody() {
+    func disarmBody(_ slot: Int) {
         guard timeouts.body != nil else { return }
-        state.withLock { $0.body = nil }
+        state.withLock { $0.entries[slot].body = nil }
     }
 
-    /// The response is complete; the rest of the body is read and discarded until the
-    /// ``H3Timeouts/unreadBody`` deadline.
-    func enterDrain() {
+    func enterDrain(_ slot: Int) {
         let deadline = timeouts.unreadBody.map { ContinuousClock.now.advanced(by: $0) }
-        state.withLock { state in
-            state.phase = .drain
-            state.fixed = deadline
-            state.body = nil
+        let waiter = state.withLock { state -> UnsafeContinuation<Void, Never>? in
+            state.entries[slot].phase = .drain
+            state.entries[slot].fixed = deadline
+            state.entries[slot].body = nil
+            return deadline == nil ? nil : Self.wakeChecker(&state)
         }
+        waiter?.resume()
     }
 
-    /// A response send starts waiting.
-    func armSend() {
+    func armSend(_ slot: Int) {
         guard let limit = timeouts.send else { return }
         let deadline = ContinuousClock.now.advanced(by: limit)
-        state.withLock { $0.send = deadline }
+        let waiter = state.withLock { state -> UnsafeContinuation<Void, Never>? in
+            state.entries[slot].send = deadline
+            return Self.wakeChecker(&state)
+        }
+        waiter?.resume()
     }
 
-    /// The response send in progress completed or failed.
-    func disarmSend() {
+    func disarmSend(_ slot: Int) {
         guard timeouts.send != nil else { return }
-        state.withLock { $0.send = nil }
+        state.withLock { $0.entries[slot].send = nil }
     }
 
-    /// The response's first bytes are about to be sent.
-    func markResponseStarted() {
-        state.withLock { $0.responseStarted = true }
+    func markResponseStarted(_ slot: Int) {
+        state.withLock { $0.entries[slot].responseStarted = true }
     }
 
-    var responseStarted: Bool { state.withLock { $0.responseStarted } }
-
-    /// The stream is done: the watchdog will not fire.
-    func finish() {
-        state.withLock { $0.finished = true }
-    }
-
-    // MARK: Watchdog
-
-    /// Sleeps until a deadline passes and returns its phase, or returns `nil` once the stream
-    /// finished or the task is cancelled.
-    func run() async -> Phase? {
-        while true {
-            let now = ContinuousClock.now
-            enum Look { case finished, fired(Phase), wait(ContinuousClock.Instant?) }
-            let look = state.withLock { state -> Look in
-                if state.finished { return .finished }
-                if let send = state.send, send <= now {
-                    state.finished = true
-                    return .fired(.send)
-                }
-                var deadline = state.phase == .body ? state.body : state.fixed
-                if let send = state.send, deadline.map({ send < $0 }) ?? true { deadline = send }
-                if let deadline, deadline <= now {
-                    state.finished = true
-                    return .fired(state.phase)
-                }
-                return .wait(deadline)
-            }
-            let sleep: Duration
-            switch look {
-            case .finished: return nil
-            case .fired(let phase): return phase
-            case .wait(let deadline?): sleep = Swift.min(now.duration(to: deadline), tick)
-            case .wait(nil): sleep = tick
-            }
-            do {
-                try await LoopTimer.sleep(for: sleep)
-            } catch {
+    /// The stream's tasks ended. Returns `nil` and frees the slot when no deadline passed;
+    /// otherwise the stream must ``handOff(_:work:)`` its timeout.
+    func finish(_ slot: Int) -> Fired? {
+        state.withLock { state -> Fired? in
+            state.entries[slot].task = nil
+            guard let phase = state.entries[slot].fired else {
+                state.entries[slot] = Entry()
+                state.free.append(slot)
                 return nil
+            }
+            return Fired(phase: phase, responseStarted: state.entries[slot].responseStarted)
+        }
+    }
+
+    /// Runs `work` in the checker's task for this fired stream (not cancelled, unlike the
+    /// stream's), waits for it, and frees the slot.
+    func handOff(_ slot: Int, work: @escaping TimeoutWork) async {
+        await withUnsafeContinuation { (continuation: UnsafeContinuation<Void, Never>) in
+            let waiting = state.withLock { state -> UnsafeContinuation<TimeoutWork, Never>? in
+                state.entries[slot].streamWaiter = continuation
+                guard let waiting = state.entries[slot].timeoutWaiter else {
+                    state.entries[slot].work = work
+                    return nil
+                }
+                state.entries[slot].timeoutWaiter = nil
+                return waiting
+            }
+            waiting?.resume(returning: work)
+        }
+        state.withLock { state in
+            state.entries[slot] = Entry()
+            state.free.append(slot)
+        }
+    }
+
+    // MARK: Checker
+
+    /// The connection's deadline checker: runs until cancelled (the connection ended), then
+    /// waits for the timeouts it started.
+    func run() async {
+        await withDiscardingTaskGroup { group in
+            var fired: [Int] = []
+            while true {
+                let now = ContinuousClock.now
+                let earliest = state.withLock { state in
+                    state.wake = false
+                    return Self.check(&state, now: now, fired: &fired)
+                }
+                for slot in fired {
+                    record?.timeoutTaskStarted()
+                    group.addTask { await self.runTimeout(slot) }
+                }
+                fired.removeAll(keepingCapacity: true)
+                do {
+                    if let earliest {
+                        record?.deadlineSleepStarted()
+                        try await LoopTimer.sleep(for: Swift.min(now.duration(to: earliest), tick))
+                    } else {
+                        try await park()
+                    }
+                } catch {
+                    return
+                }
             }
         }
     }
+
+    /// Fires the streams whose deadline passed (cancelling their tasks) and returns the earliest
+    /// deadline still armed.
+    private static func check(_ state: inout State, now: ContinuousClock.Instant, fired: inout [Int]) -> ContinuousClock.Instant? {
+        var earliest: ContinuousClock.Instant?
+        for slot in state.entries.indices where state.entries[slot].inUse && state.entries[slot].fired == nil {
+            let entry = state.entries[slot]
+            var phase: Phase?
+            var deadline = entry.phase == .body ? entry.body : entry.fixed
+            if let send = entry.send {
+                if send <= now {
+                    phase = .send
+                } else if deadline.map({ send < $0 }) ?? true {
+                    deadline = send
+                }
+            }
+            if phase == nil, let deadline, deadline <= now { phase = entry.phase }
+            if let phase {
+                state.entries[slot].fired = phase
+                // The stream is registered, so its task is alive. Its cancellation handlers
+                // never take this lock.
+                state.entries[slot].task?.task.cancel()
+                state.entries[slot].task = nil
+                fired.append(slot)
+            } else if let deadline, earliest.map({ deadline < $0 }) ?? true {
+                earliest = deadline
+            }
+        }
+        return earliest
+    }
+
+    /// Waits for the fired stream's tasks to end and runs the timeout it hands over.
+    private func runTimeout(_ slot: Int) async {
+        let work = await withUnsafeContinuation { (continuation: UnsafeContinuation<TimeoutWork, Never>) in
+            let ready = state.withLock { state -> TimeoutWork? in
+                guard let work = state.entries[slot].work else {
+                    state.entries[slot].timeoutWaiter = continuation
+                    return nil
+                }
+                state.entries[slot].work = nil
+                return work
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+        await work()
+        let stream = state.withLock { state -> UnsafeContinuation<Void, Never>? in
+            defer { state.entries[slot].streamWaiter = nil }
+            return state.entries[slot].streamWaiter
+        }
+        stream?.resume()
+    }
+
+    /// Waits until a deadline is armed. Throws `CancellationError` when cancelled.
+    private func park() async throws {
+        await withTaskCancellationHandler {
+            await withUnsafeContinuation { (continuation: UnsafeContinuation<Void, Never>) in
+                let now = state.withLock { state -> Bool in
+                    if state.stopped || state.wake { return true }
+                    state.parked = continuation
+                    return false
+                }
+                if now { continuation.resume() }
+            }
+        } onCancel: {
+            let parked = state.withLock { state -> UnsafeContinuation<Void, Never>? in
+                state.stopped = true
+                defer { state.parked = nil }
+                return state.parked
+            }
+            parked?.resume()
+        }
+        try Task.checkCancellation()
+    }
+}
+
+/// One request stream's handle on its connection's ``H3StreamDeadlines`` (#0188).
+struct H3StreamWatch: Sendable {
+    let deadlines: H3StreamDeadlines
+    let slot: Int
+
+    /// The head arrived: from now on only the handler's waits for body bytes are limited.
+    func enterBody() { deadlines.enterBody(slot) }
+    /// The handler starts waiting for body bytes.
+    func armBody() { deadlines.armBody(slot) }
+    /// The handler's wait for body bytes ended.
+    func disarmBody() { deadlines.disarmBody(slot) }
+    /// The response is complete; the rest of the body is read and discarded until the
+    /// ``H3Timeouts/unreadBody`` deadline.
+    func enterDrain() { deadlines.enterDrain(slot) }
+    /// A response send starts waiting.
+    func armSend() { deadlines.armSend(slot) }
+    /// The response send in progress completed or failed.
+    func disarmSend() { deadlines.disarmSend(slot) }
+    /// The response's first bytes are about to be sent.
+    func markResponseStarted() { deadlines.markResponseStarted(slot) }
+    /// The stream's tasks ended; non-`nil` when a deadline passed (see
+    /// ``H3StreamDeadlines/finish(_:)``).
+    func finish() -> H3StreamDeadlines.Fired? { deadlines.finish(slot) }
+    /// Runs the timeout's I/O outside the stream's cancelled task and frees the slot.
+    func handOff(_ work: @escaping H3StreamDeadlines.TimeoutWork) async { await deadlines.handOff(slot, work: work) }
 }

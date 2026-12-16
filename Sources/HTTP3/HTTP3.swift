@@ -21,8 +21,9 @@ import Synchronization
 /// - one child task per peer stream: unidirectional streams are classified and read
 ///   (control frames, QPACK instructions) or ignored; each bidirectional stream is one request
 ///   (``H3RequestStream``) whose handler runs as a child of that stream's task, next to a
-///   body reader that feeds the request's `HTTPRequestBody` (``H3BodyChannel``), and, when
-///   per-stream ``H3Timeouts`` are set, a watchdog;
+///   body reader that feeds the request's `HTTPRequestBody` (``H3BodyChannel``);
+/// - when per-stream ``H3Timeouts`` are set, one child task checks every request stream's
+///   deadline (``H3StreamDeadlines``, #0188): a stream adds no task or timer of its own;
 /// - connection-level decisions go through ``H3Connection`` in a `Mutex`, with no suspension
 ///   inside the lock. Request streams share no other state, unless a QPACK dynamic table is
 ///   configured (``H3Configuration/qpackMaxTableCapacity``, #0106): then the table is one
@@ -168,6 +169,9 @@ where Transport.Stream: ResettableStream {
     let qpack: H3QPACKDecoderContext?
     /// Set once our decoder stream's type byte was sent, so instructions may follow it.
     let decoderStreamReady = Atomic<Bool>(false)
+    /// The request streams' ``H3Timeouts`` deadlines and their checker (#0188); `nil` when no
+    /// per-stream limit is set.
+    let deadlines: H3StreamDeadlines?
 
     init(
         transport: Transport, handler: Handler, context: ConnectionContext, configuration: H3Configuration,
@@ -186,6 +190,7 @@ where Transport.Stream: ResettableStream {
         priorities = H3Priorities(maxEarly: configuration.maxConcurrentRequestStreams)
         qpack = configuration.usesQPACKDynamicTable ? H3QPACKDecoderContext(configuration: configuration) : nil
         record = tracker.connectionStarted(evict: evicted, idleLimit: configuration.abuseLimits.maxIdleConnections)
+        deadlines = H3StreamDeadlines.make(configuration.timeouts, record: record)
     }
 
     func run() async {
@@ -194,6 +199,9 @@ where Transport.Stream: ResettableStream {
         credit?.raiseMaxStreams(bidirectional: initialCredit, unidirectional: nil)
         await withDiscardingTaskGroup { group in
             group.addTask { await self.runControl() }
+            if let deadlines {
+                group.addTask { await deadlines.run() }
+            }
             do {
                 for try await stream in transport.inboundStreams {
                     group.addTask { await self.serve(stream) }
@@ -612,14 +620,8 @@ where Transport.Stream: ResettableStream {
         case cancelled
     }
 
-    /// What a watched request stream's two tasks report.
-    enum Watched: Sendable {
-        case processed(RequestEnd)
-        case fired(H3StreamWatch.Phase?)
-    }
-
-    /// Admits the request stream (or rejects it), serves it under its ``H3StreamWatch``, and
-    /// reports it closed so stream credit and the drain can follow.
+    /// Admits the request stream (or rejects it), serves it under its deadlines
+    /// (``H3StreamWatch``), and reports it closed so stream credit and the drain can follow.
     func serveRequest(_ stream: Stream) async {
         record.requestStreamStarted()
         defer { record.requestStreamEnded() }
@@ -638,29 +640,17 @@ where Transport.Stream: ResettableStream {
         }
 
         let end: RequestEnd
-        if let watch = H3StreamWatch.make(configuration.timeouts) {
-            let (processed, fired) = await withTaskGroup(of: Watched.self) { group in
-                group.addTask {
-                    let end = await self.process(stream, watch: watch)
-                    watch.finish()
-                    return .processed(end)
+        if let deadlines {
+            let watch = deadlines.register()
+            let processed = await process(stream, watch: watch)
+            if let fired = watch.finish() {
+                // The connection's deadline checker cancelled this task; the timeout's I/O
+                // runs in the checker's task for it, which is not cancelled.
+                await watch.handOff { [self] in
+                    await timedOut(fired, stream: stream)
+                    // A Stream Cancellation queued by the request's cancelled tasks.
+                    if qpack != nil { await flushQPACKDecoderStream() }
                 }
-                group.addTask { .fired(await watch.run()) }
-                var processed = RequestEnd.cancelled
-                var fired: H3StreamWatch.Phase?
-                for await outcome in group {
-                    switch outcome {
-                    case .processed(let end): processed = end
-                    case .fired(let phase): if let phase { fired = phase }
-                    }
-                    // Either the stream finished (stop the watchdog) or a deadline passed
-                    // (stop the stream's tasks).
-                    group.cancelAll()
-                }
-                return (processed, fired)
-            }
-            if let fired {
-                await timedOut(fired, stream: stream, watch: watch)
                 end = .signalled
             } else {
                 end = processed
@@ -729,12 +719,12 @@ where Transport.Stream: ResettableStream {
     }
 
     /// A per-stream deadline passed; the stream's tasks have ended.
-    func timedOut(_ phase: H3StreamWatch.Phase, stream: Stream, watch: H3StreamWatch) async {
-        switch phase {
+    func timedOut(_ fired: H3StreamDeadlines.Fired, stream: Stream) async {
+        switch fired.phase {
         case .head:
             await fail(.headerTimeout, stream: stream)
         case .body:
-            if watch.responseStarted {
+            if fired.responseStarted {
                 await fail(.bodyTimeout, stream: stream)
             } else {
                 _ = await write(HTTPResponse(status: .requestTimeout), isHead: false, on: stream, watch: nil)
