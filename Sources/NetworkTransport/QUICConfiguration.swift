@@ -84,9 +84,9 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// A QUIC handshake is a few hundred µs of work, so a few of them make a 1 ms window look
     /// busy and new paths spill onto the next engine; averaged, short connections pack onto
     /// fewer, busier engines. Measured on an M4 Pro (12 engines, `sws-bench h3load
-    /// --new-connection`): about 17–21% less server CPU per new connection, at about 25% lower
-    /// new-connection rate under a closed-loop load (each client waits a little longer for its
-    /// handshake). Default false. Linux ignores it.
+    /// --new-connection`): 13–24% less server CPU per new connection (about nginx's), at 30%
+    /// (c=16) and 10% (c=64) lower new-connection rate under a closed-loop load (each client
+    /// waits a little longer for its handshake). Default false. Linux ignores it.
     public var packShortConnections: Bool
 
     public init(
