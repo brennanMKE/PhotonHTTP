@@ -399,7 +399,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         let alpn = data.map { String(decoding: UnsafeBufferPointer(start: $0, count: Int(length)), as: UTF8.self) }
         shared.withLock { $0.alpn = alpn; $0.handedOver = true }
         handshakeEnded()
-        if !engine.acceptQueue.trySend(self) {
+        if !engine.handOver(self) {
             // Over the accept limit or the listener closed: close it once the call returns.
             engine.perform { [self] in closeNow(applicationError: engine.closeApplicationError) }
         }

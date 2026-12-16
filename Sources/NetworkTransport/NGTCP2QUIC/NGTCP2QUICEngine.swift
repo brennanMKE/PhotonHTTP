@@ -46,9 +46,20 @@ import Synchronization
 ///
 /// Only genuinely cross-thread calls use ``perform(_:)`` (its lock is this engine's, and is
 /// taken only when another thread queued work): a call from a task that does not run on the
-/// engine, ``NGTCP2QUICListener/close()``, and the hand-off of a new connection to the server's
-/// acceptor. Jobs enqueued from other threads (the new connection's first job, a cancellation
-/// from another task) take the run queue's remote path and wake the thread with the wake descriptor.
+/// engine (only an engine without a worker index has such tasks), ``NGTCP2QUICListener/close()``,
+/// a restart detaching the acceptors and a cancelled accept wait. Nothing per connection.
+///
+/// ## Accepting on the engine (#0209)
+///
+/// A server takes connections through ``NGTCP2QUICListener/loopAcceptors()``: one accept task
+/// per engine, running on the engine. A connection whose handshake completes is handed to that
+/// task on the engine's own thread (``handOver(_:)``, a thread-local enqueue), and the task
+/// starts the connection's task tree here. No queue, lock or thread is shared between engines
+/// per connection. ``NGTCP2QUICListener/connections`` (one consumer for every engine) still
+/// works: the engines then hand connections to the listener-wide queue instead.
+///
+/// Jobs enqueued from other threads (a ``BlockingPool`` completion, a socket loop resuming a
+/// task that waits on an upstream) go on that thread's own ring in the run queue (#0209).
 ///
 /// **Handler code that blocks this thread stalls every connection of the engine** (the nginx
 /// worker model): run blocking work as `docs/BLOCKING-WORK.md` describes (#0205).
@@ -70,7 +81,8 @@ import Synchronization
 /// Every shard is a whole engine (M20): its own thread, run queue and `TaskExecutor`, expiry
 /// heap, ``LoopTimers`` wheel and ``WorkerThread`` index, so a connection's tasks run on the
 /// engine that owns it and nothing per packet, stream or request crosses shards. Only a
-/// forwarded datagram does, through the owner's ``performIfRunning(_:)``. With more engines
+/// forwarded datagram does, on the source engine's own ring in the owner (``forwarded``, a
+/// single-producer, single-consumer ring per pair of engines, #0209). With more engines
 /// than free worker indices, an engine without one still works (every call from its tasks
 /// takes the cross-thread path, and per-worker state falls back to its shared path).
 final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
@@ -85,7 +97,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     let configuration: QUICConfiguration
     let identityStore: TLSIdentityStore
     let alpnWire: [UInt8]
+    /// The listener-wide queue, used once ``NGTCP2QUICListener/connections`` is read
+    /// (``acceptsLocally`` false).
     let acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>
+    /// Most handed-over connections waiting here for the engine's acceptor.
+    let pendingConnectionLimit: Int
     let closeApplicationError: UInt64
     let maxHandshaking: Int
     /// The ``WorkerThread`` index the engine thread runs as, if one was free.
@@ -96,6 +112,10 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// Every engine of the listener, indexed by shard, for forwarding. Set before ``start()``;
     /// engine-confined after, and cleared when the thread ends (the engines refer to each other).
     var shards: [NGTCP2QUICEngine] = []
+    /// Datagrams other engines forwarded here, one ring per source engine (#0209): no two
+    /// engines share a lock or an atomic to forward. A full ring drops the datagram (QUIC's
+    /// loss recovery sends it again).
+    let forwarded: InboundRings<ForwardedDatagram>
 
     /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
     struct Commands {
@@ -126,6 +146,15 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     var deferred: [() -> Void] = []
     /// Set when the thread ends; later work on it runs at once.
     var finishedLocally = false
+    /// Connections handed over and not yet taken by the engine's acceptor (#0209).
+    var acceptPending: [NGTCP2QUICConnection] = []
+    var acceptPendingHead = 0
+    /// The engine's acceptor waiting for a connection, and the generation it accepts for.
+    var acceptWaiter: (epoch: UInt64, id: UInt64, continuation: CheckedContinuation<AcceptWait, Never>)?
+    /// Acceptors of an older generation (before a restart detached them) take nothing more.
+    var acceptMinimumEpoch: UInt64 = 0
+    /// False once the listener-wide ``acceptQueue`` is in use.
+    var acceptsLocally = true
     /// QUIC TLS contexts made from the identity's SSL_CTX, newest last. Old ones stay until the
     /// engine ends: an SSL keeps its SSL_CTX (and its ALPN list) in use after a certificate swap.
     var tlsContexts: [(identity: ObjectIdentifier, context: OpaquePointer)] = []
@@ -138,7 +167,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
 
     init(configuration: QUICConfiguration, host: String, port: UInt16, identityStore: TLSIdentityStore,
          acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>, pendingConnectionLimit: Int, closeApplicationError: UInt64,
-         shard: UInt8 = 0, reusePort: Bool = false) throws {
+         shard: UInt8 = 0, engineCount: Int = 1, reusePort: Bool = false) throws {
         guard Self.initialized else {
             throw TransportError.failed(code: -1)
         }
@@ -177,6 +206,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         }
         self.alpnWire = wire
         self.acceptQueue = acceptQueue
+        self.pendingConnectionLimit = max(1, pendingConnectionLimit)
+        self.forwarded = InboundRings(producers: max(1, engineCount), ringCapacity: 64)
         self.closeApplicationError = closeApplicationError
         self.maxHandshaking = max(64, pendingConnectionLimit * 4)
         // No index (all taken): the run queue's owner check never matches, so every call takes
@@ -248,18 +279,6 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         wake()
     }
 
-    /// Runs `work` on the engine thread, or drops it if the thread has ended. Only for work from
-    /// another engine (a forwarded datagram, #0186).
-    func performIfRunning(_ work: @escaping @Sendable () -> Void) {
-        let queued = commands.withLock { state -> Bool in
-            if state.finished { return false }
-            state.queue.append(work)
-            return true
-        }
-        guard queued else { return }
-        commandsPending.store(true, ordering: .releasing)
-        wake()
-    }
 
     func wake() {
         var one: UInt64 = 1
@@ -318,6 +337,15 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                 for continuation in stopped { continuation.resume() }
                 stopped.removeAll()
             }
+            // Datagrams other engines forwarded (#0186, #0209).
+            forwarded.popAll { datagram in
+                var remote = datagram.remote
+                var local = datagram.local
+                datagram.bytes.withUnsafeBytes { packet in
+                    dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
+                             localLength: datagram.localLength, forwarded: true)
+                }
+            }
             runDeferred()
             // Tasks the last pass resumed (and jobs other threads queued); they call ngtcp2
             // directly and mark connections to flush.
@@ -336,7 +364,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             flushing.removeAll(keepingCapacity: true)
 
             // Block only when nothing is queued; otherwise only collect what is ready.
-            let block = deferred.isEmpty && needFlush.isEmpty && runQueue.prepareToBlock()
+            let block = deferred.isEmpty && needFlush.isEmpty && runQueue.prepareToBlock { forwarded.hasItems }
             var timeout: Int32 = 0
             if block {
                 let earliest = expiries.earliest
@@ -436,6 +464,12 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     private func stopAccepting() {
         listening = false
         acceptQueue.finish()
+        acceptPending.removeAll()
+        acceptPendingHead = 0
+        if let waiter = acceptWaiter {
+            acceptWaiter = nil
+            waiter.continuation.resume(returning: .ended)
+        }
         // Connections still in the handshake, or handed over but not taken, are closed.
         for connection in Array(connections.values) where !connection.isTaken {
             connection.closeNow(applicationError: closeApplicationError)
@@ -501,19 +535,126 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         }
     }
 
-    /// Copies a datagram to the engine that owns its connection. Rare (address changes only), so
-    /// the copy's allocation is not on the common path.
+    /// Copies a datagram to the engine that owns its connection, on this engine's own ring in
+    /// the target (#0209). Rare (address changes only), so the copy's allocation is not on the
+    /// common path. If the target has ended, the datagram is never read (its connections are
+    /// gone anyway).
     private func forward(_ packet: UnsafeRawBufferPointer, to target: NGTCP2QUICEngine, remote: sockaddr_storage,
                          remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
         let datagram = ForwardedDatagram(bytes: [UInt8](packet), remote: remote, remoteLength: remoteLength,
                                          local: local, localLength: localLength)
-        target.performIfRunning {
-            var remote = datagram.remote
-            var local = datagram.local
-            datagram.bytes.withUnsafeBytes { packet in
-                target.dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
-                                localLength: datagram.localLength, forwarded: true)
+        guard Int(shard) < target.forwarded.producers else { return }
+        guard target.forwarded.ring(for: Int(shard)).push(datagram) == nil else { return }   // full: dropped
+        if target.runQueue.wakeNeeded() { target.wake() }
+    }
+
+    // MARK: Accepting (#0209, engine-confined)
+
+    /// What an acceptor's wait ended with.
+    enum AcceptWait: Sendable {
+        case ready
+        case ended
+        case cancelled
+    }
+
+    /// A connection whose handshake completed (engine thread, inside an ngtcp2 callback): for
+    /// the engine's acceptor, or the listener-wide queue. False when nobody can take it (over
+    /// the limit, or the listener stopped).
+    func handOver(_ connection: NGTCP2QUICConnection) -> Bool {
+        guard acceptsLocally else { return acceptQueue.trySend(connection) }
+        guard listening, acceptPending.count - acceptPendingHead < pendingConnectionLimit else { return false }
+        acceptPending.append(connection)
+        if let waiter = acceptWaiter {
+            acceptWaiter = nil
+            waiter.continuation.resume(returning: .ready)   // a thread-local enqueue
+        }
+        return true
+    }
+
+    /// The acceptor of generation `epoch`: the next connection handed over, or `nil`. On the
+    /// engine thread (where the server's acceptor runs) a direct call; from another thread (an
+    /// engine without a worker index, or after the engine ended) through ``perform(_:)``.
+    func takeAccepted(epoch: UInt64) async -> NGTCP2QUICConnection? {
+        if isEngineThread && !finishedLocally { return takeAcceptedNow(epoch: epoch) }
+        return await withCheckedContinuation { continuation in
+            perform { [self] in continuation.resume(returning: takeAcceptedNow(epoch: epoch)) }
+        }
+    }
+
+    private func takeAcceptedNow(epoch: UInt64) -> NGTCP2QUICConnection? {
+        guard listening, acceptsLocally, epoch >= acceptMinimumEpoch,
+              acceptPendingHead < acceptPending.count else { return nil }
+        let connection = acceptPending[acceptPendingHead]
+        acceptPendingHead += 1
+        if acceptPendingHead == acceptPending.count {
+            acceptPending.removeAll(keepingCapacity: true)
+            acceptPendingHead = 0
+        }
+        connection.markTaken()
+        return connection
+    }
+
+    /// The acceptor of generation `epoch` waits until a connection may be ready (`.ready`), or
+    /// the engine stopped listening or its generation was detached (`.ended`). Like
+    /// ``takeAccepted(epoch:)``, direct on the engine thread, through ``perform(_:)`` elsewhere.
+    func waitForAccepted(epoch: UInt64) async -> AcceptWait {
+        let id = UInt64.random(in: 0 ... .max)   // tells this wait apart for its cancellation
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<AcceptWait, Never>) in
+                if Task.isCancelled { return continuation.resume(returning: .cancelled) }
+                if isEngineThread && !finishedLocally {
+                    registerAcceptWait(epoch: epoch, id: id, continuation)
+                } else {
+                    perform { [self] in registerAcceptWait(epoch: epoch, id: id, continuation) }
+                }
             }
+        } onCancel: {
+            perform { [self] in
+                guard let waiter = acceptWaiter, waiter.id == id else { return }
+                acceptWaiter = nil
+                waiter.continuation.resume(returning: .cancelled)
+            }
+        }
+    }
+
+    /// Engine thread (or after it ended): answers at once, or parks the acceptor until a
+    /// connection is handed over, the engine stops listening or a restart detaches it.
+    private func registerAcceptWait(epoch: UInt64, id: UInt64, _ continuation: CheckedContinuation<AcceptWait, Never>) {
+        guard !finishedLocally, listening, acceptsLocally, epoch >= acceptMinimumEpoch else {
+            return continuation.resume(returning: .ended)
+        }
+        if acceptPendingHead < acceptPending.count { return continuation.resume(returning: .ready) }
+        if let superseded = acceptWaiter {
+            // Another generation's acceptor (a restart in progress): the newer one waits.
+            guard superseded.epoch < epoch else { return continuation.resume(returning: .ended) }
+            superseded.continuation.resume(returning: .ended)
+        }
+        acceptWaiter = (epoch, id, continuation)
+    }
+
+    /// Ends acceptors older than `epoch` (a restart handed the listener to a new generation).
+    /// Engine thread.
+    func detachAcceptors(before epoch: UInt64) {
+        acceptMinimumEpoch = max(acceptMinimumEpoch, epoch)
+        if let waiter = acceptWaiter, waiter.epoch < epoch {
+            acceptWaiter = nil
+            waiter.continuation.resume(returning: .ended)
+        }
+    }
+
+    /// From now on connections go to the listener-wide queue, with those waiting here.
+    /// Engine thread.
+    func useSharedAcceptQueue() {
+        guard acceptsLocally else { return }
+        acceptsLocally = false
+        for connection in acceptPending[acceptPendingHead...] where !acceptQueue.trySend(connection) {
+            connection.closeNow(applicationError: closeApplicationError)
+        }
+        acceptPending.removeAll()
+        acceptPendingHead = 0
+        if let waiter = acceptWaiter {
+            acceptWaiter = nil
+            waiter.continuation.resume(returning: .ended)
         }
     }
 

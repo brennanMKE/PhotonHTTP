@@ -8,12 +8,6 @@
 # owner). Format as the allowlist: `path|Type.symbol  what is shared: who takes it, how often`.
 
 # --- Event loops and accept (macOS kqueue and Linux epoll)
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue (a per-loop Mutex since #0206): the ngtcp2 QUIC listener enqueues every QUIC connection onto its engine, and every runBlocking resume comes back through it. No longer the accept path (#0206 accepts on every loop; a new connection starts with a thread-local enqueue) nor proxied upstream wake-ups (outbound sockets opened on a loop stay on it).
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote: stored by every cross-thread enqueuer.
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  as LoopRunQueue.remote: exchanged by every cross-thread enqueuer, stored by the loop every round.
-Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic, now bumped only off the loops: per accepted connection of UnixSocketListener and of BSDSocketListener.connections (the server uses per-loop acceptors, #0206), and per connect from a non-loop thread (a connect on a loop uses that loop).
-Sources/HTTPServer/Server.swift|ListenerGeneration.state  one per generation: since #0206 admissions and closes use per-shard slot credit, and an accept loop takes this lock only when its shard is out of credit (a batch of up to 32 slots), so per connection only at maxConnections (each admission or reservation then draws and sweeps); plus restarts, retirement and statistics.
-Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  one per generation: stored only when an accept loop finds no free slot (at maxConnections, backpressure); loaded by every connection close on every thread.
 
 # --- Network.framework listeners (macOS TLS h1/h2, QUIC, transport: nw)
 Sources/NetworkTransport/TCPListener.swift|TCPListener.Core.state  one per listener: ~4 takes per connection (accept x2 on the listener queue, settled from the connection's own NW queue, handshake timer, the acceptor's next()).
@@ -25,11 +19,6 @@ Sources/NetworkTransport/TLSIdentity.swift|TLSIdentityStore.current  one per TLS
 Sources/NetworkTransport/OpenSSLIdentity.swift|TLSIdentityStore.current  one per TLS configuration: every TLS handshake (TLSSocketTransport.runHandshake) and every new QUIC connection (NGTCP2QUICEngine.currentTLSContext) reads it under the lock, from all loops and engines.
 
 # --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
-Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commands  one per engine, but with engineThreads > 1 every other engine of the listener takes it (performIfRunning) for each short-header datagram that SO_REUSEPORT delivered to the wrong engine: per packet of every connection whose client address changed (NAT rebinding, migration). Also cross-thread perform, stopListening and the drain. Fix: a per-source-engine SPSC hand-off ring, or route by connection ID in the kernel (reuseport eBPF), so no engine takes another's lock.
-Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commandsPending  as NGTCP2QUICEngine.commands: stored by every forwarding engine, read once per engine pass.
-# Not a separate key (BoundedAsyncQueue.state, allowlisted per stream): the ngtcp2 listener's
-# single acceptQueue is fed by all its engines, once per completed handshake (per connection),
-# and drained by the server's one acceptor. Per-engine queues need per-engine acceptors (#0206).
 
 # --- Timers off the event loops
 Sources/HTTPCore/LoopTimer.swift|TimerShard.mutex  min(cores, 64) shards picked by task hash, not by connection: every off-loop sleep (add, cancel, expiry) of HTTP/1, HTTP/2, HTTP/3 and sniff timeouts on macOS Network.framework TLS and QUIC takes a lock other connections share. Striping (rule 4) is not a fix.

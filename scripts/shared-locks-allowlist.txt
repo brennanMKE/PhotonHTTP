@@ -85,7 +85,13 @@ Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.state  per co
 # --- HTTPCore
 Sources/HTTPCore/BlockingPool.swift|BlockingPool.mutex  blocking-pool miss path: the approved exception of #0205 (cache misses, handler blocking{}); see the findings file for large-file reads.
 Sources/HTTPCore/BlockingPool.swift|BlockingPool.sharedRequest  startup-reload-shutdown: one-time configuration of the shared pool.
-Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log; see the findings file for the ngtcp2 QUIC listener's accept queue.
+Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log. The ngtcp2 QUIC listener's listener-wide accept queue is used only by a `connections` consumer; the server accepts on each engine instead (#0209).
+Sources/HTTPCore/HandoffRing.swift|HandoffProducer.nextSlot  startup-reload-shutdown: taken once per BlockingPool thread as the pool starts (#0209).
+Sources/HTTPCore/HandoffRing.swift|HandoffRing.drainingLock  per (producer, loop) pair: taken only after the consumer stopped for good (a QUIC engine ending), by that loop and its one producer (#0209).
+Sources/HTTPCore/HandoffRing.swift|HandoffRing.head  per (producer, loop) pair: single-producer, single-consumer ring cursor, written only by the consumer loop (#0209).
+Sources/HTTPCore/HandoffRing.swift|HandoffRing.tail  per (producer, loop) pair: single-producer, single-consumer ring cursor, written only by its one producer thread (#0209).
+Sources/HTTPCore/HandoffRing.swift|InboundRings.Slot.ring  per (producer, loop) pair: the ring's address, stored once by its producer on its first hand-off to that loop (#0209).
+Sources/HTTPCore/HandoffRing.swift|InboundRings.registered  per loop: bumped once per (producer, loop) pair when a ring is made; the loop loads it once per round (#0209).
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.flag  startup-reload-shutdown: written once by trigger(); per request a load of a line nobody writes.
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.single  per connection: server-wide signals use init(perShard:); single-list signals belong to one connection or stream.
 Sources/HTTPCore/LoopTimer.swift|TimerNode.state  per connection: one node per sleep; its task, its canceller and its wheel's owner.
@@ -97,19 +103,28 @@ Sources/HTTPServer/ProtocolRegistry.swift|PrefixedTransport.prefix  per connecti
 Sources/HTTPServer/Server.swift|GenerationInstall.outcome  startup-reload-shutdown: settled only when a restart installs a generation.
 Sources/HTTPServer/Server.swift|ListenerGeneration.admitting  startup-reload-shutdown: stored once when the server drains; admissions only load it (#0206).
 Sources/HTTPServer/Server.swift|ListenerGeneration.retiring  startup-reload-shutdown: stored once at retire; closes only load it.
+Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  OWNER SIGN-OFF (#0209): at maxConnections only. Stored only when an accept loop under backpressure finds no free slot anywhere; every close loads it (a read of a line nobody writes while under the limit, like ShutdownSignal.flag). Normal operation never writes it per request.
+Sources/HTTPServer/Server.swift|ListenerGeneration.state  OWNER SIGN-OFF (#0209): at maxConnections only. Per-shard slot credit (#0206) admits and closes without it; an accept loop takes it when its shard is out of credit (once per batch of up to 32 slots), so per connection only at the connection limit (each admission then draws and sweeps), plus restarts, retirement and statistics. At the limit connections are refused or waiting anyway.
 Sources/HTTPServer/Server.swift|Server.state  startup-reload-shutdown: lifecycle, restart, retirement and statistics; accept and serve use generation.spec.
 Sources/HTTPServer/ServerListener.swift|ServerListener.Storage.made  startup-reload-shutdown: resolved only at bind and rebind.
 
 # --- NetworkTransport
 Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.pendingReleases  per loop: taken only when a socket is closed on a thread other than its loop; connections and, since #0206, outbound sockets opened on a loop are closed on their own loop (thread-local list).
 Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.releasesPending  as BSDEventLoop.pendingReleases.
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.closed  per loop: stored once when a QUIC engine ends (socket loops never do); producers only load it (#0209).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  per loop: only threads without a hand-off ring slot (global executor pool, Network.framework queues, signals: server start, shutdown, cancellation from outside a loop), a full ring (512 jobs from one producer), and a QUIC engine's close. Loops, engines and BlockingPool threads hand off on rings of their own (#0209); new connections start on their loop (#0206, #0209).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote.
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  per loop: the loop's own flag, stored by it twice per round; a producer reads it after its hand-off and only the one that finds the loop asleep writes it (the wake-up). O(loops), never a lock (#0209).
 Sources/NetworkTransport/BSDEventLoop.swift|KQueueTarget.epollRegistered  per connection: one flag per socket, set at first arm, cleared at unregister.
 Sources/NetworkTransport/BSDEventLoop.swift|WorkerIndices.borrowed  startup-reload-shutdown: taken only when a QUIC engine starts and ends.
 Sources/NetworkTransport/BSDSocketCore.swift|SocketCore.state  per connection: one per socket; its tasks and its owning loop's eventFired. On macOS a listener's per-loop acceptor core is also taken by the previous loop when it passes the accept turn (armRead, once per accepted connection, one neighbouring loop; #0206).
 Sources/NetworkTransport/BSDSocketListener.swift|BSDSocketListener.state  startup-reload-shutdown: one per listener; start, close, restart, statistics, and per accept only for a single `connections` consumer. The server's per-loop acceptors (#0206) take it only once the listener closed (pending connections).
 Sources/NetworkTransport/BSDSocketListener.swift|BSDLoopAcceptor.accepted  per loop: written only by its loop's accept task; read by statistics.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICConnection.swift|NGTCP2QUICConnection.shared  per connection: its own engine callbacks and its task.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commands  per engine: cross-thread perform only: stopListening and close, a restart detaching the acceptors, a cancelled accept wait, switching to the listener-wide queue, and calls from tasks not on the engine (only an engine without a worker index has those). Forwarded datagrams use per-pair rings and new connections are taken on the engine (#0209).
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commandsPending  as NGTCP2QUICEngine.commands.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.started  startup-reload-shutdown: stored at start, read in deinit.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.accepting  startup-reload-shutdown: making the acceptors, a restart's hand-over and the first `connections` read (#0209).
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.engines  startup-reload-shutdown: the listener's shard list (#0186), written at start; read by port, once per accept loop (connections) and close. The engines never take it.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.state  per stream: the stream's task and its engine.
@@ -120,7 +135,8 @@ Sources/NetworkTransport/TCPListener.swift|TCPListener.SettleBox.storage  per co
 Sources/NetworkTransport/TCPTransport.swift|TCPTransport.Core.state  per connection: its NW callbacks on its own queue and its tasks.
 Sources/NetworkTransport/TLSSocketTransport.swift|TLSSocketTransport.state  per connection: one per TLS connection, only its tasks.
 Sources/NetworkTransport/TLSUnavailable.swift|TLSIdentityStore.current  off request path: builds without TLS; no handshake ever reads it.
-Sources/NetworkTransport/UnixSocketListener.swift|UnixSocketListener.state  per loop: one per listener, taken per accept only by its single accept loop, plus listen, close and statistics.
+Sources/NetworkTransport/UnixSocketListener.swift|UnixSocketListener.state  startup-reload-shutdown: listen, close, making the acceptors and statistics; per accept only for a single `connections` consumer. The server's per-loop acceptors never take it (#0209).
+Sources/NetworkTransport/UnixSocketListener.swift|UnixLoopAcceptor.accepted  per loop: written only by its loop's accept task; read by statistics (#0209).
 
 # --- Photon (executable: lifecycle and control)
 Sources/Photon/ACMEService.swift|ACMEService.Shared.generation  startup-reload-shutdown: set at make/commit on reload, read by ACME loops and status.

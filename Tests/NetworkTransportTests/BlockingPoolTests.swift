@@ -307,4 +307,41 @@ import Testing
             }
         }
     }
+
+    /// #0209: blocking work resumed from every pool thread back onto many loops at once (each
+    /// pool thread hands its completions to each loop on a ring of its own): every call comes
+    /// back, on its own loop.
+    @Test(.timeLimit(.minutes(1)))
+    func manyLoopsResumeFromEveryPoolThread() async throws {
+        let listener = try BSDSocketListener(configuration: .init(host: "127.0.0.1", port: 0))
+        let port = try await listener.start()
+        var iterator = listener.connections.makeAsyncIterator()
+        var pairs: [(BSDSocketTransport, BSDSocketTransport)] = []
+        for _ in 0..<8 {
+            let client = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            pairs.append((client, try #require(try await iterator.next())))
+        }
+        let rounds = 300
+        let results = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for (_, server) in pairs {
+                let executor = try #require(server.preferredTaskExecutor)
+                for _ in 0..<4 {
+                    group.addTask(executorPreference: executor) {
+                        guard let worker = WorkerThread.current else { return false }
+                        for _ in 0..<rounds {
+                            guard await runBlocking({ Self.onPool() }), WorkerThread.current == worker else { return false }
+                        }
+                        return true
+                    }
+                }
+            }
+            return try await group.reduce(into: [Bool]()) { $0.append($1) }
+        }
+        #expect(results.count == 32 && results.allSatisfy { $0 })
+        for (client, server) in pairs {
+            await server.close(.normal)
+            await client.close(.normal)
+        }
+        await listener.close()
+    }
 }

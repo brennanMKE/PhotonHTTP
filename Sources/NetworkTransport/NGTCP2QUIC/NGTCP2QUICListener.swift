@@ -16,9 +16,15 @@ import Synchronization
 ///
 /// ``QUICConfiguration/engineThreads`` ``NGTCP2QUICEngine`` threads each own a UDP socket on the port
 /// and the connections they accepted (one by default; #0186). A connection is handed
-/// over once its handshake completes; at most ``Configuration/pendingConnectionLimit`` wait
-/// for ``connections`` to take them, and one beyond that is closed with
+/// over once its handshake completes; at most ``Configuration/pendingConnectionLimit`` per
+/// engine wait to be taken, and one beyond that is closed with
 /// ``Configuration/closeApplicationError``.
+///
+/// A server takes connections through ``loopAcceptors()`` (#0209): one acceptor per engine,
+/// whose task runs on the engine, so a connection is handed over and its task tree started on
+/// the thread that owns it, with nothing shared between engines. ``connections`` (one consumer
+/// for every engine, through one queue) is the fallback for other consumers; once it is read,
+/// the engines hand connections to it instead.
 ///
 /// The TLS identity is taken from the store when each connection starts, so replacing it (a
 /// reload) changes the certificate for new connections.
@@ -54,6 +60,14 @@ public final class NGTCP2QUICListener: Sendable {
     let engines = Mutex<[NGTCP2QUICEngine]>([])
     let acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>
     let closed = Mutex(false)
+    /// Loop acceptors' generation and whether ``connections`` was read. Taken when the server
+    /// starts accepting, at a restart's hand-over and by ``connections``, never per connection.
+    let accepting = Mutex(AcceptingState())
+
+    struct AcceptingState {
+        var epoch: UInt64 = 0
+        var shared = false
+    }
 
     public convenience init(configuration: Configuration = Configuration(), identity: TLSIdentity) throws {
         try self.init(configuration: configuration, identityStore: TLSIdentityStore(identity))
@@ -91,7 +105,7 @@ public final class NGTCP2QUICListener: Sendable {
                                            port: made.first?.port ?? configuration.port, identityStore: identityStore,
                                            acceptQueue: acceptQueue, pendingConnectionLimit: configuration.pendingConnectionLimit,
                                            closeApplicationError: configuration.closeApplicationError,
-                                           shard: UInt8(shard), reusePort: count > 1))
+                                           shard: UInt8(shard), engineCount: count, reusePort: count > 1))
             }
         } catch TransportError.failed(code: -1) {
             for engine in made { engine.closeUnstarted() }
@@ -109,7 +123,50 @@ public final class NGTCP2QUICListener: Sendable {
     /// The bound port (0 until started).
     public var port: UInt16 { engines.withLock { $0.first?.port ?? 0 } }
 
-    public var connections: Connections { Connections(queue: engines.withLock { $0.isEmpty ? nil : acceptQueue }) }
+    /// Every engine's connections, through one queue. One consumer at a time; do not use
+    /// ``loopAcceptors()`` as well.
+    public var connections: Connections {
+        let running = engines.withLock { $0 }
+        guard !running.isEmpty else { return Connections(queue: nil) }
+        let switching = accepting.withLock { state -> Bool in
+            defer { state.shared = true }
+            return !state.shared
+        }
+        if switching {
+            for engine in running { engine.perform { engine.useSharedAcceptQueue() } }
+        }
+        return Connections(queue: acceptQueue)
+    }
+
+    // MARK: Loop acceptors (#0209)
+
+    /// One acceptor per engine, of a new generation: each runs on its engine and takes the
+    /// connections that engine accepted. Throws ``TransportError/closed`` before ``start()``,
+    /// after ``close()`` or once ``connections`` was read. (An engine without a worker index
+    /// still works: its acceptor and connections reach it through ``NGTCP2QUICEngine/perform(_:)``.)
+    public func loopAcceptors() throws -> [NGTCP2QUICLoopAcceptor] {
+        let running = engines.withLock { $0 }
+        guard !running.isEmpty, !closed.withLock({ $0 }) else { throw TransportError.closed }
+        let epoch = try accepting.withLock { state throws(TransportError) -> UInt64 in
+            if state.shared { throw .closed }
+            return state.epoch
+        }
+        return running.map { NGTCP2QUICLoopAcceptor(engine: $0, epoch: epoch) }
+    }
+
+    /// Whether ``connections`` was read (tests: the server used the acceptors instead).
+    package var connectionsWereRead: Bool { accepting.withLock { $0.shared } }
+
+    /// Ends the current acceptors (their waits return false and they take nothing more)
+    /// without closing the listener: a restart hands the listener to the next generation,
+    /// whose ``loopAcceptors()`` continue with the connections that follow.
+    public func detachLoopAcceptors() {
+        let epoch = accepting.withLock { state -> UInt64 in
+            state.epoch += 1
+            return state.epoch
+        }
+        for engine in engines.withLock({ $0 }) { engine.perform { engine.detachAcceptors(before: epoch) } }
+    }
 
     public struct Connections: AsyncSequence, Sendable {
         public typealias Element = NGTCP2QUICConnection
@@ -147,6 +204,31 @@ public final class NGTCP2QUICListener: Sendable {
 public struct QUICUnavailableError: Error, CustomStringConvertible, Sendable {
     public var description: String {
         "HTTP/3 on Linux needs OpenSSL 3.5 or later (this build links an older one); build with scripts/linux/build-ubuntu.sh, or remove \"http3\""
+    }
+}
+
+extension NGTCP2QUICListener: LoopAcceptingMultiplexedListener {}
+
+/// One engine's share of an ``NGTCP2QUICListener`` (#0209): its task runs on the engine and
+/// takes the connections that engine accepted, handed over on the engine's own thread.
+public struct NGTCP2QUICLoopAcceptor: LoopAcceptor {
+    public typealias Transport = NGTCP2QUICConnection
+
+    let engine: NGTCP2QUICEngine
+    let epoch: UInt64
+
+    public var executor: any TaskExecutor { engine }
+
+    public func accept() async throws -> NGTCP2QUICConnection? {
+        await engine.takeAccepted(epoch: epoch)
+    }
+
+    public func waitForConnection() async throws -> Bool {
+        switch await engine.waitForAccepted(epoch: epoch) {
+        case .ready: return true
+        case .ended: return false
+        case .cancelled: throw CancellationError()
+        }
     }
 }
 

@@ -21,7 +21,8 @@ public protocol LoopAcceptingListener: TransportListener {
 /// must take a connection slot first (accept backpressure) can take it after the wait and
 /// before the accept.
 public protocol LoopAcceptor: Sendable {
-    associatedtype Transport: ByteStreamTransport
+    /// A byte-stream transport, or a multiplexed connection (``LoopAcceptingMultiplexedListener``).
+    associatedtype Transport: Sendable
 
     /// The event loop this acceptor belongs to: its accept task and its connections run there.
     var executor: any TaskExecutor { get }
@@ -33,4 +34,24 @@ public protocol LoopAcceptor: Sendable {
     /// Waits until ``accept()`` may have a connection (true), or the listener closed and has
     /// nothing left to hand out (false). Throws `CancellationError` when cancelled.
     func waitForConnection() async throws -> Bool
+}
+
+/// A multiplexed listener (QUIC) that accepts on every engine thread, so a connection's task
+/// tree starts on the thread that owns it with no hand-off to another thread (#0209,
+/// docs/PRIORITY.md rule 2). `NetworkTransport.NGTCP2QUICListener` conforms.
+///
+/// The server asks for the acceptors after ``MultiplexedTransportListener/listen()`` and runs
+/// one accept task per acceptor on its ``LoopAcceptor/executor``, as for a
+/// ``LoopAcceptingListener``. Each call returns acceptors of a new generation:
+/// ``detachLoopAcceptors()`` ends the current ones without closing the listener, which is how a
+/// graceful restart hands the listener to the next generation of acceptors.
+public protocol LoopAcceptingMultiplexedListener: MultiplexedTransportListener {
+    associatedtype Acceptor: LoopAcceptor where Acceptor.Transport == Connection
+
+    /// One acceptor per engine. Throws when the listener cannot accept this way (the caller
+    /// then reads ``MultiplexedTransportListener/connections``).
+    func loopAcceptors() throws -> [Acceptor]
+
+    /// Ends the acceptors made so far: their waits return false and they take nothing more.
+    func detachLoopAcceptors()
 }

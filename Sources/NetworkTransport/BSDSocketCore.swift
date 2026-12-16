@@ -76,11 +76,19 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
     /// undefined afterwards) or only ends the wait (the listener).
     let closesOnCancel: Bool
 
-    init(fd: Int32, loop: BSDEventLoop, closesOnCancel: Bool) {
+    /// Linux: registered with `EPOLLEXCLUSIVE`, so a readiness change wakes one of the event
+    /// loops that wait on this socket rather than all of them (a listening socket shared by
+    /// every loop's acceptor, #0209). Reads only; ignored on Apple platforms.
+    private let exclusiveWakeUp: Bool
+
+    init(fd: Int32, loop: BSDEventLoop, closesOnCancel: Bool, exclusiveWakeUp: Bool = false) {
         state = Mutex(State(fd: fd))
         self.loop = loop
         self.closesOnCancel = closesOnCancel
+        self.exclusiveWakeUp = exclusiveWakeUp
     }
+
+    override var wakesExclusively: Bool { exclusiveWakeUp }
 
     // MARK: Descriptor
 

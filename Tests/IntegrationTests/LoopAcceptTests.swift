@@ -132,4 +132,44 @@ import Testing
             try await group.waitForAll()
         }
     }
+
+    /// #0209: a server over a ``UnixSocketListener`` accepts on every event loop too (duplicate
+    /// descriptors taking turns on Apple platforms, `EPOLLEXCLUSIVE` on Linux), and each
+    /// connection's task runs on the loop that accepted it.
+    @Test(.timeLimit(.minutes(1)))
+    func unixSocketConnectionsRunOnTheLoopThatAcceptedThem() async throws {
+        var template = Array((NSTemporaryDirectory() + "pla.XXXXXX").utf8CString)
+        let folder = String(cString: try #require(mkdtemp(&template)))
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/w.sock"
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let listener = try UnixSocketListener(path: path)
+        let server = Server(listeners: [ServerListener.byteStream(listener, name: "unix")],
+                            protocols: [WorkerProtocol()], handler: NoContentHandler())
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            _ = try await server.waitUntilRunning()
+            var workers = Set<Int>()
+            let count = 4 * cores
+            for _ in 0..<count {
+                let client = try await BSDSocketTransport.connect(unixPath: path)
+                var buffer = ByteBuffer(capacity: 64)
+                try await client.send(ByteBuffer(bytes: [0x21]), endOfStream: false)
+                while try await client.receive(into: &buffer, maxLength: 64) > 0 {}
+                await client.close(.normal)
+                let answer = buffer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }
+                let parts = answer.split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Int($0) }
+                #expect(parts.count == 2 && parts[0] >= 0 && parts[0] == parts[1], "answer: \(answer)")
+                if let worker = parts.first { workers.insert(worker) }
+            }
+            #expect(workers.allSatisfy { $0 < cores })
+            #expect(server.acceptedConnectionCount == count)
+            let acceptors = try listener.loopAcceptors()
+            #expect(acceptors.count == min(cores, WorkerThread.capacity))
+            #expect(acceptors.reduce(0) { $0 + $1.acceptedConnectionCount } == count)
+            #expect(listener.acceptedConnectionCount == count)
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
 }
