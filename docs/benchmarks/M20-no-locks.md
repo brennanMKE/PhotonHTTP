@@ -101,3 +101,42 @@ at c=64 lost 25% req/s against `main`. #0212 makes the default one engine per co
 The "#0212 default" rows are a separate interleaved run against `main`, with no
 `engineThreads` set and load 2.1–2.9. They show 48–107% more req/s than `main` at 40–55%
 less CPU per request. In the same run, h1 measured +4% to +18% req/s.
+
+## Mac HTTP/3 on all cores (#0213–#0216, #0214; exp at ce3403e)
+
+Network.framework's QUIC runs on about one core: 103% CPU at 9k req/s, even though every
+connection has its own dispatch queue. Photon's ngtcp2 engine now runs on macOS too, built
+with `--traits default,NGTCP2` and using Homebrew openssl@3.
+
+macOS's `SO_REUSEPORT` does not spread UDP datagrams across sockets, so the engines share
+the port another way (#0214):
+
+- Shard 0 owns the unconnected socket and passes a new client's first Initial to an engine.
+- That engine opens a UDP socket on the same port, connected to that client, and the kernel
+  delivers the client's datagrams straight to it.
+
+#0213, #0215 and #0216 cut the per-request work: one `sendmsg` per response, 2 tasks per
+request, and specialized queues. Together they took about 40% off CPU per request.
+
+Setup: 2 interleaved rounds, `CONTENTION=1 PROTO=h3`, oha with HTTP/3, load1 3.4–10.2.
+Each cell is req/s, then server µs of CPU per request:
+
+| | close c=16 | close c=64 | p1 c=16 | p1 c=64 |
+|---|---|---|---|---|
+| Network.framework | 9.2k, 201 | 9.1k, 201 | 9.2k, 202 | 9.1k, 200 |
+| ngtcp2, 1 engine | 58.6k, 17 | 62.2k, 16 | 58.7k, 17 | 62.5k, 16 |
+| ngtcp2, 2 engines | 96k, 20 | 107k, 18 | 90k, 22 | 107k, 18 |
+| ngtcp2, 4 engines | 111k, 30 | 150k, 24 | 110k, 31 | 150k, 24 |
+| ngtcp2, 8 engines | 110k, 35 | 141k, 36 | 107k, 41 | 140k, 35 |
+| ngtcp2, 12 engines (default) | 105k, 48 | 130k, 40 | 104k, 47 | 131k, 40 |
+| nginx, 1 worker | 45.5k, 22 | 46.4k, 22 | 44.8k, 22 | 45.9k, 22 |
+
+How to read it:
+
+- **Every row is steady-state.** oha reuses HTTP/3 connections even with
+  `--disable-keepalive`, so these are requests on open connections, not handshakes.
+- **Past 4 engines oha is the limit,** at about 5 cores.
+- **Against nginx:** one engine beats nginx's single worker by 1.3× at lower CPU per
+  request, and 4 engines reach 3.3× its req/s.
+- **CPU per request rises with engine count.** #0217 packs connections onto busy engines,
+  as #0211 did for the kqueue loops.
