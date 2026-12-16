@@ -18,6 +18,14 @@ public struct TLSIdentity: @unchecked Sendable {
     let networkIdentity: sec_identity_t
     /// The leaf certificate in DER form.
     public let certificateDER: [UInt8]
+    /// The PKCS#12 bytes and password this identity was imported from, for the ngtcp2 QUIC
+    /// listener, which loads them into OpenSSL (#0186). Nil for identities built in memory.
+    var pkcs12Source: PKCS12Source?
+
+    struct PKCS12Source: Sendable {
+        let bytes: [UInt8]
+        let password: String
+    }
 
     /// Imports the first identity in a PKCS#12 bundle and checks that TLS can use it: a
     /// private key comes with the certificate, and the key is RSA or EC (#0141).
@@ -49,6 +57,7 @@ public struct TLSIdentity: @unchecked Sendable {
             }
         }
         try self.init(secIdentity: identity, intermediates: intermediates)
+        pkcs12Source = PKCS12Source(bytes: bytes, password: password)
     }
 
     private static func isSelfIssued(_ certificate: SecCertificate) -> Bool {

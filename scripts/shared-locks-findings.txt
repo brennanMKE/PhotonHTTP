@@ -10,7 +10,7 @@
 # --- Event loops and accept (macOS kqueue and Linux epoll)
 Sources/HTTPCore/SharedMutex.swift|SharedMutex.mutex  per-loop run queue lock (only user LoopRunQueue.remote), taken cross-thread per accepted connection; #0206 deletes it.
 Sources/HTTPCore/SharedMutex.swift|SharedMutex.withLock()  as SharedMutex.mutex (#0206).
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue: the acceptor enqueues every new connection's first job onto its loop (Server.swift addTask executorPreference), the Linux QUIC listener every QUIC connection onto its engine, the proxy every upstream readiness wake (upstream socket on another round-robin loop), and every runBlocking resume. Per connection under churn (#0206 per-loop accept removes the accept hand-off).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue: the acceptor enqueues every new connection's first job onto its loop (Server.swift addTask executorPreference), the ngtcp2 QUIC listener every QUIC connection onto its engine, the proxy every upstream readiness wake (upstream socket on another round-robin loop), and every runBlocking resume. Per connection under churn (#0206 per-loop accept removes the accept hand-off).
 Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote: stored by every cross-thread enqueuer.
 Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  as LoopRunQueue.remote: exchanged by every cross-thread enqueuer, stored by the loop every round.
 Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic bumped per accepted connection (BSDSocketListener, UnixSocketListener) and per outbound/upstream connect (BSDSocketTransport) from every loop (#0206 for accept; upstream connects should use the caller's loop).
@@ -26,7 +26,14 @@ Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed NW lis
 Sources/NetworkTransport/TLSIdentity.swift|TLSIdentityStore.current  one per TLS configuration, shared by the TCP and QUIC listeners: the challenge block reads it under the lock on every TLS and QUIC handshake (per connection).
 
 # --- TLS and QUIC on Linux
-Sources/NetworkTransport/OpenSSLIdentity.swift|TLSIdentityStore.current  one per TLS configuration: every TLS handshake (TLSSocketTransport.runHandshake) and every new QUIC connection (LinuxQUICEngine.currentTLSContext) reads it under the lock, from all loops and engines.
+Sources/NetworkTransport/OpenSSLIdentity.swift|TLSIdentityStore.current  one per TLS configuration: every TLS handshake (TLSSocketTransport.runHandshake) and every new QUIC connection (NGTCP2QUICEngine.currentTLSContext) reads it under the lock, from all loops and engines.
+
+# --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commands  one per engine, but with engineThreads > 1 every other engine of the listener takes it (performIfRunning) for each short-header datagram that SO_REUSEPORT delivered to the wrong engine: per packet of every connection whose client address changed (NAT rebinding, migration). Also cross-thread perform, stopListening and the drain. Fix: a per-source-engine SPSC hand-off ring, or route by connection ID in the kernel (reuseport eBPF), so no engine takes another's lock.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commandsPending  as NGTCP2QUICEngine.commands: stored by every forwarding engine, read once per engine pass.
+# Not a separate key (BoundedAsyncQueue.state, allowlisted per stream): the ngtcp2 listener's
+# single acceptQueue is fed by all its engines, once per completed handshake (per connection),
+# and drained by the server's one acceptor. Per-engine queues need per-engine acceptors (#0206).
 
 # --- Timers off the event loops
 Sources/HTTPCore/LoopTimer.swift|TimerShard.mutex  min(cores, 64) shards picked by task hash, not by connection: every off-loop sleep (add, cancel, expiry) of HTTP/1, HTTP/2, HTTP/3 and sniff timeouts on macOS Network.framework TLS and QUIC takes a lock other connections share. Striping (rule 4) is not a fix.

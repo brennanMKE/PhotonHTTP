@@ -65,14 +65,17 @@ libraries.append(Library("ACME", dependencies: ["HTTPCore", "NetworkTransport", 
 let acmeDependency: [Target.Dependency] = [.target(name: "ACME")]
 
 func dependencies(_ names: [String]) -> [Target.Dependency] {
-    names.map { name -> Target.Dependency in
+    names.flatMap { name -> [Target.Dependency] in
         // System-library shims that only exist off Apple platforms (M19, #0154).
         // TLS on Linux over the system OpenSSL (#0159); the trait lets static (musl) builds,
         // which have no libssl, leave it out.
-        // QUIC for HTTP/3 on Linux: vendored ngtcp2 over OpenSSL 3.5 (#0162), same condition.
-        if name == "COpenSSL" || name == "CNGTCP2" { return .target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"])) }
-        if linuxOnlyTargets.contains(name) { return .target(name: name, condition: .when(platforms: [.linux])) }
-        return .target(name: name)
+        // QUIC for HTTP/3: vendored ngtcp2 (#0162), always linked but compiled empty unless the
+        // HTTP3 trait (Linux, over OpenSSL 3.5) or the NGTCP2 trait (macOS, over Homebrew's
+        // OpenSSL, next to Network.framework; #0186) turns it on (see CNGTCP2's cSettings). Its
+        // Swift side is gated on the same traits.
+        if name == "COpenSSL" { return [.target(name: name, condition: .when(platforms: [.linux], traits: ["OpenSSL"]))] }
+        if linuxOnlyTargets.contains(name) { return [.target(name: name, condition: .when(platforms: [.linux]))] }
+        return [.target(name: name)]
     }
 }
 
@@ -107,16 +110,23 @@ targets += [
     // OpenSSL 3 on Linux (#0159): apt libssl-dev. Not a package dependency.
     .systemLibrary(name: "COpenSSL", path: "Sources/COpenSSL", pkgConfig: "openssl",
                    providers: [.apt(["libssl-dev"])]),
+    // OpenSSL 3.5+ on macOS for ngtcp2, only with the NGTCP2 trait (#0186): Homebrew openssl@3.
+    .systemLibrary(name: "COpenSSLDarwin", path: "Sources/COpenSSLDarwin", pkgConfig: "openssl",
+                   providers: [.brew(["openssl@3"])]),
     // ngtcp2 (MIT), vendored unchanged by scripts/linux/vendor-ngtcp2.sh; its wrappers compile
     // it only on Linux with OpenSSL 3.5 headers (#0162). Not a package dependency.
     .target(
         name: "CNGTCP2",
-        dependencies: [.target(name: "COpenSSL", condition: .when(platforms: [.linux], traits: ["OpenSSL"]))],
+        // A dependency takes one condition, so macOS has its own OpenSSL target (#0186).
+        dependencies: [.target(name: "COpenSSL", condition: .when(platforms: [.linux], traits: ["OpenSSL"])),
+                       .target(name: "COpenSSLDarwin", condition: .when(platforms: [.macOS], traits: ["NGTCP2"]))],
         path: "Sources/CNGTCP2",
         exclude: ["vendor", "LICENSE", "VERSION"],
         sources: ["wrappers"],
         publicHeadersPath: "include",
-        cSettings: [.headerSearchPath("vendor/lib"), .headerSearchPath("vendor/crypto"), .headerSearchPath("wrappers")]),
+        cSettings: [.headerSearchPath("vendor/lib"), .headerSearchPath("vendor/crypto"), .headerSearchPath("wrappers"),
+                    .define("PHOTON_NGTCP2_LINUX", .when(platforms: [.linux], traits: ["HTTP3"])),
+                    .define("PHOTON_NGTCP2_DARWIN", .when(platforms: [.macOS], traits: ["NGTCP2"]))]),
     .executableTarget(
         name: "Photon",
         dependencies: ["ConfigFile", "HTTPCore", "HTTP1", "HTTPServer", "NetworkTransport"] + acmeDependency + [
@@ -150,8 +160,10 @@ let package = Package(
     products: products,
     traits: [
         .trait(name: "HTTP2", description: "Include HTTP/2 (HPACK, HTTP2) in the server executable."),
-        .trait(name: "HTTP3", description: "Include HTTP/3 (QPACK, HTTP3) in the server executable."),
+        .trait(name: "HTTP3", description: "Include HTTP/3 (QPACK, HTTP3) in the server executable, and on Linux the vendored ngtcp2 QUIC transport. Disable for HTTP/1.1 and HTTP/2 only: --disable-default-traits --traits HTTP2,OpenSSL."),
         .trait(name: "OpenSSL", description: "TLS on Linux over the system OpenSSL (libssl-dev); off for static musl builds."),
+        .trait(name: "NGTCP2", description: "macOS: also offer HTTP/3 on ngtcp2 over OpenSSL 3.5 (Homebrew openssl@3), chosen with \"http3\": {\"engine\": \"ngtcp2\"} (#0186). Off by default; enables HTTP3.",
+               enabledTraits: ["HTTP3"]),
         .default(enabledTraits: ["HTTP2", "HTTP3", "OpenSSL"]),
     ],
     dependencies: [],

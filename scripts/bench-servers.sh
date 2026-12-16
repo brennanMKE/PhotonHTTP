@@ -17,6 +17,8 @@
 #            (oha -p), so c=16 with p8 keeps 128 requests in flight on 16 connections.
 #   IDENTITY folder with cert.pem, key.pem and server.p12 (scripts/make-test-identity.sh), for h3
 #   VAPOR5H3 Vapor 5 built with the UnstableHTTP3 trait (Benchmarks/vapor5-h3), for h3
+#   PHOTON_HTTP3  Photon's "http3" value for h3 (default true), e.g. '{"engine": "ngtcp2"}' on
+#            macOS (a build with the NGTCP2 trait) or '{"engineThreads": 4}' on Linux (#0186)
 #   CONTENTION=1  the milestone contention gate (docs/PERFORMANCE.md, #0195): CASES become
 #            keep-alive and Connection: close at c=16 and c=64 (small file). For h2c and h3
 #            keep-alive is p1 (one stream per connection) and close opens a connection per
@@ -123,8 +125,8 @@ start_photon() {
   case $PROTO in
     h1) printf '{"root": "%s", "host": "127.0.0.1", "port": %s}\n' "$ROOT" "$p" ;;
     h2c) printf '{"root": "%s", "host": "127.0.0.1", "port": %s, "http2": {"cleartext": true}}\n' "$ROOT" "$p" ;;
-    h3) printf '{"root": "%s", "host": "127.0.0.1", "port": %s, "tls": {"identity": "%s", "passwordEnv": "SWS_P12_PASSWORD", "port": %s}, "http3": true}\n' \
-          "$ROOT" "$(free_port)" "$IDENTITY/server.p12" "$p" ;;
+    h3) printf '{"root": "%s", "host": "127.0.0.1", "port": %s, "tls": {"identity": "%s", "passwordEnv": "SWS_P12_PASSWORD", "port": %s}, "http3": %s}\n' \
+          "$ROOT" "$(free_port)" "$IDENTITY/server.p12" "$p" "${PHOTON_HTTP3:-true}" ;;
   esac > "$d/config.json"
   (cd "$d" && exec "$PHOTON" --config config.json) > "$WORK/logs/photon.log" 2>&1 &
   PIDS+=($!); PID_photon=$!

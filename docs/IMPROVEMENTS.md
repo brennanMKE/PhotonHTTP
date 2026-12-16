@@ -17,7 +17,7 @@ items go to `issues/` as they are picked up.
   not configured is not in the request path. Shipped components: StaticFiles, Compression,
   AccessLog, Auth, VirtualHosts, Router, Proxy, WebSockets.
 - QUIC: Network.framework on macOS (`QUICListener`, `QUICConnection`); vendored ngtcp2 (MIT)
-  over OpenSSL 3.5 on Linux (`Sources/NetworkTransport/LinuxQUIC`, `Sources/CNGTCP2`).
+  over OpenSSL 3.5 on Linux (`Sources/NetworkTransport/NGTCP2QUIC`, `Sources/CNGTCP2`).
   Neither uses more than one core per listener: on Linux one engine thread owns all ngtcp2
   work for a listener (`docs/benchmarks/M19-linux-h3.md`); on macOS Network.framework's QUIC
   has been observed to run on a single core.
@@ -153,14 +153,14 @@ Permissively licensed QUIC implementations:
 
 | Library | License | Language | Notes |
 |---|---|---|---|
-| ngtcp2 | MIT | C | Already vendored and wrapped (`LinuxQUIC`); pluggable TLS backends |
+| ngtcp2 | MIT | C | Already vendored and wrapped (`NGTCP2QUIC`, formerly `LinuxQUIC`); pluggable TLS backends |
 | msquic | MIT | C | Designed for many cores; large, with its own threading model |
 | lsquic | MIT | C | BoringSSL; used by LiteSpeed |
 | picoquic | MIT | C | Research-oriented, picotls |
 | quiche | BSD-2-Clause | Rust | Cloudflare; embedding Rust adds a toolchain |
 | quinn | MIT / Apache-2.0 | Rust | Same Rust caveat |
 
-Recommendation: start PhotonQUIC from the existing `LinuxQUIC` and `CNGTCP2` code, and change
+Recommendation: start PhotonQUIC from the existing `NGTCP2QUIC` and `CNGTCP2` code, and change
 the engine model rather than the library:
 
 - **Shards.** N engines, one per core, each single-threaded and owning its connections on its
@@ -202,7 +202,7 @@ Only msquic spreads work across cores by itself. The others leave it to the appl
 
 We keep ngtcp2 and shard it ourselves (3.2). A QUIC connection is serial anyway, and one engine
 per core with connection-ID routing is the model msquic uses inside. Sharding ngtcp2 keeps the
-working `LinuxQUIC` code and its tests, and the threading stays ours: task trees and `Mutex`,
+working `NGTCP2QUIC` code and its tests, and the threading stays ours: task trees and `Mutex`,
 not callbacks from a library's threads. msquic is the fallback if a sharded ngtcp2 falls well
 short, and a yardstick: its own benchmark tools on the same hardware show what is possible.
 It owns its threads, sockets and event loops, builds with CMake rather than SwiftPM, and still
@@ -215,7 +215,7 @@ WebSockets stay on Network.framework.
 
 - **Why it plugs in.** HTTP/3 only sees `MultiplexedTransportListener` and
   `MultiplexedTransport` (`Sources/HTTPCore`). The Network.framework `QUICListener` and the
-  ngtcp2 one in `Sources/NetworkTransport/LinuxQUIC` both conform to them. QPACK, `HTTP3`,
+  ngtcp2 one in `Sources/NetworkTransport/NGTCP2QUIC` both conform to them. QPACK, `HTTP3`,
   Alt-Svc and `HTTPServer` don't change.
 - **Two listeners side by side.** Both are called `QUICListener` today, and a compile check
   (`canImport(CNGTCP2) && !canImport(Network) && OpenSSL`) picks one per platform. Rename the
