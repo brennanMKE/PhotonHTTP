@@ -172,4 +172,53 @@ import Testing
             try await group.waitForAll()
         }
     }
+
+    /// A restartable Unix-socket listener is handed to the next generation by detaching its
+    /// per-loop acceptors (#0209): no relay task, the socket stays open, and connections after
+    /// the restart reach the new generation on the loops that accepted them.
+    @Test(.timeLimit(.minutes(1)))
+    func unixSocketListenerIsHandedOverOnRestart() async throws {
+        var template = Array((NSTemporaryDirectory() + "plr.XXXXXX").utf8CString)
+        let folder = String(cString: try #require(mkdtemp(&template)))
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/r.sock"
+        let address = TransportAddress(unixPath: path)
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let listener = try UnixSocketListener(path: path)
+        let made = Mutex(0)
+        let server = Server(configuration: ServerConfiguration(drainTimeout: .seconds(2)),
+                            listeners: [ServerListener.byteStream(listener, name: "unix").restartable(address: address, identity: "u")],
+                            protocols: [WorkerProtocol()], handler: NoContentHandler())
+        func ask() async throws -> Bool {
+            let client = try await BSDSocketTransport.connect(unixPath: path)
+            var buffer = ByteBuffer(capacity: 64)
+            try await client.send(ByteBuffer(bytes: [0x21]), endOfStream: false)
+            while try await client.receive(into: &buffer, maxLength: 64) > 0 {}
+            await client.close(.normal)
+            let answer = buffer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }
+            let parts = answer.split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Int($0) }
+            return parts.count == 2 && parts[0] >= 0 && parts[0] == parts[1]
+        }
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            _ = try await server.waitUntilRunning()
+            let count = 2 * cores
+            for _ in 0..<count { #expect(try await ask()) }
+            for round in 0..<2 {
+                let next = ServerListener.byteStream(name: "unix") { _ -> UnixSocketListener in
+                    made.withLock { $0 += 1 }
+                    return try UnixSocketListener(path: path)
+                }.restartable(address: address, identity: "u")
+                let addresses = try await server.restart(listeners: [next], grace: .milliseconds(50))
+                #expect(addresses == [address], "round \(round)")
+                for _ in 0..<count { #expect(try await ask(), "round \(round)") }
+            }
+            #expect(made.withLock { $0 } == 0, "a handed-over listener is not made again")
+            #expect(!listener.isClosed)
+            #expect(listener.acceptedConnectionCount == 3 * count, "every connection taken by the per-loop acceptors")
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+        #expect(listener.isClosed)
+    }
 }

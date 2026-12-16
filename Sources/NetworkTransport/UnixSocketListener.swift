@@ -51,6 +51,10 @@ import Synchronization
 /// platforms the descriptors take turns, armed in one kqueue at a time (as #0206 does for TCP).
 /// On Linux each is registered with `EPOLLEXCLUSIVE`, so a new connection wakes one waiting
 /// loop, not all of them.
+///
+/// A graceful restart hands the listener to the next generation with
+/// ``detachLoopAcceptors()``: the running acceptors end without closing the socket, and the
+/// next ``loopAcceptors()`` call continues on the same descriptors (and the same accept turn).
 public final class UnixSocketListener: Sendable {
     /// The socket's path.
     public let path: String
@@ -67,6 +71,9 @@ public final class UnixSocketListener: Sendable {
         /// Set by ``loopAcceptors()``: the duplicate descriptors of loops 1...; loop 0 uses
         /// ``core``.
         var siblings: [SocketCore] = []
+        /// One per loop, kept across generations of acceptors.
+        var slots: [UnixAcceptSlot]?
+        /// The current generation's acceptors (until ``detachLoopAcceptors()``).
         var acceptors: [UnixLoopAcceptor]?
 
         /// Every socket core: ``core`` and its siblings.
@@ -93,7 +100,7 @@ public final class UnixSocketListener: Sendable {
     /// Connections taken since ``listen()`` (by ``connections`` and the loop acceptors).
     public var acceptedConnectionCount: Int {
         state.withLock { state in
-            state.accepted + (state.acceptors ?? []).reduce(0) { $0 + $1.acceptedConnectionCount }
+            state.accepted + (state.slots ?? []).reduce(0) { $0 + $1.accepted.load(ordering: .relaxed) }
         }
     }
 
@@ -172,18 +179,26 @@ public final class UnixSocketListener: Sendable {
         return BSDSocketTransport(core: core, info: info, acceptedAt: acceptedAt)
     }
 
-    var isClosed: Bool { state.withLock { $0.closed } }
+    /// Whether ``close()`` was called.
+    public var isClosed: Bool { state.withLock { $0.closed } }
 
     // MARK: Loop acceptors (#0209)
 
     /// One acceptor per event loop (see "Accepting on every loop"). The first call duplicates
-    /// the listening descriptor for the other loops; later calls return the same acceptors.
+    /// the listening descriptor for the other loops; later calls return the same acceptors
+    /// until ``detachLoopAcceptors()``, after which they return a new generation's.
     /// Throws ``TransportError/closed`` before ``listen()`` or after ``close()``. Do not use
     /// ``connections`` as well.
     public func loopAcceptors() throws -> [UnixLoopAcceptor] {
         let (acceptors, created) = try state.withLock { state throws(TransportError) -> ([UnixLoopAcceptor], Bool) in
             if let acceptors = state.acceptors { return (acceptors, false) }
-            guard let first = state.core, !state.closed, let fd = first.acquire() else { throw .closed }
+            guard let first = state.core, !state.closed else { throw .closed }
+            if let slots = state.slots {
+                let acceptors = slots.map { UnixLoopAcceptor(listener: self, slot: $0) }
+                state.acceptors = acceptors
+                return (acceptors, false)
+            }
+            guard let fd = first.acquire() else { throw .closed }
             defer { first.release() }
             let loops = BSDEventLoop.all
             var cores = [first]
@@ -199,21 +214,37 @@ public final class UnixSocketListener: Sendable {
                 #endif
                 cores.append(SocketCore(fd: copy, loop: loops[index], closesOnCancel: false, exclusiveWakeUp: true))
             }
-            let acceptors = cores.indices.map { index in
-                UnixLoopAcceptor(listener: self, core: cores[index], next: cores[(index + 1) % cores.count],
-                                 loop: loops[index])
+            let slots = cores.indices.map { index in
+                UnixAcceptSlot(core: cores[index], next: cores[(index + 1) % cores.count], loop: loops[index])
             }
+            let acceptors = slots.map { UnixLoopAcceptor(listener: self, slot: $0) }
             state.siblings = Array(cores.dropFirst())
+            state.slots = slots
             state.acceptors = acceptors
             return (acceptors, true)
         }
         #if canImport(Darwin)
         // The first turn.
-        if created { acceptors[0].core.armRead() }
+        if created { acceptors[0].slot.core.armRead() }
         #else
         _ = created
         #endif
         return acceptors
+    }
+
+    /// Ends the current acceptors without closing the socket (a graceful restart hands the
+    /// listener to the next generation, #0144): a waiting acceptor's wait returns false at
+    /// once, a busy one stops at its next call. The next ``loopAcceptors()`` call makes the
+    /// next generation's, on the same descriptors.
+    public func detachLoopAcceptors() {
+        let detached = state.withLock { state -> [UnixLoopAcceptor] in
+            defer { state.acceptors = nil }
+            return state.acceptors ?? []
+        }
+        for acceptor in detached {
+            acceptor.detached.store(true, ordering: .sequentiallyConsistent)
+            acceptor.slot.core.endReadWait()
+        }
     }
 
     func next() async throws -> BSDSocketTransport? {
@@ -276,42 +307,57 @@ extension UnixSocketListener: TransportListener {}
 
 extension UnixSocketListener: LoopAcceptingListener {}
 
-/// One event loop's share of a ``UnixSocketListener`` (#0209): it accepts on that loop, and
-/// the connections it accepts belong to that loop. See "Accepting on every loop" on
-/// ``UnixSocketListener``.
-public final class UnixLoopAcceptor: LoopAcceptor, @unchecked Sendable {
-    // @unchecked: `holdsTurn` is touched only by the acceptor's task (one at a time, on
-    // `loop`); everything else is immutable or atomic.
-    public typealias Transport = BSDSocketTransport
-
-    let listener: UnixSocketListener
+/// One loop's accept state of a ``UnixSocketListener``, kept across generations of acceptors
+/// (#0209): touched only by that loop's accept task of the current generation (on `loop`).
+final class UnixAcceptSlot: @unchecked Sendable {
+    // @unchecked: `holdsTurn` is touched only on `loop`'s thread; the rest is immutable or atomic.
     let core: SocketCore
     /// The core whose turn follows this one's (Apple platforms).
-    private let nextCore: SocketCore
+    let nextCore: SocketCore
     let loop: BSDEventLoop
-    /// Connections accepted here. Written only by this acceptor's task.
+    /// Connections accepted on this loop. Written only by its accept task.
     let accepted = Atomic<Int>(0)
     /// Apple platforms: this loop's kqueue reported the socket ready and the turn is not passed
-    /// on yet.
-    private var holdsTurn = false
+    /// on yet. Kept across a restart so the turn is never lost.
+    var holdsTurn = false
 
-    init(listener: UnixSocketListener, core: SocketCore, next: SocketCore, loop: BSDEventLoop) {
-        self.listener = listener
+    init(core: SocketCore, next: SocketCore, loop: BSDEventLoop) {
         self.core = core
         self.nextCore = next
         self.loop = loop
     }
+}
 
-    public var executor: any TaskExecutor { loop }
+/// One event loop's share of a ``UnixSocketListener`` (#0209): it accepts on that loop, and
+/// the connections it accepts belong to that loop. See "Accepting on every loop" on
+/// ``UnixSocketListener``.
+public final class UnixLoopAcceptor: LoopAcceptor, Sendable {
+    public typealias Transport = BSDSocketTransport
 
-    /// Connections this acceptor has accepted.
-    public var acceptedConnectionCount: Int { accepted.load(ordering: .relaxed) }
+    let listener: UnixSocketListener
+    let slot: UnixAcceptSlot
+    /// Set once by ``UnixSocketListener/detachLoopAcceptors()``.
+    let detached = Atomic<Bool>(false)
+
+    init(listener: UnixSocketListener, slot: UnixAcceptSlot) {
+        self.listener = listener
+        self.slot = slot
+    }
+
+    public var executor: any TaskExecutor { slot.loop }
+
+    /// Connections accepted on this acceptor's loop (by every generation).
+    public var acceptedConnectionCount: Int { slot.accepted.load(ordering: .relaxed) }
+
+    private var isDetached: Bool { detached.load(ordering: .relaxed) }
 
     public func accept() async throws -> BSDSocketTransport? {
+        let core = slot.core
         while true {
+            if isDetached { return nil }
             guard let listenFD = core.acquire() else { return nil }
             #if canImport(Darwin)
-            guard holdsTurn else {
+            guard slot.holdsTurn else {
                 core.release()
                 return nil
             }
@@ -321,11 +367,11 @@ public final class UnixLoopAcceptor: LoopAcceptor, @unchecked Sendable {
             core.release()
             if fd >= 0 {
                 #if canImport(Darwin)
-                holdsTurn = false
-                nextCore.armRead()
+                slot.holdsTurn = false
+                slot.nextCore.armRead()
                 #endif
-                accepted.store(accepted.load(ordering: .relaxed) + 1, ordering: .relaxed)
-                return listener.makeTransport(fd, loop: loop)
+                slot.accepted.store(slot.accepted.load(ordering: .relaxed) + 1, ordering: .relaxed)
+                return listener.makeTransport(fd, loop: slot.loop)
             }
             switch code {
             case EINTR, ECONNABORTED:
@@ -333,7 +379,7 @@ public final class UnixLoopAcceptor: LoopAcceptor, @unchecked Sendable {
             case EAGAIN:
                 #if canImport(Darwin)
                 // Another loop took it, or a stale event: wait for this loop's own turn.
-                holdsTurn = false
+                slot.holdsTurn = false
                 core.armRead()
                 #endif
                 return nil
@@ -349,21 +395,29 @@ public final class UnixLoopAcceptor: LoopAcceptor, @unchecked Sendable {
     }
 
     public func waitForConnection() async throws -> Bool {
+        if isDetached { return false }
         #if canImport(Darwin)
-        let outcome = await core.wait(.read, arming: false)
+        let outcome = await slot.core.wait(.read, arming: false) { [self] in self.detached.load(ordering: .sequentiallyConsistent) }
         #else
-        let outcome = await core.wait(.read)
+        let outcome = await slot.core.wait(.read) { [self] in self.detached.load(ordering: .sequentiallyConsistent) }
         #endif
         switch outcome {
         case .ready:
             #if canImport(Darwin)
-            holdsTurn = true
+            // Kept by the slot even if this generation was just detached: the next one's
+            // acceptor accepts first, so the turn goes on.
+            slot.holdsTurn = true
+            #else
+            // Detached as the edge came in: leave it for the next generation's acceptor.
+            if isDetached { slot.core.eventFired(filter: EventFilter.read) }
             #endif
-            return true
+            return !isDetached
         case .cancelled:
             throw CancellationError()
         case .closed:
-            return false
+            return false   // closed, or detached (endReadWait)
         }
     }
 }
+
+extension UnixSocketListener: DetachableLoopAcceptors {}

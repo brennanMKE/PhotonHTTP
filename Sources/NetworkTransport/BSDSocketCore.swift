@@ -149,12 +149,16 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
 
     /// With `arming` false the wait arms nothing: it parks until someone else arms this core
     /// (``armRead()``, a listener passing its accept turn on, #0206) and the event fires.
-    func wait(_ direction: Direction, arming: Bool = true) async -> WaitOutcome {
+    ///
+    /// `ended`, checked under the lock before parking, ends the wait with `.closed` when true: a
+    /// detached acceptor (#0209) sets its flag and then calls ``endReadWait()``, so it either
+    /// sees the flag here or finds the parked wait there.
+    func wait(_ direction: Direction, arming: Bool = true, ended: (@Sendable () -> Bool)? = nil) async -> WaitOutcome {
         await withTaskCancellationHandler {
             await withUnsafeContinuation { (continuation: UnsafeContinuation<WaitOutcome, Never>) in
                 enum Arm { case arm(Int32), ready, stop, parked }
                 let arm: Arm = state.withLock { state in
-                    if Task.isCancelled || state.closing { return .stop }
+                    if Task.isCancelled || state.closing || ended?() == true { return .stop }
                     switch direction {
                     case .read:
                         precondition(state.readWaiter == nil, "SocketCore: concurrent read waits")
@@ -212,6 +216,22 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
             eventFired(filter: EventFilter.read)
         }
         release()
+    }
+
+    /// Ends a parked read wait with `.closed` without closing the socket, and records no
+    /// readiness (a listener's acceptor detached for a restart, #0209). Does nothing when no
+    /// read wait is parked.
+    func endReadWait() {
+        guard let waiter = take(.read) else { return }
+        waiter.resume(returning: .closed)
+        #if !canImport(Darwin)
+        // The wait armed itself: remove it so the next wait arms afresh (as `cancelWait`). On
+        // Apple platforms the arm is the listener's accept turn and stays, so the turn is kept.
+        if let fd = acquire() {
+            loop.disarm(fd: fd, filter: EventFilter.read, target: self)
+            release()
+        }
+        #endif
     }
 
     private func take(_ direction: Direction) -> UnsafeContinuation<WaitOutcome, Never>? {

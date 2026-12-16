@@ -359,7 +359,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     }
 
     /// Serves the first generation, and each one a restart installs, as child tasks; ends when
-    /// every generation has drained. Relayed listeners' pull loops are children too.
+    /// every generation has drained.
     private func serveGenerations(_ first: ListenerGeneration) async {
         // Low rate (one element per restart, and restarts run one at a time).
         let (installs, inbox) = AsyncStream.makeStream(of: GenerationInstall.self, bufferingPolicy: .bufferingOldest(4))
@@ -370,16 +370,10 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         }
         if !open { inbox.finish() }
         await withDiscardingTaskGroup { group in
-            for relay in first.listeners.compactMap(\.relay) {
-                group.addTask { await relay.run() }
-            }
             group.addTask { await self.serveGeneration(first) }
             for await install in installs {
                 state.withLock { $0.pendingInstalls.removeAll { $0 === install } }
                 guard install.settle(started: true) else { continue }
-                for relay in install.relays {
-                    group.addTask { await relay.run() }
-                }
                 group.addTask { await self.serveGeneration(install.generation) }
             }
             // Draining (the inbox finished), or run() was cancelled.
@@ -629,16 +623,13 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         // Hand over: the old generation's accept loops on these listeners end (without closing
         // them) before the new generation's start.
         let generation = ListenerGeneration(spec: spec, listeners: results.map { $0! })
-        var relays: [any ListenerRelay] = []
-        for (index, plan) in plans.enumerated() {
+        for plan in plans {
             if case .handOver(let runningIndex) = plan {
                 old.state.withLock { _ = $0.handedOver.insert(runningIndex) }
                 old.listeners[runningIndex].relay?.detach()
-            } else if let relay = generation.listeners[index].relay {
-                relays.append(relay)
             }
         }
-        let install = GenerationInstall(generation: generation, relays: relays)
+        let install = GenerationInstall(generation: generation)
         let sent = state.withLock { state -> Bool in
             guard state.lifecycle.isRunning, let inbox = state.inbox,
                   case .enqueued = inbox.yield(install) else { return false }
@@ -934,12 +925,12 @@ struct GenerationTotals: Sendable {
 struct BoundListener: Sendable {
     let name: String
     let kind: ServerListener.Kind
-    /// What the accept loop takes connections from (a relay for a handed-over listener).
+    /// What the accept loop takes connections from.
     let bound: ServerListener.Bound
     let address: TransportAddress
     let identity: String?
     let alpnTokens: [String]
-    /// Set when the listener is relayed so it can be handed over (#0144).
+    /// Set when the listener can be handed over on restart (#0144).
     let relay: (any ListenerRelay)?
     /// Set when the listener can share its port with a replacement.
     let sharing: (any PortSharingListener)?
@@ -956,57 +947,14 @@ struct BoundListener: Sendable {
         self.sharing = sharing
     }
 
-    /// A listener just bound for `entry`: relayed when the entry is restartable and the
-    /// listener cannot share its port.
+    /// A listener just bound for `entry`: handed over on restart when the entry is restartable,
+    /// the listener cannot share its port, and it can end its own accept loop (#0208, #0209).
     init(_ listener: ServerListener.Bound, entry: ServerListener, address: TransportAddress, alpnTokens: [String]) {
-        var bound = listener
-        var relay: (any ListenerRelay)?
         let sharing = listener.portSharing
-        if sharing == nil, entry.restartIdentity != nil {
-            switch listener {
-            case .byteStream(let base):
-                let relayed = Self.relayed(base)
-                bound = .byteStream(relayed.0)
-                relay = relayed.1
-            case .multiplexed(let base, let proto):
-                if let looping = base as? any LoopAcceptingMultiplexedListener {
-                    // Handed over by detaching its acceptors: no relay task between the
-                    // engines and their acceptors (#0209).
-                    relay = LoopAcceptorHandOver(looping)
-                } else {
-                    let relayed = Self.relayedMultiplexed(base)
-                    bound = .multiplexed(relayed.0, proto)
-                    relay = relayed.1
-                }
-            }
-        }
-        self.init(name: entry.name, kind: entry.kind, bound: bound, address: address, identity: entry.restartIdentity,
+        let relay = sharing == nil && entry.restartIdentity != nil ? listener.handOver : nil
+        self.init(name: entry.name, kind: entry.kind, bound: listener, address: address, identity: entry.restartIdentity,
                   alpnTokens: alpnTokens, relay: relay, sharing: sharing)
     }
-
-    private static func relayed<L: TransportListener>(_ base: L) -> (any TransportListener, any ListenerRelay) {
-        let relayed = RelayedListener(base)
-        return (relayed, relayed)
-    }
-
-    private static func relayedMultiplexed<L: MultiplexedTransportListener>(_ base: L) -> (any MultiplexedTransportListener, any ListenerRelay) {
-        let relayed = RelayedMultiplexedListener(base)
-        return (relayed, relayed)
-    }
-}
-
-/// The hand-over of a ``LoopAcceptingMultiplexedListener`` to a restart's next generation
-/// (#0209): no pull task (the acceptors take connections on their engines), and
-/// ``detach()`` ends the current generation's acceptors without closing the listener.
-struct LoopAcceptorHandOver: ListenerRelay {
-    let listener: any LoopAcceptingMultiplexedListener
-
-    init(_ listener: any LoopAcceptingMultiplexedListener) {
-        self.listener = listener
-    }
-
-    func run() async {}
-    func detach() { listener.detachLoopAcceptors() }
 }
 
 extension ServerListener.Bound {
@@ -1365,15 +1313,12 @@ final class ListenerGeneration: Sendable {
 /// A restart's new generation on its way to the serving task group.
 final class GenerationInstall: Sendable {
     let generation: ListenerGeneration
-    /// Pull loops of listeners relayed for the first time.
-    let relays: [any ListenerRelay]
     private let outcome = Mutex<Bool?>(nil)
     /// Triggers once the outcome is settled.
     let done = ShutdownSignal()
 
-    init(generation: ListenerGeneration, relays: [any ListenerRelay]) {
+    init(generation: ListenerGeneration) {
         self.generation = generation
-        self.relays = relays
     }
 
     /// Settles the outcome unless it already is; returns the outcome in effect.

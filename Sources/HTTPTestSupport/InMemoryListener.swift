@@ -18,6 +18,8 @@ public final class InMemoryListener: TransportListener {
         var pending: [InMemoryTransport] = []
         var consumer: CheckedContinuation<InMemoryTransport?, any Error>?
         var refused = 0
+        /// Bumped by ``detach()``: iterators made before it end.
+        var epoch = 0
     }
 
     private let state = Mutex(State())
@@ -97,10 +99,25 @@ public final class InMemoryListener: TransportListener {
 
     public var connections: Connections { Connections(listener: self) }
 
-    fileprivate func next() async throws -> InMemoryTransport? {
+    /// Ends the current iterator (its `next()` returns `nil`) without closing the listener;
+    /// iterators made afterwards continue with the connections that follow (a graceful
+    /// restart's hand-over).
+    public func detach() {
+        let consumer = state.withLock { state in
+            state.epoch += 1
+            defer { state.consumer = nil }
+            return state.consumer
+        }
+        consumer?.resume(returning: nil)
+    }
+
+    fileprivate var epoch: Int { state.withLock { $0.epoch } }
+
+    fileprivate func next(epoch: Int) async throws -> InMemoryTransport? {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<InMemoryTransport?, any Error>) in
                 let immediate = state.withLock { state -> Result<InMemoryTransport?, any Error>? in
+                    if state.epoch != epoch { return .success(nil) }
                     if !state.pending.isEmpty { return .success(state.pending.removeFirst()) }
                     if state.closed { return .success(nil) }
                     if Task.isCancelled { return .failure(CancellationError()) }
@@ -125,16 +142,19 @@ public final class InMemoryListener: TransportListener {
         public typealias Failure = any Error
         let listener: InMemoryListener
 
-        public func makeAsyncIterator() -> Iterator { Iterator(listener: listener) }
+        public func makeAsyncIterator() -> Iterator { Iterator(listener: listener, epoch: listener.epoch) }
 
         public struct Iterator: AsyncIteratorProtocol {
             public typealias Element = InMemoryTransport
             public typealias Failure = any Error
             let listener: InMemoryListener
+            let epoch: Int
 
             public mutating func next() async throws -> InMemoryTransport? {
-                try await listener.next()
+                try await listener.next(epoch: epoch)
             }
         }
     }
 }
+
+extension InMemoryListener: DetachableListener {}

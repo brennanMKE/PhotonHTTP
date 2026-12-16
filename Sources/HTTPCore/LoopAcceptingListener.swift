@@ -45,13 +45,19 @@ public protocol LoopAcceptor: Sendable {
 /// ``LoopAcceptingListener``. Each call returns acceptors of a new generation:
 /// ``detachLoopAcceptors()`` ends the current ones without closing the listener, which is how a
 /// graceful restart hands the listener to the next generation of acceptors.
-public protocol LoopAcceptingMultiplexedListener: MultiplexedTransportListener {
+public protocol LoopAcceptingMultiplexedListener: MultiplexedTransportListener, DetachableLoopAcceptors {
     associatedtype Acceptor: LoopAcceptor where Acceptor.Transport == Connection
 
     /// One acceptor per engine. Throws when the listener cannot accept this way (the caller
     /// then reads ``MultiplexedTransportListener/connections``).
     func loopAcceptors() throws -> [Acceptor]
+}
 
+/// A loop-accepting listener that a graceful restart hands to the next generation without a
+/// relay (#0209): ``detachLoopAcceptors()`` ends the running acceptors without closing the
+/// listener, and the next `loopAcceptors()` call makes the next generation's.
+/// `NetworkTransport.UnixSocketListener` and `NGTCP2QUICListener` conform.
+public protocol DetachableLoopAcceptors: Sendable {
     /// Ends the acceptors made so far: their waits return false and they take nothing more.
     func detachLoopAcceptors()
 }

@@ -10,7 +10,6 @@
 # --- Event loops and accept (macOS kqueue and Linux epoll)
 
 # --- Listener hand-over (#0144)
-Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed listener that is not a DetachableListener (the Network.framework listeners detach themselves and skip the relay since #0208): the Unix-socket and ngtcp2 QUIC listeners of a restartable entry. ~3 takes per accepted connection by the accept loop and the relay task. Fix: native detach for those listeners (ngtcp2: with #0206 per-engine accept).
 
 # --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
 

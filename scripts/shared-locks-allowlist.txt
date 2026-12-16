@@ -149,7 +149,8 @@ Sources/NetworkTransport/TCPTransport.swift|TCPTransport.Core.state  per connect
 Sources/NetworkTransport/TLSSocketTransport.swift|TLSSocketTransport.state  per connection: one per TLS connection, only its tasks.
 Sources/NetworkTransport/TLSUnavailable.swift|TLSIdentityStore.current  off request path: builds without TLS; no handshake ever reads it.
 Sources/NetworkTransport/UnixSocketListener.swift|UnixSocketListener.state  startup-reload-shutdown: listen, close, making the acceptors and statistics; per accept only for a single `connections` consumer. The server's per-loop acceptors never take it (#0209).
-Sources/NetworkTransport/UnixSocketListener.swift|UnixLoopAcceptor.accepted  per loop: written only by its loop's accept task; read by statistics (#0209).
+Sources/NetworkTransport/UnixSocketListener.swift|UnixAcceptSlot.accepted  per loop: written only by its loop's accept task; read by statistics (#0209).
+Sources/NetworkTransport/UnixSocketListener.swift|UnixLoopAcceptor.detached  per loop and generation: set once by a restart's hand-over, read by its own accept task (#0209).
 
 # --- Photon (executable: lifecycle and control)
 Sources/Photon/ACMEService.swift|ACMEService.Shared.generation  startup-reload-shutdown: set at make/commit on reload, read by ACME loops and status.
