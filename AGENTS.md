@@ -61,7 +61,10 @@ The performance principles behind these rules are in `docs/PERFORMANCE.md`; revi
 
 - Swift 6 language mode, strict concurrency, macOS 15+, **zero package dependencies**.
 - No Combine. No `DispatchQueue` except inside `NetworkTransport` (Network.framework requires a queue) and signal sources in the executable.
-- No actors, and no lock, atomic, queue or thread shared between connections, on the request or connection path (`docs/PRIORITY.md`). A `Mutex` is allowed only for one connection's own state, with a non-suspending critical section.
+- No actors on the request or connection path, and no `Mutex`, `Atomic`, `SharedMutex`, pthread lock, queue or thread shared between connections on it (`docs/PRIORITY.md`). Shard instead: per connection, per event loop or engine thread, or per shard, merged when read; configuration immutable. A cheaper lock, an atomic, striping or a faster queue is not a fix.
+- Allowed without asking: a per-connection (or per-stream) lock that is uncontended (one owner, plus rare access from another of that connection's tasks), with a non-suspending critical section; locks taken only at startup, reload or shutdown. Anything else needs the owner's approval and a contention benchmark (`CONTENTION=1 scripts/bench-servers.sh`, c=16 and c=64, keep-alive and `Connection: close`, CPU per request). Under `Connection: close`, per-connection shared state is per-request state.
+- Every lock or atomic declaration in the server's targets is listed with its owner in `scripts/shared-locks-allowlist.txt`; `scripts/check-shared-locks.sh` runs with `swift test` and fails on an unlisted one. Never allowlist a lock that two connections take per request or per connection: remove the sharing.
+- Blocking calls (a file `open`/`fstat`/large read on a cache miss, a C library, anything that can sleep) go through `runBlocking` / `blocking { }` (`docs/BLOCKING-WORK.md`). Never block an event-loop or engine thread, or a cooperative-pool thread.
 - No unstructured `Task {}` for connection or stream work; lifetimes are task-group trees.
 - Protocol state machines are value types: `mutating func handle(_ event:) -> Action`, no I/O, no `await`, return a single action (never `[Action]`).
 - `AsyncStream` only for low-rate signals. Byte and frame flows use demand-driven `AsyncSequence`s or `BoundedAsyncQueue`. Never unbounded buffering.
