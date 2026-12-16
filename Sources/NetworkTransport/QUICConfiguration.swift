@@ -86,7 +86,11 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// fewer, busier engines. Measured on an M4 Pro (12 engines, `sws-bench h3load
     /// --new-connection`): 13–24% less server CPU per new connection (about nginx's), at 30%
     /// (c=16) and 10% (c=64) lower new-connection rate under a closed-loop load (each client
-    /// waits a little longer for its handshake). Default false. Linux ignores it.
+    /// waits a little longer for its handshake). Default true (#0225; false before): with it
+    /// Photon serves 1.5–2.5× nginx's new-connection rate at or below nginx's CPU per
+    /// connection (resumed: 260 / 297 µs at c=16 / c=64 against nginx's 295–310); false buys
+    /// about 40% (c=16) and 10–25% (c=64) more new connections a second for 15–27% more CPU
+    /// each. Keep-alive is unchanged either way. Linux ignores it.
     public var packShortConnections: Bool
     /// ngtcp2 on macOS with ``packEngines`` (#0223): how many engines a burst of new client
     /// paths (a client opening many long-lived connections at once) fills before it spreads to
@@ -117,7 +121,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         immediateAcknowledgements: Bool = true,
         packEngines: Bool = true,
         reusePathSockets: Bool = true,
-        packShortConnections: Bool = false,
+        packShortConnections: Bool = true,
         burstEngines: Int = QUICConfiguration.defaultBurstEngines
     ) {
         precondition((1...255).contains(burstEngines), "burstEngines must be 1...255")

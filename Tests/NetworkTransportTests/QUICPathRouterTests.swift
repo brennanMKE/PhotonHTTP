@@ -178,6 +178,30 @@ import Testing
         #expect(even.owner(of: Self.path(7200), now: 10 * Self.ms) == 0)
     }
 
+    /// #0225: a steady stream of short connections (8 new paths every millisecond, not a
+    /// burst) goes to shard 0 first once its rate shows; a burst after a quiet spell still
+    /// skips it.
+    @Test func steadyShortConnectionsStartOnShardZero() {
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 3)
+        var port: UInt16 = 20_000
+        var last = -1
+        for window in 0..<40 {
+            for index in 0..<8 {
+                last = router.owner(of: Self.path(port), now: 10 * Self.ms + UInt64(window) * Self.ms + UInt64(index) * Self.ms / 8)
+                port += 1
+            }
+        }
+        #expect(last == 0)
+        // A quiet second later the rate has decayed: a burst of 64 starts on engine 1.
+        let quiet = 2_000 * Self.ms
+        var engines = Set<Int>()
+        for index in 0..<64 {
+            engines.insert(router.owner(of: Self.path(port), now: quiet + UInt64(index) * 1000))
+            port += 1
+        }
+        #expect(engines == [1, 2, 3])
+    }
+
     /// Choices are forgotten after ``QUICPathRouter/lifetime``, so the table stays bounded.
     @Test func expiredChoicesArePruned() {
         var router = QUICPathRouter(engineCount: 2)

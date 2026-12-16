@@ -456,6 +456,12 @@ struct QUICPathRouter {
     /// The longest an engine's own report holds it (#0224): twice the time between its looks
     /// at its load, so at most this long.
     static let longestBusyHold: UInt64 = 100_000_000
+    /// The recent rate of new paths (``rate``, per ``burstWindow`` in 1/256ths) from which they
+    /// count as a steady stream of short connections, outside a burst (#0225): 2 per window,
+    /// 2,000 new connections a second. Below it, and in any burst, shard 0 takes new paths last.
+    /// Measured on an M4 Pro (`sws-bench h3load --new-connection`, 12 engines): shard 0 last
+    /// for every new path cost 9–17 µs more server CPU per connection, each one handed off.
+    static let steadyStream: UInt64 = 2 << 8
     /// How long a choice is remembered after the path's last datagram reached shard 0: longer
     /// than a client retransmits its first Initial.
     static let lifetime: UInt64 = 10_000_000_000
@@ -514,7 +520,11 @@ struct QUICPathRouter {
         // only an engine held when the burst began is skipped.
         if windowCount == steady && !burstGoesOn { heldAtBurst = heldUntil }
         let inBurst = windowCount >= steady || burstGoesOn
-        let engine = choose(now: now, room: room, held: inBurst ? heldAtBurst : heldUntil)
+        // Shard 0 goes last only for paths that may be long-lived: a burst, or new paths at a
+        // low rate (#0225). In a steady stream of short connections it takes its share first:
+        // each one it keeps saves a hand-off and another engine's wake-up.
+        let engine = choose(now: now, room: room, held: inBurst ? heldAtBurst : heldUntil,
+                            shardZeroLast: inBurst || rate < Self.steadyStream)
         windowCount += 1
         inWindow[engine] += 1
         assignments[path] = (engine, now, connectionID)
@@ -528,25 +538,29 @@ struct QUICPathRouter {
     }
 
     /// The engine a new path would get at `now` (tests).
-    func nextEngine(now: UInt64) -> Int { choose(now: now, room: Self.burstLimit, held: heldUntil) }
-
-    /// The engine at `position` in the order engines take new paths: the lowest first, except
-    /// that shard 0 comes last when the other engines can take a burst by themselves (#0224).
-    /// Shard 0 routes every new path; a few connections on it (the first ones of a burst,
-    /// before the burst shows) left it lightly loaded, and a lightly loaded thread is the one
-    /// macOS moves to an efficiency core: about 3× the CPU per request there.
-    @inline(__always)
-    private func order(_ position: Int) -> Int {
-        engineCount > burstEngines ? (position + 1) % engineCount : position
+    func nextEngine(now: UInt64) -> Int {
+        choose(now: now, room: Self.burstLimit, held: heldUntil, shardZeroLast: rate < Self.steadyStream)
     }
 
-    /// The first engine (in ``order(_:)``) not held with fewer than `room` paths in this
-    /// window; else the first not held; when every engine is held, the one free soonest.
-    private func choose(now: UInt64, room: Int, held heldUntil: [UInt64]) -> Int {
+    /// The engine at `position` in the order engines take new paths: the lowest first, except
+    /// that shard 0 comes last (`shardZeroLast`) when the other engines can take a burst by
+    /// themselves (#0224). Shard 0 routes every new path; a few long-lived connections on it
+    /// (the first ones of a burst, before the burst shows) left it lightly loaded, and a
+    /// lightly loaded thread is the one macOS moves to an efficiency core: about 3× the CPU per
+    /// request there. Short connections arriving steadily keep it busy instead, so there it
+    /// goes first (#0225).
+    @inline(__always)
+    private func order(_ position: Int, shardZeroLast: Bool) -> Int {
+        shardZeroLast && engineCount > burstEngines ? (position + 1) % engineCount : position
+    }
+
+    /// The first engine (in ``order(_:shardZeroLast:)``) not held with fewer than `room` paths
+    /// in this window; else the first not held; when every engine is held, the one free soonest.
+    private func choose(now: UInt64, room: Int, held heldUntil: [UInt64], shardZeroLast: Bool) -> Int {
         var open = -1
         var soonest = 0
         for position in 0..<engineCount {
-            let engine = order(position)
+            let engine = order(position, shardZeroLast: shardZeroLast)
             if heldUntil[engine] <= now {
                 if inWindow[engine] < room { return engine }
                 if open < 0 { open = engine }
