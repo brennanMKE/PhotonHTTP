@@ -52,6 +52,10 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// RESET_STREAM / STOP_SENDING code for streams refused because the pending queue is full
     /// (default `H3_REQUEST_REJECTED`, 0x10b).
     public var rejectedStreamErrorCode: UInt64
+    /// Engine threads per listener for the ngtcp2 transport (Linux), each with its own UDP
+    /// socket on the port (`SO_REUSEPORT`) and its own connections (#0186). 0 means one per
+    /// active processor. At most 255. Network.framework (macOS) ignores it.
+    public var engineThreads: Int
 
     public init(
         alpn: [String] = ["h3"],
@@ -64,8 +68,10 @@ public struct QUICConfiguration: Sendable, Hashable {
         idleTimeoutMilliseconds: Int = 30_000,
         sendChunkSize: Int = 64 << 10,
         pendingStreamLimit: Int? = nil,
-        rejectedStreamErrorCode: UInt64 = 0x10b
+        rejectedStreamErrorCode: UInt64 = 0x10b,
+        engineThreads: Int = 1
     ) {
+        precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")
         precondition(maxStreamsBidirectional >= 0 && maxStreamsUnidirectional >= 0, "stream limits must not be negative")
         precondition(sendChunkSize > 0, "sendChunkSize must be positive")
@@ -78,6 +84,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         self.initialMaxStreamDataBidirectionalLocal = initialMaxStreamDataBidirectionalLocal
         self.initialMaxStreamDataUnidirectional = initialMaxStreamDataUnidirectional
         self.idleTimeoutMilliseconds = idleTimeoutMilliseconds
+        self.engineThreads = engineThreads
         self.sendChunkSize = sendChunkSize
         self.pendingStreamLimit = pendingStreamLimit
         self.rejectedStreamErrorCode = rejectedStreamErrorCode

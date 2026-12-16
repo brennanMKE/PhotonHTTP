@@ -1,20 +1,29 @@
-#if canImport(CNGTCP2) && !canImport(Network) && OpenSSL
+// ngtcp2 QUIC (#0162): on Linux with OpenSSL, and on macOS with the NGTCP2 trait next to
+// Network.framework's QUIC (#0186). Both only with the HTTP3 trait.
+#if HTTP3 && canImport(CNGTCP2) && ((os(Linux) && OpenSSL) || NGTCP2)
 import CNGTCP2
+#if canImport(CLinuxSystem)
 import CLinuxSystem
+#endif
 import Foundation
+#if canImport(Glibc)
 import Glibc
+#else
+import Darwin
+#endif
 import HTTPCore
 import Synchronization
 
-/// The thread that runs a Linux ``QUICListener``'s QUIC connections over ngtcp2 (M19 #0162),
-/// and the `TaskExecutor` their HTTP/3 tasks run on (#0191).
+/// The thread that runs an ``NGTCP2QUICListener``'s QUIC connections over ngtcp2 (M19 #0162;
+/// macOS #0186), and the `TaskExecutor` their HTTP/3 tasks run on (#0191).
 ///
 /// ## Threading
 ///
 /// ngtcp2 is I/O-free and not thread-safe, so one thread owns the UDP socket and every
 /// `ngtcp2_conn` of the listener: it receives datagrams, routes them by destination connection
 /// ID, runs the connections' timers and writes their packets. It sleeps in `poll` on the socket
-/// and an `eventfd` until the earliest connection expiry (an indexed min-heap,
+/// and a wake descriptor (an `eventfd` on Linux, a pipe on macOS) until the earliest connection
+/// expiry (an indexed min-heap,
 /// ``QUICExpiryQueue``). Like ``BSDEventLoop``'s threads, it is a Foundation `Thread`; it ends
 /// once the listener is closed and its last connection is gone.
 ///
@@ -22,12 +31,12 @@ import Synchronization
 ///
 /// The engine is also a `TaskExecutor`, like the socket loops (#0173, #0192), with the same run
 /// queue (``LoopRunQueue``). Each connection's task tree prefers it
-/// (``QUICConnection/preferredTaskExecutor``), so HTTP/3 and the handlers run on this thread,
+/// (``NGTCP2QUICConnection/preferredTaskExecutor``), so HTTP/3 and the handlers run on this thread,
 /// and a stream's `receive`, `send`, credit grant, close or reset calls ngtcp2 directly: no
 /// lock shared with other connections, no closure, no `eventfd` write. A continuation the
 /// engine resumes (data arrived, bytes were sent) is queued thread-locally and runs right after
 /// the pass that resumed it. Writes and credit grants are batched: they mark the connection
-/// (``QUICConnection/markNeedsFlush()``) and every marked connection is flushed once per pass,
+/// (``NGTCP2QUICConnection/markNeedsFlush()``) and every marked connection is flushed once per pass,
 /// after the jobs ran.
 ///
 /// The thread borrows a ``WorkerThread`` index (``WorkerIndices``) while it runs, so per-worker
@@ -37,9 +46,9 @@ import Synchronization
 ///
 /// Only genuinely cross-thread calls use ``perform(_:)`` (its lock is this engine's, and is
 /// taken only when another thread queued work): a call from a task that does not run on the
-/// engine, ``QUICListener/close()``, and the hand-off of a new connection to the server's
+/// engine, ``NGTCP2QUICListener/close()``, and the hand-off of a new connection to the server's
 /// acceptor. Jobs enqueued from other threads (the new connection's first job, a cancellation
-/// from another task) take the run queue's remote path and wake the thread with the `eventfd`.
+/// from another task) take the run queue's remote path and wake the thread with the wake descriptor.
 ///
 /// **Handler code that blocks this thread stalls every connection of the engine** (the nginx
 /// worker model): run blocking work as `docs/BLOCKING-WORK.md` describes (#0205).
@@ -47,21 +56,46 @@ import Synchronization
 /// When the thread ends, jobs still queued and any enqueued later go to the global executor.
 ///
 /// State marked *engine-confined* is only touched on this thread.
-final class QUICEngine: TaskExecutor, @unchecked Sendable {
+///
+/// ## Shards (#0186)
+///
+/// A listener can run several engines, one thread each, all bound to the same port with
+/// `SO_REUSEPORT` so the kernel spreads incoming datagrams by their address 4-tuple. Each
+/// engine owns the connections it accepted. The first byte of every connection ID a server
+/// issues is its engine's ``shard``, so a short-header datagram that reaches another engine
+/// (the client's address changed, or the socket group changed) is copied to the engine that
+/// owns it. Initial, 0-RTT and Handshake packets are never forwarded: they come from one
+/// address while the handshake runs, so the kernel keeps them on one socket.
+///
+/// Every shard is a whole engine (M20): its own thread, run queue and `TaskExecutor`, expiry
+/// heap, ``LoopTimers`` wheel and ``WorkerThread`` index, so a connection's tasks run on the
+/// engine that owns it and nothing per packet, stream or request crosses shards. Only a
+/// forwarded datagram does, through the owner's ``performIfRunning(_:)``. With more engines
+/// than free worker indices, an engine without one still works (every call from its tasks
+/// takes the cross-thread path, and per-worker state falls back to its shared path).
+final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     // @unchecked: the mutable state is engine-confined or behind `commands`.
 
     let fd: Int32
+    /// Polled by the engine thread; ``wake()`` writes to ``wakeWriteFD`` (the same eventfd on Linux,
+    /// the write end of a pipe on macOS).
     let wakeFD: Int32
+    let wakeWriteFD: Int32
     let port: UInt16
     let configuration: QUICConfiguration
     let identityStore: TLSIdentityStore
     let alpnWire: [UInt8]
-    let acceptQueue: BoundedAsyncQueue<QUICConnection>
+    let acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>
     let closeApplicationError: UInt64
     let maxHandshaking: Int
     /// The ``WorkerThread`` index the engine thread runs as, if one was free.
     let workerIndex: Int?
     let runQueue: LoopRunQueue
+    /// This engine's index in its listener, the first byte of the connection IDs it issues.
+    let shard: UInt8
+    /// Every engine of the listener, indexed by shard, for forwarding. Set before ``start()``;
+    /// engine-confined after, and cleared when the thread ends (the engines refer to each other).
+    var shards: [NGTCP2QUICEngine] = []
 
     /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
     struct Commands {
@@ -78,15 +112,15 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     let commandsPending = Atomic<Bool>(false)
 
     // Engine-confined.
-    var connections: [ObjectIdentifier: QUICConnection] = [:]
-    var routes: [QUICConnectionID: QUICConnection] = [:]
+    var connections: [ObjectIdentifier: NGTCP2QUICConnection] = [:]
+    var routes: [QUICConnectionID: NGTCP2QUICConnection] = [:]
     var listening = true
     /// Connections whose handshake has not completed (bounded by `maxHandshaking`).
     var handshaking = 0
     /// Connection expiries, earliest first.
     var expiries = QUICExpiryQueue()
-    /// Connections to flush at the end of this pass (``QUICConnection/markNeedsFlush()``).
-    var needFlush: [QUICConnection] = []
+    /// Connections to flush at the end of this pass (``NGTCP2QUICConnection/markNeedsFlush()``).
+    var needFlush: [NGTCP2QUICConnection] = []
     /// Work ``perform(_:)`` queued on the engine thread itself, run after the current pass's
     /// ngtcp2 calls (never from inside an ngtcp2 callback).
     var deferred: [() -> Void] = []
@@ -103,20 +137,22 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     static let initialized: Bool = photon_quic_global_init() == 0
 
     init(configuration: QUICConfiguration, host: String, port: UInt16, identityStore: TLSIdentityStore,
-         pendingConnectionLimit: Int, closeApplicationError: UInt64) throws {
+         acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>, pendingConnectionLimit: Int, closeApplicationError: UInt64,
+         shard: UInt8 = 0, reusePort: Bool = false) throws {
         guard Self.initialized else {
             throw TransportError.failed(code: -1)
         }
         guard let address = BSDSocket.address(host: host, port: port) else {
             throw TransportError.failed(code: EINVAL)
         }
-        let fd = socket(Int32(address.ss_family), Int32(SOCK_DGRAM.rawValue) | Int32(SOCK_CLOEXEC.rawValue), 0)
+        let fd = Self.datagramSocket(family: Int32(address.ss_family))
         guard fd >= 0 else { throw TransportError(errno: errno) }
         func fail(_ code: Int32) -> TransportError {
-            Glibc.close(fd)
+            Self.closeDescriptor(fd)
             return TransportError(errno: code)
         }
         _ = BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+        if reusePort && BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 { throw fail(errno) }
         if Int32(address.ss_family) == AF_INET6 { _ = BSDSocket.setOption(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 0) }
         if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
         var bindAddress = address
@@ -126,11 +162,11 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         if bound != 0 { throw fail(errno) }
         _ = photon_udp_enable_pktinfo(fd, Int32(address.ss_family))
         guard let local = BSDSocket.localAddress(fd) else { throw fail(errno) }
-        let wake = eventfd(0, Int32(EFD_CLOEXEC | EFD_NONBLOCK))
-        guard wake >= 0 else { throw fail(errno) }
+        guard let wake = Self.wakeDescriptors() else { throw fail(errno) }
 
         self.fd = fd
-        self.wakeFD = wake
+        self.wakeFD = wake.read
+        self.wakeWriteFD = wake.write
         self.port = local.port
         self.configuration = configuration
         self.identityStore = identityStore
@@ -140,13 +176,14 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
             wire.append(contentsOf: token.utf8)
         }
         self.alpnWire = wire
-        self.acceptQueue = BoundedAsyncQueue(capacity: pendingConnectionLimit)
+        self.acceptQueue = acceptQueue
         self.closeApplicationError = closeApplicationError
         self.maxHandshaking = max(64, pendingConnectionLimit * 4)
         // No index (all taken): the run queue's owner check never matches, so every call takes
         // the cross-thread path. Correct, only slower.
         self.workerIndex = WorkerIndices.borrow()
         self.runQueue = LoopRunQueue(index: workerIndex ?? -1)
+        self.shard = shard
         ngtcp2_path_storage_zero(pathStorage)
         needFlush.reserveCapacity(64)
         deferred.reserveCapacity(16)
@@ -155,14 +192,22 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     func start() {
         started.store(true, ordering: .relaxed)
         let thread = Thread { [self] in run() }
-        thread.name = "photon-quic"
+        thread.name = "photon-quic-\(shard)"
         thread.start()
+    }
+
+    /// Releases the socket of an engine that was made but never started (another failed to bind).
+    func closeUnstarted() {
+        Self.closeDescriptor(fd)
+        commands.withLock { $0.finished = true }
+        _ = runQueue.close()
     }
 
     deinit {
         // A started engine returns its index when its thread ends.
         if !started.load(ordering: .relaxed), let workerIndex { WorkerIndices.giveBack(workerIndex) }
-        Glibc.close(wakeFD)
+        Self.closeDescriptor(wakeFD)
+        if wakeWriteFD != wakeFD { Self.closeDescriptor(wakeWriteFD) }
         receiveBuffer.deallocate()
         sendBuffer.deallocate()
         pathStorage.deallocate()
@@ -203,9 +248,26 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         wake()
     }
 
+    /// Runs `work` on the engine thread, or drops it if the thread has ended. Only for work from
+    /// another engine (a forwarded datagram, #0186).
+    func performIfRunning(_ work: @escaping @Sendable () -> Void) {
+        let queued = commands.withLock { state -> Bool in
+            if state.finished { return false }
+            state.queue.append(work)
+            return true
+        }
+        guard queued else { return }
+        commandsPending.store(true, ordering: .releasing)
+        wake()
+    }
+
     func wake() {
         var one: UInt64 = 1
-        _ = Glibc.write(wakeFD, &one, 8)
+        #if canImport(Glibc)
+        _ = Glibc.write(wakeWriteFD, &one, 8)
+        #else
+        _ = Darwin.write(wakeWriteFD, &one, 1)   // a full pipe already wakes the thread
+        #endif
     }
 
     /// Stops accepting new connections; connections already accepted keep running. Returns
@@ -236,8 +298,8 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         var fds = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)]
         var work: [@Sendable () -> Void] = []
         var stopped: [CheckedContinuation<Void, Never>] = []
-        var flushing: [QUICConnection] = []
-        var due: [QUICConnection] = []
+        var flushing: [NGTCP2QUICConnection] = []
+        var due: [NGTCP2QUICConnection] = []
         flushing.reserveCapacity(64)
         while true {
             // Work from other threads, only when some was queued.
@@ -289,10 +351,7 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
             let ready = poll(&fds, 2, timeout)
             if block { runQueue.didWake() }
             if ready < 0 && errno != EINTR { break }
-            if fds[1].revents != 0 {
-                var value: UInt64 = 0
-                _ = Glibc.read(wakeFD, &value, 8)
-            }
+            if fds[1].revents != 0 { drainWake() }
             if fds[0].revents != 0 { receiveDatagrams() }
             handleExpiries(&due)
             timers.fireDue()   // resumed tasks run at the top of the next pass
@@ -300,7 +359,8 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         for connection in Array(connections.values) { connection.terminate(nil) }
         for (_, context) in tlsContexts { photon_quic_ssl_ctx_free(context) }
         tlsContexts.removeAll()
-        Glibc.close(fd)   // frees the port now; wakeFD stays open until deinit (wake() may still write)
+        shards = []
+        Self.closeDescriptor(fd)   // frees the port now; wakeFD stays open until deinit (wake() may still write)
         // Work queued after the last loop pass would never run: run it here, and from now on at
         // once in perform(_:). A task awaiting close() of a connection that already ended would
         // otherwise wait forever (#0162: a SIGTERM shutdown hung after load).
@@ -326,6 +386,53 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         }
     }
 
+    private func drainWake() {
+        var value: UInt64 = 0
+        #if canImport(Glibc)
+        _ = Glibc.read(wakeFD, &value, 8)
+        #else
+        while Darwin.read(wakeFD, &value, 8) > 0 {}
+        #endif
+    }
+
+    // MARK: Platform
+
+    /// A UDP socket, close-on-exec.
+    static func datagramSocket(family: Int32) -> Int32 {
+        #if canImport(Glibc)
+        return socket(family, Int32(SOCK_DGRAM.rawValue) | Int32(SOCK_CLOEXEC.rawValue), 0)
+        #else
+        let fd = socket(family, SOCK_DGRAM, 0)
+        if fd >= 0 { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        return fd
+        #endif
+    }
+
+    /// The descriptor the engine polls and the one ``wake()`` writes: an eventfd (both) on
+    /// Linux, a non-blocking pipe on macOS.
+    static func wakeDescriptors() -> (read: Int32, write: Int32)? {
+        #if canImport(Glibc)
+        let wake = eventfd(0, Int32(EFD_CLOEXEC | EFD_NONBLOCK))
+        return wake >= 0 ? (wake, wake) : nil
+        #else
+        var ends: [Int32] = [0, 0]
+        guard pipe(&ends) == 0 else { return nil }
+        for end in ends {
+            _ = fcntl(end, F_SETFD, FD_CLOEXEC)
+            _ = fcntl(end, F_SETFL, fcntl(end, F_GETFL) | O_NONBLOCK)
+        }
+        return (ends[0], ends[1])
+        #endif
+    }
+
+    static func closeDescriptor(_ fd: Int32) {
+        #if canImport(Glibc)
+        _ = Glibc.close(fd)
+        #else
+        _ = Darwin.close(fd)
+        #endif
+    }
+
     private func stopAccepting() {
         listening = false
         acceptQueue.finish()
@@ -337,7 +444,7 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
 
     /// Runs the timers of the connections whose expiry has passed. Each leaves the queue first
     /// and goes back in when its flush sets the next expiry.
-    private func handleExpiries(_ due: inout [QUICConnection]) {
+    private func handleExpiries(_ due: inout [NGTCP2QUICConnection]) {
         let now = photon_quic_now()
         guard expiries.earliest <= now else { return }
         expiries.popDue(now: now, into: &due)
@@ -363,12 +470,19 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     }
 
     private func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
-                          local: inout sockaddr_storage, localLength: socklen_t) {
+                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false) {
         let bytes = packet.baseAddress!.assumingMemoryBound(to: UInt8.self)
         var versionCID = ngtcp2_version_cid()
         let decoded = ngtcp2_pkt_decode_version_cid(&versionCID, bytes, packet.count, Int(QUICConnectionID.serverLength))
         guard decoded == 0, let dcid = versionCID.dcid else { return }   // unsupported version or garbage
         let key = QUICConnectionID(dcid, count: versionCID.dcidlen)
+        if !forwarded, routes[key] == nil, shards.count > 1, bytes[0] & 0x80 == 0,
+           versionCID.dcidlen == QUICConnectionID.serverLength, Int(dcid[0]) < shards.count, dcid[0] != shard {
+            // A short-header packet for a connection another engine issued the ID for.
+            forward(packet, to: shards[Int(dcid[0])], remote: remote, remoteLength: remoteLength,
+                    local: local, localLength: localLength)
+            return
+        }
         withUnsafeMutablePointer(to: &remote) { remotePointer in
             withUnsafeMutablePointer(to: &local) { localPointer in
                 remotePointer.withMemoryRebound(to: ngtcp2_sockaddr.self, capacity: 1) { remoteAddress in
@@ -387,6 +501,22 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         }
     }
 
+    /// Copies a datagram to the engine that owns its connection. Rare (address changes only), so
+    /// the copy's allocation is not on the common path.
+    private func forward(_ packet: UnsafeRawBufferPointer, to target: NGTCP2QUICEngine, remote: sockaddr_storage,
+                         remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
+        let datagram = ForwardedDatagram(bytes: [UInt8](packet), remote: remote, remoteLength: remoteLength,
+                                         local: local, localLength: localLength)
+        target.performIfRunning {
+            var remote = datagram.remote
+            var local = datagram.local
+            datagram.bytes.withUnsafeBytes { packet in
+                target.dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
+                                localLength: datagram.localLength, forwarded: true)
+            }
+        }
+    }
+
     private func accept(_ bytes: UnsafePointer<UInt8>, count: Int, path: inout ngtcp2_path,
                         remote: sockaddr_storage, local: sockaddr_storage) {
         guard listening else { return }
@@ -394,7 +524,7 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
         var header = ngtcp2_pkt_hd()
         guard ngtcp2_accept(&header, bytes, count) == 0 else { return }
         guard let context = currentTLSContext() else { return }
-        let connection = QUICConnection(engine: self, remote: remote, local: local)
+        let connection = NGTCP2QUICConnection(engine: self, remote: remote, local: local)
         guard connection.open(context: context, header: &header, path: &path) else { return }
         connections[ObjectIdentifier(connection)] = connection
         handshaking += 1
@@ -406,10 +536,25 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
     /// The QUIC TLS context for the store's current identity (made on first use).
     private func currentTLSContext() -> OpaquePointer? {
         let identity = identityStore.identity
+        #if os(Linux)
         let id = ObjectIdentifier(identity.context)
+        #else
+        let id = ObjectIdentifier(identity.secIdentity)
+        #endif
         if let last = tlsContexts.last, last.identity == id { return last.context }
+        #if os(Linux)
+        let base = identity.context.pointer
+        #else
+        // macOS (#0186): the Security.framework identity's PKCS#12 bytes, loaded into OpenSSL
+        // in memory. An identity built in memory (ACME) has none: no QUIC handshake.
+        guard let source = identity.pkcs12Source,
+              let base = source.bytes.withUnsafeBufferPointer({ bytes in
+                  photon_quic_identity_from_pkcs12(bytes.baseAddress, bytes.count, source.password)
+              }) else { return nil }
+        defer { photon_quic_identity_free(base) }
+        #endif
         let made = alpnWire.withUnsafeBufferPointer {
-            photon_quic_ssl_ctx_new(identity.context.pointer, $0.baseAddress, UInt32($0.count))
+            photon_quic_ssl_ctx_new(base, $0.baseAddress, UInt32($0.count))
         }
         guard let made else { return nil }
         tlsContexts.append((id, made))
@@ -418,12 +563,12 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
 
     // MARK: Routing (engine-confined)
 
-    func addRoute(_ id: QUICConnectionID, to connection: QUICConnection) { routes[id] = connection }
-    func removeRoute(_ id: QUICConnectionID, of connection: QUICConnection) {
+    func addRoute(_ id: QUICConnectionID, to connection: NGTCP2QUICConnection) { routes[id] = connection }
+    func removeRoute(_ id: QUICConnectionID, of connection: NGTCP2QUICConnection) {
         if routes[id] === connection { routes.removeValue(forKey: id) }
     }
 
-    func remove(_ connection: QUICConnection) {
+    func remove(_ connection: NGTCP2QUICConnection) {
         connections.removeValue(forKey: ObjectIdentifier(connection))
         connection.handshakeEnded()
         expiries.remove(connection)
@@ -440,20 +585,20 @@ final class QUICEngine: TaskExecutor, @unchecked Sendable {
 }
 
 /// The engine's connection expiries: an indexed binary min-heap (engine-confined). Each
-/// connection keeps its own position (``QUICConnection/expiryIndex``), so a connection whose
+/// connection keeps its own position (``NGTCP2QUICConnection/expiryIndex``), so a connection whose
 /// expiry changes after every flush moves in O(log n), and the engine finds the next timeout
 /// without scanning every connection on each pass (#0191).
 struct QUICExpiryQueue {
-    private var heap: [QUICConnection] = []
+    private var heap: [NGTCP2QUICConnection] = []
 
     /// The earliest expiry, or `.max` when no connection has one.
     var earliest: UInt64 { heap.first?.expiry ?? .max }
 
     var count: Int { heap.count }
 
-    /// Puts `connection` where its current ``QUICConnection/expiry`` belongs (out of the queue
+    /// Puts `connection` where its current ``NGTCP2QUICConnection/expiry`` belongs (out of the queue
     /// when it has none).
-    mutating func update(_ connection: QUICConnection) {
+    mutating func update(_ connection: NGTCP2QUICConnection) {
         if connection.expiry == .max { return remove(connection) }
         let index = connection.expiryIndex
         if index < 0 {
@@ -466,7 +611,7 @@ struct QUICExpiryQueue {
         }
     }
 
-    mutating func remove(_ connection: QUICConnection) {
+    mutating func remove(_ connection: NGTCP2QUICConnection) {
         let index = connection.expiryIndex
         guard index >= 0 else { return }
         connection.expiryIndex = -1
@@ -479,7 +624,7 @@ struct QUICExpiryQueue {
     }
 
     /// Moves every connection whose expiry is at or before `now` out of the queue into `due`.
-    mutating func popDue(now: UInt64, into due: inout [QUICConnection]) {
+    mutating func popDue(now: UInt64, into due: inout [NGTCP2QUICConnection]) {
         while let first = heap.first, first.expiry <= now {
             remove(first)
             due.append(first)
@@ -517,6 +662,16 @@ struct QUICExpiryQueue {
         heap[index] = item
         item.expiryIndex = index
     }
+}
+
+/// A datagram copied to the engine that owns its connection (#0186).
+struct ForwardedDatagram: @unchecked Sendable {
+    // @unchecked: sockaddr_storage is a plain C value.
+    let bytes: [UInt8]
+    let remote: sockaddr_storage
+    let remoteLength: socklen_t
+    let local: sockaddr_storage
+    let localLength: socklen_t
 }
 
 /// A QUIC connection ID as a fixed-size, allocation-free dictionary key.

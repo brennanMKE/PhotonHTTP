@@ -1,0 +1,144 @@
+# Locks and atomics allowed in the server's targets (#0195, docs/PRIORITY.md).
+# Checked by scripts/check-shared-locks.sh, which runs with `swift test` (SharedLocksCheckTests).
+#
+# One line per declaration: `path|Type.symbol  owner: why no two connections take it per request`.
+# Owners: per connection, per stream, per loop, per shard, startup-reload-shutdown,
+# blocking-pool miss path, off request path. A lock that IS shared between connections per
+# request or per connection belongs in scripts/shared-locks-findings.txt until it is removed,
+# never here. Adding a line here for anything but the owners above needs the owner's approval
+# and a contention benchmark (CONTENTION=1 scripts/bench-servers.sh).
+#
+# Audited on exp/m20-no-locks, 2026-12-15.
+
+# --- ACME (certificate renewal; not on the request path)
+Sources/ACME/ACMECertificateManager.swift|ACMECertificateManager.state  off request path: renewal loop, renewNow, status reads and certificate install; handshakes never touch it.
+Sources/ACME/ACMECertificateManager.swift|Wakeup.state  off request path: the renewal loop's sleep and wake signal.
+Sources/ACME/ACMEClient.swift|ACMEClient.cache  off request path: directory, nonce and account cache, used only while ordering a certificate.
+Sources/ACME/HTTP01Challenge.swift|HTTP01ChallengeStore.entries  off request path: other paths skip it after a byte compare; taken only for /.well-known/acme-challenge/ requests and add/remove.
+
+# --- AccessLog
+Sources/AccessLog/AccessLogCore.swift|AccessLogConnection.log  per connection: one per connection (openConnection); its requests, its close and the writer's periodic collect.
+Sources/AccessLog/AccessLogCore.swift|AccessLogCore.reopenRequests  startup-reload-shutdown: bumped by a SIGHUP reopen, read by the writer thread.
+Sources/AccessLog/AccessLogCore.swift|LogCounters.bytesWritten  off request path: the writer thread adds after each batch write.
+Sources/AccessLog/AccessLogCore.swift|LogCounters.linesDropped  off request path: added per dropped batch (queue full) or by the writer on a write error.
+Sources/AccessLog/AccessLogCore.swift|LogCounters.linesLogged  off request path: added once per ~8 KiB batch; Connection: close leftovers coalesce per shard first (#0190).
+Sources/AccessLog/AccessLogCore.swift|LogCounters.linesWritten  off request path: writer thread only.
+Sources/AccessLog/AccessLogCore.swift|LogCounters.writeErrors  off request path: writer thread only, on a write or reopen failure.
+Sources/AccessLog/AccessLogMetrics.swift|AccessLogMetrics.state  startup-reload-shutdown: attach at log init and scrape snapshots; connection open/close use the PerShard counts.
+Sources/AccessLog/AccessLogMetrics.swift|MetricShard.slots  per connection: each AccessLogConnection owns one; relaxed adds by its own requests, read by scrapes and the close merge.
+
+# --- Auth
+Sources/Auth/CredentialStore.swift|CredentialStore.VerifiedCache.words  blocking-pool miss path: requests only load (seqlock read, no write to the line); stores only after a PBKDF2 miss (#0194).
+
+# --- Compression: see findings (EncoderPool.idle)
+
+# --- ConfigFile
+Sources/ConfigFile/ConfigReloader.swift|ConfigReloader.baseline  startup-reload-shutdown: the reload and file-watch task only.
+Sources/ConfigFile/ConfigReloader.swift|ConfigReloader.plan  startup-reload-shutdown: adopted at reload, read by the watcher.
+Sources/ConfigFile/ReloadableHandler.swift|ReloadCurrentGeneration.current  startup-reload-shutdown: stored at reload; loaded only for contexts without a generation key (none in Photon).
+Sources/ConfigFile/ReloadableHandler.swift|ReloadCurrentGeneration.unretained  startup-reload-shutdown: written only at reload; per request one acquiring load of a line nobody writes.
+Sources/ConfigFile/ReloadableHandler.swift|ReloadGenerationLink.successor  startup-reload-shutdown: linked once per reload; never read on the request path.
+
+# --- HTTP1
+Sources/HTTP1/HTTP1.swift|HTTP1ReplayTransport.prefix  per stream: one per CONNECT/upgrade tunnel of one connection; only that tunnel's reads take it.
+Sources/HTTP1/HTTP1RequestBodyReader.swift|HTTP1RequestBodyReader.busy  per connection: one reader per connection; the CAS only stops its own tasks reading at once.
+Sources/HTTP1/HTTP1ResponseBodyWriter.swift|HTTP1ResponseBodyWriter.busy  per connection: one writer per connection; the CAS guards its own handle.
+Sources/HTTP1/HTTP1Timeouts.swift|HTTP1Watchdog.word  per connection: one watchdog per connection; only its driver and supervisor use it.
+
+# --- HTTP2
+Sources/HTTP2/HTTP2.swift|HTTP2ConnectionDriver.liveStreams  per connection: counts that connection's own streams.
+Sources/HTTP2/HTTP2.swift|HTTP2ConnectionDriver.receives  per connection: the connection's own read loop.
+Sources/HTTP2/HTTP2.swift|HTTP2ConnectionDriver.state  per connection: built in the driver's init; only that connection's stream tasks take it.
+Sources/HTTP2/HTTP2BodyChannel.swift|HTTP2BodyChannel.state  per stream: one per request stream.
+Sources/HTTP2/HTTP2StreamTask.swift|HTTP2StreamTask.state  per stream: one per stream.
+Sources/HTTP2/HTTP2TunnelTransport.swift|HTTP2TunnelTransport.state  per stream: one per extended-CONNECT tunnel stream.
+
+# --- HTTP3
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.bodyChannels  per connection: the connection's own record; others only read it for statistics.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.deadlineSleeps  per connection: its own deadline checker adds; statistics read.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.dynamicInserts  per connection: summed into the shard only at close; statistics read.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.dynamicSections  per connection: summed into the shard only at close; statistics read.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.evicted  per connection: set by a sweep (at most one per 50 ms) or a statistics read, never per request.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.handlers  per connection: written only by its own tasks.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.idleSince  per connection: written by its own connection; read by a sweep at most once per 50 ms.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.requestStreams  per connection: written only by its own streams.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionRecord.timeoutTasks  per connection: written only by its own deadline checker.
+Sources/HTTP3/H3AbuseLimits.swift|H3SendBudget.state  per connection: one per driver (when maxConnectionSendBuffer is set); only its streams take it.
+Sources/HTTP3/H3Priorities.swift|H3Priorities.state  per connection: built in the driver's init.
+Sources/HTTP3/H3Priorities.swift|H3StreamPriority.packed  per stream: one cell per request stream.
+Sources/HTTP3/H3QPACKDecoderContext.swift|H3QPACKDecoderContext.state  per connection: built in the driver's init; its encoder and request streams share it.
+Sources/HTTP3/H3RequestBody.swift|H3BodyChannel.state  per stream: one per request stream.
+Sources/HTTP3/H3Timeouts.swift|H3StreamDeadlines.state  per connection: built per driver.
+Sources/HTTP3/H3TunnelTransport.swift|H3TunnelTransport.state  per stream: one per extended-CONNECT tunnel stream.
+Sources/HTTP3/HTTP3.swift|H3ConnectionDriver.decoderStreamReady  per connection: a field of the per-connection driver.
+Sources/HTTP3/HTTP3.swift|H3ConnectionDriver.localStreams  per connection: the connection's own control and QPACK streams.
+Sources/HTTP3/HTTP3.swift|H3ConnectionDriver.peerMaxFieldSectionSize  per connection: set from that peer's SETTINGS.
+Sources/HTTP3/HTTP3.swift|H3ConnectionDriver.state  per connection: the driver's own state; only that connection's streams take it.
+
+# --- HTTPClient (client library; the proxy uses only its response parser)
+Sources/HTTPClient/ClientTransport.swift|HTTPUpgradedConnection.prefix  per connection: one client connection's buffered prefix.
+Sources/HTTPClient/HTTPClient.swift|HTTPClient.idle  off request path: client library pool; no server or proxy code constructs HTTPClient.
+Sources/HTTPClient/HTTPClient.swift|HTTPClient.opened  off request path: client library counter.
+Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.busy  per connection: one client connection's exchange guard.
+Sources/HTTPClient/HTTPClientConnection.swift|HTTPClientConnection.state  per connection: one client connection's reuse flags.
+
+# --- HTTPCore
+Sources/HTTPCore/BlockingPool.swift|BlockingPool.mutex  blocking-pool miss path: the approved exception of #0205 (cache misses, handler blocking{}); see the findings file for large-file reads.
+Sources/HTTPCore/BlockingPool.swift|BlockingPool.sharedRequest  startup-reload-shutdown: one-time configuration of the shared pool.
+Sources/HTTPCore/BoundedAsyncQueue.swift|BoundedAsyncQueue.state  per stream: each queue has one consumer and belongs to one connection, stream or log; see the findings file for the ngtcp2 QUIC listener's accept queue.
+Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.flag  startup-reload-shutdown: written once by trigger(); per request a load of a line nobody writes.
+Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.single  per connection: server-wide signals use init(perShard:); single-list signals belong to one connection or stream.
+Sources/HTTPCore/LoopTimer.swift|TimerNode.state  per connection: one node per sleep; its task, its canceller and its wheel's owner.
+Sources/HTTPCore/Shards.swift|PerShard.Slot.lock  per shard: its own thread takes it; merges and resets take each in turn, rarely.
+Sources/HTTPCore/Shards.swift|ShardIndex.nextFallback  off request path: taken once per non-worker thread, the first time it asks for a shard.
+
+# --- HTTPServer
+Sources/HTTPServer/ProtocolRegistry.swift|PrefixedTransport.prefix  per connection: built per sniffed connection.
+Sources/HTTPServer/Server.swift|GenerationInstall.outcome  startup-reload-shutdown: settled only when a restart installs a generation.
+Sources/HTTPServer/Server.swift|ListenerGeneration.retiring  startup-reload-shutdown: stored once at retire; closes only load it.
+Sources/HTTPServer/Server.swift|Server.state  startup-reload-shutdown: lifecycle, restart, retirement and statistics; accept and serve use generation.spec.
+Sources/HTTPServer/ServerListener.swift|ServerListener.Storage.made  startup-reload-shutdown: resolved only at bind and rebind.
+
+# --- NetworkTransport
+Sources/NetworkTransport/BSDEventLoop.swift|KQueueTarget.epollRegistered  per connection: one flag per socket, set at first arm, cleared at unregister.
+Sources/NetworkTransport/BSDEventLoop.swift|WorkerIndices.borrowed  startup-reload-shutdown: taken only when a QUIC engine starts and ends.
+Sources/NetworkTransport/BSDSocketCore.swift|SocketCore.state  per connection: one per socket; its tasks and its owning loop's eventFired.
+Sources/NetworkTransport/BSDSocketListener.swift|BSDSocketListener.state  per loop: one per listener, taken per accept only by its single accept loop, plus start, close and statistics.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICConnection.swift|NGTCP2QUICConnection.shared  per connection: its own engine callbacks and its task.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.started  startup-reload-shutdown: stored at start, read in deinit.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.engines  startup-reload-shutdown: the listener's shard list (#0186), written at start; read by port, once per accept loop (connections) and close. The engines never take it.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.state  per stream: the stream's task and its engine.
+Sources/NetworkTransport/QUICConnection.swift|QUICConnection.Core.state  per connection: its own NW callbacks (own serial queue) and its tasks.
+Sources/NetworkTransport/QUICListener.swift|QUICListener.SettleBox.storage  per connection: one box per accepted group, written once, read at settle.
+Sources/NetworkTransport/QUICStreamTransport.swift|QUICStreamTransport.Core.state  per stream: that stream's NW callbacks and its task.
+Sources/NetworkTransport/TCPListener.swift|TCPListener.SettleBox.storage  per connection: one box per accepted connection, set once, read at settle.
+Sources/NetworkTransport/TCPTransport.swift|TCPTransport.Core.state  per connection: its NW callbacks on its own queue and its tasks.
+Sources/NetworkTransport/TLSSocketTransport.swift|TLSSocketTransport.state  per connection: one per TLS connection, only its tasks.
+Sources/NetworkTransport/TLSUnavailable.swift|TLSIdentityStore.current  off request path: builds without TLS; no handshake ever reads it.
+Sources/NetworkTransport/UnixSocketListener.swift|UnixSocketListener.state  per loop: one per listener, taken per accept only by its single accept loop, plus listen, close and statistics.
+
+# --- Photon (executable: lifecycle and control)
+Sources/Photon/ACMEService.swift|ACMEService.Shared.generation  startup-reload-shutdown: set at make/commit on reload, read by ACME loops and status.
+Sources/Photon/ACMEService.swift|ACMEService.Shared.hooks  off request path: set once at connect, read on certificate and renewal events.
+Sources/Photon/ACMEService.swift|ChangeSignal.state  off request path: the ACME renewal-request signal.
+Sources/Photon/ControlCommands.swift|StatusRecorder.state  startup-reload-shutdown: status-file updates at start, reload, restart and stop.
+Sources/Photon/Restart.swift|AltSvcSlot.state  startup-reload-shutdown: read when building the chain and after bind; requests use the AltSvc value in the chain.
+Sources/Photon/Restart.swift|DeferredTLS.deferred  startup-reload-shutdown: read and cleared at serve, restart and reload.
+Sources/Photon/Restart.swift|RestartSlot.body  startup-reload-shutdown: set once, run on restart.
+Sources/Photon/Restart.swift|RunningState.value  startup-reload-shutdown: snapshot at reload, set at restart.
+
+# --- Proxy
+Sources/Proxy/ReverseProxy+Upgrade.swift|UpstreamTunnel.Activity.halfClosedAt  per stream: one Activity per tunnel.
+Sources/Proxy/ReverseProxy+Upgrade.swift|UpstreamTunnel.Activity.last  per stream: one Activity per tunnel; its pumps and watchdog.
+Sources/Proxy/UpstreamBalancer.swift|UpstreamBalancer.health  off request path: per request only relaxed loads of lines written on failure or a health flip.
+Sources/Proxy/UpstreamHTTP1Client.swift|BodyReader.busy  per stream: one BodyReader per proxied response body.
+
+# --- StaticFiles
+Sources/StaticFiles/FileCache.swift|FileCache.Shard.state  blocking-pool miss path: hits use the per-thread front table (#0193); the path-hash shard lock is taken on a miss, an eviction, or once per interval per thread. Uncached 404s take it per request (follow-up).
+Sources/StaticFiles/ReaderThread.swift|ReaderThread.allocator  off request path: taken once per non-worker thread at its first lookup and at thread exit.
+
+# --- WebSockets
+Sources/WebSockets/WebSocket.swift|WebSocket.handlerError  per stream: one per WebSocket session, set once on a handler error.
+Sources/WebSockets/WebSocket.swift|WebSocket.shared  per stream: one per WebSocket session; its reader, writer, timer and handler tasks.
+Sources/WebSockets/WebSocketClient.swift|WebSocket.result  off request path: the client library's result box, one per client session.
