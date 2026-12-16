@@ -56,6 +56,10 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
     /// streams with some (each holds its own `pendingCredit`), and the connection-level total.
     var creditStreams: [NGTCP2QUICStreamTransport] = []
     var pendingConnectionCredit: UInt64 = 0
+    /// Bytes of streams' last sends that returned before ngtcp2 took them (#0224,
+    /// ``takesAtOnce(_:on:)``): together within the peer's credit and the congestion window.
+    /// Back to 0 once a flush wrote every stream's data.
+    var unwrittenFinalBytes: UInt64 = 0
     /// macOS (#0214): the connected UDP socket of the connection's path (shared with the other
     /// connections a client runs from the same address), or -1.
     var socket: Int32 = -1
@@ -160,6 +164,21 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
     func requestFlush() {
         if engine.isEngineThread { return markNeedsFlush() }
         engine.perform { [self] in markNeedsFlush() }
+    }
+
+    /// Whether a stream's last send of `count` bytes (still unwritten, FIN included) may return
+    /// at once (#0224): the peer's stream and connection credit and the congestion window have
+    /// room for them and for the other such sends not yet written, so the next flush writes
+    /// them all, unless pacing spreads them out. Bytes in flight never exceed what the peer
+    /// and the window already allow, as if the sender had waited.
+    func takesAtOnce(_ count: UInt64, on streamID: Int64) -> Bool {
+        guard let conn else { return false }
+        let total = unwrittenFinalBytes &+ count
+        guard count <= ngtcp2_conn_get_max_stream_data_left(conn, streamID),
+              total <= ngtcp2_conn_get_max_data_left(conn),
+              total <= ngtcp2_conn_get_cwnd_left(conn) else { return false }
+        unwrittenFinalBytes = total
+        return true
     }
 
     /// A reader of `stream` took `count` bytes: the peer may send that many more on the stream
@@ -280,8 +299,10 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         var packets = 0
         var heldBack = false
         let now = photon_quic_now()
+        var wroteEverything = false
         while packets < 256 {
             let candidate = streams.values.first { !skipped.contains($0.id) && $0.hasDataToWrite }
+            if candidate == nil && skipped.isEmpty { wroteEverything = true }
             var dataLength: ngtcp2_ssize = -1
             var written: ngtcp2_ssize = 0
             ngtcp2_path_storage_zero(path)
@@ -326,6 +347,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             engine.send(Int(written), path: path.pointee.path, for: self)
             packets += 1
         }
+        if wroteEverything && !heldBack { unwrittenFinalBytes = 0 }
         // The pacing timer only when it holds packets back (#0222).
         expiry = photon_conn_flushed(conn, now, heldBack || packets >= 256 ? 1 : 0)
         engine.expiries.update(self)

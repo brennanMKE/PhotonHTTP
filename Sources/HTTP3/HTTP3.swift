@@ -608,17 +608,7 @@ where Transport.Stream: ResettableStream {
 
     // MARK: Request streams
 
-    /// How a request stream's processing ended, which decides what is still to be signalled.
-    enum RequestEnd: Sendable {
-        /// The response is complete (or a rejection was answered).
-        case completed
-        /// A failure was already signalled (``fail(_:stream:)``).
-        case signalled
-        /// The peer reset the stream or sent STOP_SENDING before the response was complete.
-        case peerAborted
-        /// The request's tasks were cancelled, or the handler threw `CancellationError`.
-        case cancelled
-    }
+    typealias RequestEnd = H3RequestEnd
 
     /// Admits the request stream (or rejects it), serves it under its deadlines
     /// (``H3StreamWatch``), and reports it closed so stream credit and the drain can follow.
@@ -674,6 +664,12 @@ where Transport.Stream: ResettableStream {
         case .peerAborted:
             // While the connection is being torn down, its streams fail too: not an abuse.
             guard !Task.isCancelled, !isClosing else { return }
+            await fail(.requestCancelled, stream: stream)
+            await recordAbuse(.abortedRequests)
+        case .abortedByPeer:
+            // The peer's abort cancelled this task (``respondInline``): a teardown of the
+            // connection is told apart by the stream instead (the peer did not abort it).
+            guard !isClosing else { return }
             await fail(.requestCancelled, stream: stream)
             await recordAbuse(.abortedRequests)
         case .cancelled:
@@ -790,20 +786,7 @@ where Transport.Stream: ResettableStream {
         }
     }
 
-    enum StreamOutcome: Sendable {
-        case bodyRead(H3RequestReader.Event)
-        /// The body grew past ``H3Configuration/maxRequestBodySize``; the reader stopped.
-        case bodyTooLarge
-        /// The response was written; `bodyDrained` is false when the unread request body hit
-        /// ``H3Configuration/maxUnreadBodySize``.
-        case responded(bodyDrained: Bool)
-        /// The response was not completed.
-        case responseEnded(RequestEnd)
-        /// The peer reset the stream or sent STOP_SENDING (``PeerAbortObserving``).
-        case peerAborted
-        /// The abort watcher was stopped.
-        case watcherStopped
-    }
+    typealias StreamOutcome = H3StreamOutcome
 
     /// Runs the handler for `head` (or answers `rejection` without it) next to the body reader
     /// and, when the stream can report it, a peer-abort watcher; handles the first of: peer
@@ -837,6 +820,15 @@ where Transport.Stream: ResettableStream {
         // in place of an abort watcher task.
         let notifier = stream as? any PeerAbortNotifying
         let observer = notifier == nil ? stream as? any PeerAbortObserving : nil
+        // #0224: the body is read to its end and an abort arrives by callback: the handler and
+        // the response run in this task, without a task group, a child task, or the two jobs
+        // that start the child and resume this task. (With a QPACK dynamic table, a cancelled
+        // request still sends a Stream Cancellation from this task afterwards, so it keeps the
+        // child.)
+        if case .bodyRead(.end)? = finishedBody, let notifier, qpack == nil {
+            return await respondInline(to: request, rejection: status, storage: reader.storage, on: stream,
+                                       body: channel, watch: watch, notifier: notifier)
+        }
         let (end, abandonBody) = await withTaskGroup(of: StreamOutcome.self) { group -> (RequestEnd, Bool) in
             if finishedBody == nil {
                 group.addTask {
@@ -910,7 +902,7 @@ where Transport.Stream: ResettableStream {
                     group.cancelAll()
                 case .responseEnded(let end):
                     switch end {
-                    case .peerAborted: aborted = true
+                    case .peerAborted, .abortedByPeer: aborted = true
                     case .signalled: signalled = true
                     case .cancelled, .completed: cancelled = true
                     }
@@ -933,6 +925,50 @@ where Transport.Stream: ResettableStream {
             return .signalled
         }
         return end
+    }
+
+    /// ``respond(to:rejection:storage:on:body:watch:)`` in the serving task itself, for a
+    /// request whose body was already read to its end (#0224): what the task group in
+    /// ``serve(_:rejection:on:reader:watch:)`` decides from the same single outcome.
+    ///
+    /// The peer-abort handler cancels this task. The ``H3RequestEnd/abortedByPeer`` it then
+    /// returns tells ``signal(_:on:)`` that the cancellation is the abort's own, not the
+    /// connection's, so the stream is still reset and the abort counted.
+    func respondInline(
+        to request: HTTPRequest?, rejection: HTTPStatus, storage: HTTPRequestStorage, on stream: Stream,
+        body channel: H3BodyChannel, watch: H3StreamWatch?, notifier: any PeerAbortNotifying
+    ) async -> RequestEnd {
+        let registered = withUnsafeCurrentTask { task -> Bool in
+            let task = H3CancellableTask(task)
+            return notifier.setPeerAbortHandler {
+                // A running tunnel sees the reset in its receive and ends itself.
+                if !channel.isTunnelling { task.cancel() }
+            }
+        }
+        guard registered else { return .peerAborted }
+        let outcome = await respond(to: request, rejection: rejection, storage: storage, on: stream, body: channel, watch: watch)
+        let fired = notifier.clearPeerAbortHandler()
+        // Aborted while the response was not completed: what the watcher reported (a completed
+        // or signalled response still wins), as in `serve`.
+        let aborted: RequestEnd = fired && notifier.isAbortedByPeer ? .abortedByPeer : .peerAborted
+        switch outcome {
+        case .responded(let bodyDrained):
+            guard bodyDrained else {
+                await fail(.unreadBodyAbandoned, stream: stream)
+                return .signalled
+            }
+            return .completed
+        case .responseEnded(let end):
+            switch end {
+            case .signalled: return .signalled
+            case .peerAborted, .abortedByPeer: return aborted
+            case .cancelled, .completed: return fired ? aborted : .cancelled
+            }
+        case .peerAborted:
+            return aborted
+        case .bodyRead, .bodyTooLarge, .watcherStopped:
+            return .completed   // not reported by `respond`
+        }
     }
 
     /// The outcome already known (the body read inline, #0215), then the group's.
@@ -1196,6 +1232,38 @@ where Transport.Stream: ResettableStream {
             return .signalled
         }
     }
+}
+
+// Outside the generic driver (#0224): a type nested in `H3ConnectionDriver<Transport, Handler>`
+// is generic too, and unspecialized code looks its metadata up at run time on every use.
+/// How a request stream's processing ended, which decides what is still to be signalled.
+enum H3RequestEnd: Sendable {
+    /// The response is complete (or a rejection was answered).
+    case completed
+    /// A failure was already signalled (``fail(_:stream:)``).
+    case signalled
+    /// The peer reset the stream or sent STOP_SENDING before the response was complete.
+    case peerAborted
+    /// As ``peerAborted``, from a response that ran in the serving task, which the abort
+    /// cancelled (#0224).
+    case abortedByPeer
+    /// The request's tasks were cancelled, or the handler threw `CancellationError`.
+    case cancelled
+}
+
+enum H3StreamOutcome: Sendable {
+    case bodyRead(H3RequestReader.Event)
+    /// The body grew past ``H3Configuration/maxRequestBodySize``; the reader stopped.
+    case bodyTooLarge
+    /// The response was written; `bodyDrained` is false when the unread request body hit
+    /// ``H3Configuration/maxUnreadBodySize``.
+    case responded(bodyDrained: Bool)
+    /// The response was not completed.
+    case responseEnded(H3RequestEnd)
+    /// The peer reset the stream or sent STOP_SENDING (``PeerAbortObserving``).
+    case peerAborted
+    /// The abort watcher was stopped.
+    case watcherStopped
 }
 
 /// The serving task, for a peer-abort callback to cancel (#0215). Only used while the task

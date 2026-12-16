@@ -309,6 +309,11 @@ extension InMemoryMultiplexedTransport.Stream: PeerAbortNotifying {
             return notifications[index].fired
         }
     }
+
+    public var isAbortedByPeer: Bool {
+        let peer = side.peer.index
+        return codes.value.withLock { $0.reset[peer] != nil || $0.stopSending[peer] != nil }
+    }
 }
 
 extension InMemoryMultiplexedTransport {

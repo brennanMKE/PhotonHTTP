@@ -18,7 +18,7 @@ import Testing
     /// Paths that arrive one at a time, below the burst limit and with no busy report, all go
     /// to the first engine.
     @Test func newPathsPackOntoOneEngineWhileItHasRoom() {
-        var router = QUICPathRouter(engineCount: 4)
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 4)
         for index in 0..<20 {
             #expect(router.owner(of: Self.path(UInt16(40_000 + index)), now: 10 * Self.ms + UInt64(index) * 2 * Self.ms) == 0)
         }
@@ -43,7 +43,7 @@ import Testing
     /// More than ``QUICPathRouter/burstLimit`` new paths within a millisecond spread: each
     /// engine takes the limit, then the next one; spaced out again, they pack onto the first.
     @Test func aBurstOfNewPathsSpreads() {
-        var router = QUICPathRouter(engineCount: 4)
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 4)
         let limit = QUICPathRouter.burstLimit
         var owners: [Int] = []
         for index in 0..<(limit * 3) {
@@ -58,11 +58,13 @@ import Testing
     /// A bigger burst (64 long-lived connections opened at once) takes ``QUICPathRouter/burstEngines``
     /// engines, each its share of the burst up to ``QUICPathRouter/burstPerEngine``, instead of
     /// ``QUICPathRouter/burstLimit`` on every engine (#0222); a burst bigger still reaches more
-    /// engines, and every engine once it is big enough.
+    /// engines, and every engine once it is big enough. With more engines than the burst
+    /// fills, shard 0 (which routes every new path) is the last to take one (#0224).
     @Test func aBigBurstTakesFewEngines() {
         let engines = 12
         let perEngine = QUICPathRouter(engineCount: engines).burstPerEngine
-        #expect(perEngine == 16)
+        #expect(QUICConfiguration.defaultBurstEngines == 3)
+        #expect(perEngine == 22)
         func spread(_ paths: Int, from base: UInt16) -> [Int: Int] {
             var router = QUICPathRouter(engineCount: engines)
             var counts: [Int: Int] = [:]
@@ -72,17 +74,18 @@ import Testing
             return counts
         }
         let sixteen = spread(16, from: 1000)
-        #expect(sixteen == [0: 4, 1: 4, 2: 4, 3: 4])
+        #expect(sixteen.keys.sorted() == [1, 2, 3], "\(sixteen)")
         let sixtyFour = spread(64, from: 2000)
-        #expect(sixtyFour.keys.sorted() == [0, 1, 2, 3], "\(sixtyFour)")
-        #expect(sixtyFour.values.allSatisfy { $0 == perEngine }, "\(sixtyFour)")
-        let twoHundred = spread(200, from: 3000)
-        #expect(twoHundred.count == engines, "\(twoHundred)")
-        #expect(twoHundred.values.allSatisfy { $0 >= perEngine }, "\(twoHundred)")
+        #expect(sixtyFour.keys.sorted() == [1, 2, 3], "\(sixtyFour)")
+        #expect(sixtyFour.values.allSatisfy { $0 >= 21 && $0 <= perEngine }, "\(sixtyFour)")
+        let threeHundred = spread(300, from: 3000)
+        #expect(threeHundred.count == engines, "\(threeHundred)")
+        #expect(threeHundred.values.allSatisfy { $0 >= perEngine }, "\(threeHundred)")
     }
 
     /// ``QUICConfiguration/burstEngines`` (#0223): with 2, a burst of 64 fills 2 engines (32
-    /// each) and one of 16 takes 2 engines of 8; with 1, 64 stay on the first engine.
+    /// each) and one of 16 takes 2 engines of 8; with 1, 64 stay on the first engine. Shard 0
+    /// is not among them (#0224). With as many engines as the burst fills, shard 0 is too.
     @Test func burstEnginesSetsHowManyEnginesABurstFills() {
         func spread(_ paths: Int, burstEngines: Int) -> [Int: Int] {
             var router = QUICPathRouter(engineCount: 12, burstEngines: burstEngines)
@@ -92,16 +95,17 @@ import Testing
             }
             return counts
         }
-        #expect(spread(64, burstEngines: 2) == [0: 32, 1: 32])
-        #expect(spread(16, burstEngines: 2) == [0: 8, 1: 8])
-        #expect(spread(64, burstEngines: 1) == [0: 64])
+        #expect(spread(64, burstEngines: 2) == [1: 32, 2: 32])
+        #expect(spread(16, burstEngines: 2) == [1: 8, 2: 8])
+        #expect(spread(64, burstEngines: 1) == [1: 64])
         #expect(spread(100, burstEngines: 2).count > 2)
+        #expect(spread(64, burstEngines: 12).keys.contains(0))
     }
 
     /// A steady stream of new paths (short connections) is not a burst once the recent rate
     /// shows it: twice the rate, not ``QUICPathRouter/burstLimit``, fills an engine (#0221).
     @Test func aSteadyStreamOfNewPathsIsNotABurst() {
-        var router = QUICPathRouter(engineCount: 4)
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 4)
         let perWindow = QUICPathRouter.burstLimit * 2
         var port: UInt16 = 3000
         var owners: [Int] = []
@@ -127,7 +131,7 @@ import Testing
     /// a path's later datagrams go to the engine chosen first, even after that engine became
     /// busy and in a burst; once the choice expired, the path is new again.
     @Test func aPathKeepsItsEngine() {
-        var router = QUICPathRouter(engineCount: 4)
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 4)
         let client = Self.path(5000)
         #expect(router.owner(of: client, now: 10 * Self.ms) == 0)
         router.engineIsBusy(0, now: 10 * Self.ms)
@@ -148,7 +152,7 @@ import Testing
     /// a later packet of the same connection (its first destination ID, or an ID the server
     /// issued, which names the engine) still goes to that engine.
     @Test func aReusedClientPortIsPlacedAnew() {
-        var router = QUICPathRouter(engineCount: 4)
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 4)
         let client = Self.path(6000)
         #expect(router.owner(of: client, connectionID: 1, now: 10 * Self.ms) == 0)
         router.engineIsBusy(0, now: 10 * Self.ms)
@@ -156,6 +160,22 @@ import Testing
         #expect(router.owner(of: client, connectionID: 99, serverShard: 0, now: 10 * Self.ms + 2) == 0)
         #expect(router.owner(of: client, connectionID: 2, now: 10 * Self.ms + 3) == 1)   // a new connection
         #expect(router.owner(of: client, connectionID: 2, now: 20 * Self.ms) == 1)
+    }
+
+    /// Shard 0 takes new paths last when the other engines can take a burst by themselves
+    /// (#0224): paths one at a time pack onto engine 1; shard 0 gets one only when every other
+    /// engine is held. With no more engines than ``QUICPathRouter/burstEngines``, shard 0 is
+    /// first, as before.
+    @Test func shardZeroTakesPathsLast() {
+        var router = QUICPathRouter(engineCount: 4, burstEngines: 3)
+        for index in 0..<8 {
+            #expect(router.owner(of: Self.path(UInt16(7000 + index)), now: 10 * Self.ms + UInt64(index) * 2 * Self.ms) == 1)
+        }
+        let now = 40 * Self.ms
+        for engine in 1..<4 { router.engineIsBusy(engine, now: now) }
+        #expect(router.owner(of: Self.path(7100), now: now + 1) == 0)
+        var even = QUICPathRouter(engineCount: 3, burstEngines: 3)
+        #expect(even.owner(of: Self.path(7200), now: 10 * Self.ms) == 0)
     }
 
     /// Choices are forgotten after ``QUICPathRouter/lifetime``, so the table stays bounded.

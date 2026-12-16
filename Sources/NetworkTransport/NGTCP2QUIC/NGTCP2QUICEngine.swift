@@ -144,6 +144,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// averages its busy share for taking new paths: longer than a few handshakes (each a few
     /// hundred µs of work), so a handshake or two does not read as a busy engine.
     static let loadAverage: UInt64 = 4_000_000
+    /// When this engine next looks at its own load while serving (#0224,
+    /// ``reportLoadWhileServing()``). Engine-confined.
+    var nextLoadReport: UInt64 = 0
+    /// When it last looked (``reportLoadWhileServing()``). Engine-confined.
+    var lastLoadReport: UInt64 = 0
     /// Shard 0 with several engines and packing on (#0217): the engine of each new client
     /// path. Engine-confined.
     var router: QUICPathRouter?
@@ -407,7 +412,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             forwarded.popAll { datagram in
                 #if !os(Linux)
                 // #0217: an engine that took a routed path while busy; shard 0 holds it for a while.
-                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source), now: Libc.uptimeNanoseconds()) ?? () }
+                if case .busy(let hold) = datagram.kind {
+                    return router?.engineIsBusy(Int(datagram.source), now: Libc.uptimeNanoseconds(), for: hold) ?? ()
+                }
                 #endif
                 var remote = datagram.remote
                 var local = datagram.local
@@ -489,6 +496,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             let ready = waitForEvents(timeout: timeout, blocking: block)
             if block { runQueue.didWake() }
             if ready < 0 && errno != EINTR { break }
+            reportLoadWhileServing()
             #endif
             handleExpiries(&due)
             timers.fireDue()   // resumed tasks run at the top of the next pass
@@ -967,9 +975,9 @@ struct ForwardedDatagram: @unchecked Sendable {
         /// macOS: for shard 0 to route, a datagram that may start a connection on a path the
         /// source engine does not know (#0217).
         case route
-        /// macOS: the source engine accepted a connection while busy; shard 0 gives new paths
-        /// to the next engine (#0217). No bytes.
-        case busy
+        /// macOS: the source engine accepted a connection while busy, or found itself busy
+        /// (#0224); shard 0 gives new paths to the next engine for `hold` ns (#0217). No bytes.
+        case busy(hold: UInt64)
     }
     let kind: Kind
     /// The engine that sent it.
@@ -991,9 +999,9 @@ struct ForwardedDatagram: @unchecked Sendable {
         self.localLength = localLength
     }
 
-    /// The note that engine `source` is busy.
-    init(busyFrom source: UInt8) {
-        self.init(kind: .busy, source: source, bytes: [], remote: sockaddr_storage(), remoteLength: 0,
+    /// The note that engine `source` is busy: shard 0 holds it for `hold` ns.
+    init(busyFrom source: UInt8, hold: UInt64) {
+        self.init(kind: .busy(hold: hold), source: source, bytes: [], remote: sockaddr_storage(), remoteLength: 0,
                   local: sockaddr_storage(), localLength: 0)
     }
 }
