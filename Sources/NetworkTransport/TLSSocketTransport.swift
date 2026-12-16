@@ -91,6 +91,29 @@ extension TLSSocketListener: TransportListener {
     }
 }
 
+extension TLSSocketListener: LoopAcceptingListener {
+    /// The base listener's acceptors, wrapping each connection in TLS (#0206).
+    public func loopAcceptors() throws -> [Acceptor] {
+        try base.loopAcceptors().map { Acceptor(base: $0, listener: self) }
+    }
+
+    public struct Acceptor: LoopAcceptor {
+        let base: BSDLoopAcceptor
+        let listener: TLSSocketListener
+
+        public var executor: any TaskExecutor { base.executor }
+
+        public func accept() async throws -> TLSSocketTransport? {
+            guard let connection = try await base.accept() else { return nil }
+            return TLSSocketTransport(base: connection, tls: listener.tls, alpn: listener.alpn)
+        }
+
+        public func waitForConnection() async throws -> Bool {
+            try await base.waitForConnection()
+        }
+    }
+}
+
 extension TLSSocketListener: PortSharingListener {
     public func setPortSharing(_ enabled: Bool) {
         base.setPortSharing(enabled)

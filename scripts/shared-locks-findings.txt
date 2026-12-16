@@ -8,16 +8,12 @@
 # owner). Format as the allowlist: `path|Type.symbol  what is shared: who takes it, how often`.
 
 # --- Event loops and accept (macOS kqueue and Linux epoll)
-Sources/HTTPCore/SharedMutex.swift|SharedMutex.mutex  per-loop run queue lock (only user LoopRunQueue.remote), taken cross-thread per accepted connection; #0206 deletes it.
-Sources/HTTPCore/SharedMutex.swift|SharedMutex.withLock()  as SharedMutex.mutex (#0206).
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue: the acceptor enqueues every new connection's first job onto its loop (Server.swift addTask executorPreference), the ngtcp2 QUIC listener every QUIC connection onto its engine, the proxy every upstream readiness wake (upstream socket on another round-robin loop), and every runBlocking resume. Per connection under churn (#0206 per-loop accept removes the accept hand-off).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue (a per-loop Mutex since #0206): the ngtcp2 QUIC listener enqueues every QUIC connection onto its engine, and every runBlocking resume comes back through it. No longer the accept path (#0206 accepts on every loop; a new connection starts with a thread-local enqueue) nor proxied upstream wake-ups (outbound sockets opened on a loop stay on it).
 Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote: stored by every cross-thread enqueuer.
 Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  as LoopRunQueue.remote: exchanged by every cross-thread enqueuer, stored by the loop every round.
-Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic bumped per accepted connection (BSDSocketListener, UnixSocketListener) and per outbound/upstream connect (BSDSocketTransport) from every loop (#0206 for accept; upstream connects should use the caller's loop).
-Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.pendingReleases  taken when another thread unregisters a socket of this loop: upstream sockets live on a round-robin loop, so every proxied upstream close from the client's loop takes the upstream loop's lock (per request under Connection: close).
-Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.releasesPending  as BSDEventLoop.pendingReleases.
-Sources/HTTPServer/Server.swift|ListenerGeneration.state  one per generation: every accepted connection takes it 3 times under the default .backpressure policy (reserveSlot x2, admit), from every listener's accept loop; closes take it at maxConnections. Becomes contended with per-loop accept (#0206).
-Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  one per generation: stored seq_cst by reserveSlot per accepted connection, loaded by every connection close on every thread.
+Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic, now bumped only off the loops: per accepted connection of UnixSocketListener and of BSDSocketListener.connections (the server uses per-loop acceptors, #0206), and per connect from a non-loop thread (a connect on a loop uses that loop).
+Sources/HTTPServer/Server.swift|ListenerGeneration.state  one per generation: since #0206 admissions and closes use per-shard slot credit, and an accept loop takes this lock only when its shard is out of credit (a batch of up to 32 slots), so per connection only at maxConnections (each admission or reservation then draws and sweeps); plus restarts, retirement and statistics.
+Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  one per generation: stored only when an accept loop finds no free slot (at maxConnections, backpressure); loaded by every connection close on every thread.
 
 # --- Network.framework listeners (macOS TLS h1/h2, QUIC, transport: nw)
 Sources/NetworkTransport/TCPListener.swift|TCPListener.Core.state  one per listener: ~4 takes per connection (accept x2 on the listener queue, settled from the connection's own NW queue, handshake timer, the acceptor's next()).

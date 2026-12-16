@@ -673,6 +673,10 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     // MARK: Accept
 
     private func acceptByteStreams<L: TransportListener>(_ listener: L, generation: ListenerGeneration, index: Int) async {
+        if let looping = listener as? any LoopAcceptingListener,
+           await acceptOnLoops(looping, generation: generation, index: index) {
+            return
+        }
         await acceptLoop(listener.connections, generation: generation, index: index,
                          executor: { transport in transport.preferredTaskExecutor },
                          refuse: { transport in await transport.close(.shutdown) },
@@ -744,6 +748,75 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
                 }
             }
         }
+        acceptLoopEnded(generation)
+    }
+
+    /// One listener that accepts on every event loop (#0206): an accept task per loop, each
+    /// preferring its loop, so a connection's task is started on the loop that accepted it
+    /// (a thread-local enqueue) and runs there. Counts as one accept loop of the generation.
+    /// Returns false, having accepted nothing, when the listener cannot make its acceptors
+    /// (the caller then reads ``TransportListener/connections`` instead).
+    private func acceptOnLoops<L: LoopAcceptingListener>(_ listener: L, generation: ListenerGeneration, index: Int) async -> Bool {
+        guard let acceptors = try? listener.loopAcceptors() else { return false }
+        await withDiscardingTaskGroup { group in
+            for acceptor in acceptors {
+                group.addTask(executorPreference: acceptor.executor) {
+                    await self.acceptOnLoop(acceptor, generation: generation, index: index)
+                }
+            }
+        }
+        acceptLoopEnded(generation)
+        return true
+    }
+
+    /// One event loop's accept task: accepts while connections are ready, then waits. Under
+    /// backpressure a slot is reserved before each accept, after the wait, so an idle loop
+    /// holds no slot.
+    private func acceptOnLoop<A: LoopAcceptor>(_ acceptor: A, generation: ListenerGeneration, index: Int) async {
+        let reserving = generation.spec.configuration.connectionLimitPolicy == .backpressure
+        let executor = acceptor.executor
+        await withDiscardingTaskGroup { connections in
+            var mayBeReady = true
+            while true {
+                do {
+                    if !mayBeReady {
+                        guard try await acceptor.waitForConnection() else { break }
+                    }
+                    if reserving {
+                        guard await generation.reserveSlot() else { break }
+                    }
+                    let next: A.Transport?
+                    do {
+                        next = try await acceptor.accept()
+                    } catch {
+                        if reserving { generation.unreserve() }
+                        throw error
+                    }
+                    guard let connection = next else {
+                        if reserving { generation.unreserve() }
+                        mayBeReady = false
+                        continue
+                    }
+                    mayBeReady = true
+                    guard generation.admit(listener: index, reserved: reserving) else {
+                        if reserving { generation.unreserve() }
+                        await connection.close(.shutdown)
+                        continue
+                    }
+                    connections.addTask(executorPreference: executor) {
+                        await self.serveConnection(connection, generation: generation)
+                        generation.connectionClosed(listener: index)
+                    }
+                } catch {
+                    if !(error is CancellationError) { failedWhileRunning(error, generation: generation) }
+                    break
+                }
+            }
+        }
+    }
+
+    /// An accept loop (one per listener) ended.
+    private func acceptLoopEnded(_ generation: ListenerGeneration) {
         let allEnded = generation.state.withLock { state in
             state.activeAcceptLoops -= 1
             return state.activeAcceptLoops == 0 && state.retirement == nil && !state.restartPending
@@ -888,21 +961,34 @@ extension ServerListener.Bound {
 /// The listeners serving under one configuration and registry, with their connections: the
 /// first from `run()`, then one per restart (#0144).
 ///
-/// ## Connection accounting (#0190)
+/// ## Connection accounting (#0190, #0206)
 ///
-/// A connection never takes a lock that another shard's connections take. Its accept loop
-/// admits it under ``state``, a lock that only the generation's accept loops (one per
-/// listener), a restart, a retirement and statistics reads take. When it closes it counts
-/// itself in ``closed``, on its own thread's shard (``PerShard``). The open count is
-/// `taken - Σ closed`, summed over the shards only when an accept loop's estimate reaches the
-/// limit (``State/knownClosed`` lags, so the estimate is never below the truth and the limit
-/// is exact), when a statistic is read, and while the generation drains.
+/// Accept loops run on every event loop (#0206), so admitting a connection must not take a lock
+/// another loop takes either. The connection limit is kept as **slots**, each in exactly one
+/// place: the generation's ``State/pool``, a shard's ``ShardCounts/credit`` (free slots that
+/// shard may hand out on its own), a shard's ``ShardCounts/reserved`` (an accept loop holds it
+/// while it accepts, under backpressure), or an open connection. An admission takes a slot
+/// from its own thread's shard (``PerShard``); a close gives its slot back to its own thread's
+/// shard. Only when a shard has no credit does the accept loop take ``state`` (the generation
+/// lock): it moves a batch of slots from the pool to its shard, and when the pool is empty it
+/// first sweeps every shard's credit back into the pool. So `maxConnections` is exact: a
+/// connection is refused (or waits) only when no slot is free anywhere, and never more than
+/// the limit are open. Far from the limit each shard draws a batch now and then; at the limit
+/// each admission takes the generation lock and sweeps the shards (O(shards), only at the
+/// limit).
 ///
-/// A closing connection goes further than its shard only when an accept loop waits for a
-/// free slot (``slotWaiting``, backpressure at the limit) or the generation is retiring
+/// A closing connection goes further than its shard only when an accept loop waits for a free
+/// slot (``slotWaiting``, backpressure at the limit) or the generation is retiring
 /// (``retiring``): two flags that are read, not written, per connection. Each flag is set
-/// before its setter sums ``closed``, and a closer counts itself before it reads the flag, so
-/// either the sum sees the close or the closer sees the flag (the shard locks order them).
+/// before its setter sweeps the shards, and a closer returns its slot before it reads the
+/// flag, so either the sweep sees the slot or the closer sees the flag (the shard locks order
+/// them).
+///
+/// ``State/peakOpen`` is sampled, not exact: it is the exact open count taken whenever a shard
+/// draws slots from the pool while the slots out of the pool exceed the peak so far, and
+/// whenever the counts are read (with a large pool, at most every ``ListenerGeneration/maxBatch``
+/// draws). A short burst served from shard credit alone can be missed; it is never above
+/// the true peak.
 final class ListenerGeneration: Sendable {
     enum Retirement: Sendable {
         /// A restart replaced it: sharing listeners serve their queue first.
@@ -911,28 +997,20 @@ final class ListenerGeneration: Sendable {
         case shutdown
     }
 
-    /// Taken by the accept loops, not by connections (see "Connection accounting").
+    /// Taken by accept loops when their shard is out of slots, and by restarts, retirement
+    /// and statistics reads; not by connections (see "Connection accounting").
     struct State {
-        /// Connection slots taken since the start: admitted connections plus ``reserved``,
-        /// less unused reservations. Open slots are `taken - Σ closed`.
-        var taken = 0
-        /// Slots reserved by accept loops waiting on the listener (backpressure).
-        var reserved = 0
-        /// `Σ closed` when last summed: never more than the true sum.
-        var knownClosed = 0
-        /// Admissions since ``knownClosed`` was summed.
-        var sinceSummed = 0
+        /// Free slots no shard holds.
+        var pool: Int
         var activeAcceptLoops = 0
         var nextWaiterID: UInt64 = 0
         var capacityWaiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
-        /// Per listener: `accepted` and `refused` (`open` is summed when read).
+        /// Per listener: name, kind and address (the counts are summed from the shards).
         var perListener: [ListenerStatistics]
-        var accepted = 0
-        var refused = 0
-        /// The most slots in use at once, from ``openEstimate`` (which may exceed the truth by
-        /// closes not yet summed; summed at least every ``ListenerGeneration/peakSumInterval``
-        /// admissions that raise it).
+        /// The most connections open at once, sampled (see "Connection accounting").
         var peakOpen = 0
+        /// Draws from the pool since ``peakOpen`` was last summed.
+        var drawsSinceSum = 0
         /// False once the server drains: new connections are refused.
         var admitting = true
         var retirement: Retirement?
@@ -945,13 +1023,28 @@ final class ListenerGeneration: Sendable {
         var handedOver: Set<Int> = []
         /// Listeners a restart closed to free their address.
         var closedEarly: Set<Int> = []
-
-        /// Connections being served, by the last sum: at least the true count.
-        var openEstimate: Int { taken - reserved - knownClosed }
     }
 
-    /// How many admissions may raise ``State/peakOpen`` from the estimate before it sums.
-    static let peakSumInterval = 32
+    /// One shard's counts. `reserved` and the per-listener counts may go negative on one shard
+    /// (a task can move threads between taking and giving back); only their sums mean anything.
+    struct ShardCounts: Sendable {
+        /// Free slots this shard hands out without the generation lock.
+        var credit = 0
+        /// Slots held by accept loops that reserved one and have not used it yet.
+        var reserved = 0
+        var accepted: [Int]
+        var refused: [Int]
+        var closed: [Int]
+
+        init(listeners: Int) {
+            accepted = Array(repeating: 0, count: listeners)
+            refused = accepted
+            closed = accepted
+        }
+    }
+
+    /// The most slots a shard draws from the pool at once.
+    static let maxBatch = 32
 
     let spec: GenerationSpec
     let listeners: [BoundListener]
@@ -963,22 +1056,26 @@ final class ListenerGeneration: Sendable {
     /// Triggers once retired, with every accept loop ended and no connection open.
     let drained = ShutdownSignal()
     let state: Mutex<State>
-    /// Closed connections per shard, by listener index.
-    let closed: PerShard<[Int]>
+    /// Slots and counts per shard.
+    let counts: PerShard<ShardCounts>
     /// An accept loop waits for a slot: a closing connection hands its slot over.
     let slotWaiting = Atomic<Bool>(false)
     /// Set once by ``retire(_:deadline:grace:)``: a closing connection checks for the drain.
     let retiring = Atomic<Bool>(false)
+    /// Cleared when the server drains (``State/admitting``), so admissions from shard credit
+    /// stop too. Written once.
+    let admitting = Atomic<Bool>(true)
 
     init(spec: GenerationSpec, listeners: [BoundListener]) {
         self.spec = spec
         self.listeners = listeners
         // Counted from the start, so a restart before the accept loops run sees them.
-        state = Mutex(State(activeAcceptLoops: listeners.count, perListener: listeners.map {
+        state = Mutex(State(pool: spec.configuration.maxConnections, activeAcceptLoops: listeners.count,
+                            perListener: listeners.map {
             ListenerStatistics(name: $0.name, kind: $0.kind, address: $0.address)
         }))
         let count = listeners.count
-        closed = PerShard { Array(repeating: 0, count: count) }
+        counts = PerShard { ShardCounts(listeners: count) }
     }
 
     var addresses: [TransportAddress] { listeners.map(\.address) }
@@ -987,62 +1084,94 @@ final class ListenerGeneration: Sendable {
 
     // MARK: Accounting
 
-    /// Closed connections per listener, summed over the shards.
-    func closedPerListener() -> [Int] {
-        closed.reduce(Array(repeating: 0, count: listeners.count)) { sum, shard in
-            for index in sum.indices { sum[index] += shard[index] }
+    /// The shards' counts, summed.
+    struct Sums {
+        var accepted: [Int]
+        var refused: [Int]
+        var closed: [Int]
+        var reserved = 0
+
+        /// Connections being served.
+        var open: Int { zip(accepted, closed).reduce(0) { $0 + $1.0 - $1.1 } }
+    }
+
+    /// Sums every shard, one lock at a time.
+    func sums() -> Sums {
+        let zero = Array(repeating: 0, count: listeners.count)
+        return counts.reduce(Sums(accepted: zero, refused: zero, closed: zero)) { sum, shard in
+            for index in sum.accepted.indices {
+                sum.accepted[index] += shard.accepted[index]
+                sum.refused[index] += shard.refused[index]
+                sum.closed[index] += shard.closed[index]
+            }
+            sum.reserved += shard.reserved
         }
     }
 
-    /// `Σ closed` over every listener and shard.
-    func closedTotal() -> Int {
-        closed.reduce(0) { sum, shard in
-            for count in shard { sum += count }
+    /// Moves every shard's credit back into the pool.
+    private func sweep(_ state: inout State) {
+        var swept = 0
+        counts.forEach { shard in
+            swept += shard.credit
+            shard.credit = 0
         }
+        state.pool += swept
     }
 
-    /// Re-sums ``closed`` into `state`.
-    func sumClosed(_ state: inout State) {
-        state.knownClosed = closedTotal()
-        state.sinceSummed = 0
-    }
-
-    /// Whether a slot is free, summing ``closed`` only when the estimate says none is.
-    func hasFreeSlot(_ state: inout State) -> Bool {
-        if state.taken - state.knownClosed < limit { return true }
-        sumClosed(&state)
-        return state.taken - state.knownClosed < limit
+    /// Takes a slot for the calling thread's shard from the pool (sweeping the shards first
+    /// when it is empty), with a batch of credit besides when there is room. False when no
+    /// slot is free or the generation stops admitting.
+    private func drawSlot(_ state: inout State, reserving: Bool, listener index: Int) -> Bool {
+        guard state.admitting else { return false }
+        if state.pool == 0 { sweep(&state) }
+        guard state.pool > 0 else { return false }
+        let batch = max(1, min(Self.maxBatch, state.pool / 64))
+        state.pool -= batch
+        counts.withCurrent { shard in
+            shard.credit += batch - 1
+            if reserving { shard.reserved += 1 } else { shard.accepted[index] += 1 }
+        }
+        // The peak: summed when it may have risen, at most every `maxBatch` draws while the
+        // pool is large (batches of one, near the limit, sum every time).
+        state.drawsSinceSum += 1
+        if limit - state.pool > state.peakOpen && (batch == 1 || state.drawsSinceSum >= Self.maxBatch) {
+            state.drawsSinceSum = 0
+            state.peakOpen = max(state.peakOpen, sums().open)
+        }
+        return true
     }
 
     /// Admits a connection from listener `index` (its slot reserved before, or taken now).
-    /// False when the generation stops admitting or, unreserved, is at the limit.
+    /// False when the generation stops admitting or, unreserved, no slot is free.
     func admit(listener index: Int, reserved: Bool) -> Bool {
-        state.withLock { state -> Bool in
-            guard state.admitting else { return false }
+        guard admitting.load(ordering: .relaxed) else { return false }
+        let admitted = counts.withCurrent { shard -> Bool in
             if reserved {
-                state.reserved -= 1
+                shard.reserved -= 1
             } else {
-                guard hasFreeSlot(&state) else {
-                    state.refused += 1
-                    state.perListener[index].refused += 1
-                    return false
-                }
-                state.taken += 1
+                guard shard.credit > 0 else { return false }
+                shard.credit -= 1
             }
-            state.accepted += 1
-            state.perListener[index].accepted += 1
-            state.sinceSummed += 1
-            if state.openEstimate > state.peakOpen {
-                if state.sinceSummed >= Self.peakSumInterval { sumClosed(&state) }
-                state.peakOpen = max(state.peakOpen, state.openEstimate)
-            }
+            shard.accepted[index] += 1
             return true
         }
+        if admitted { return true }
+        if state.withLock({ drawSlot(&$0, reserving: false, listener: index) }) { return true }
+        counts.withCurrent { $0.refused[index] += 1 }
+        return false
     }
 
     /// Reserves a connection slot, waiting while ``ServerConfiguration/maxConnections`` are
     /// open. Returns false when it stops admitting or the task is cancelled.
     func reserveSlot() async -> Bool {
+        guard admitting.load(ordering: .relaxed) else { return false }
+        let fromCredit = counts.withCurrent { shard -> Bool in
+            guard shard.credit > 0 else { return false }
+            shard.credit -= 1
+            shard.reserved += 1
+            return true
+        }
+        if fromCredit { return true }
         let id = state.withLock { state -> UInt64 in
             defer { state.nextWaiterID &+= 1 }
             return state.nextWaiterID
@@ -1051,17 +1180,16 @@ final class ListenerGeneration: Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 let immediate = state.withLock { state -> Bool? in
                     guard state.admitting, !Task.isCancelled else { return false }
-                    if state.taken - state.knownClosed >= limit {
-                        // Raise the flag before summing: a connection that closes after the
-                        // sum sees it and hands its slot over.
+                    if state.pool == 0 {
+                        // Raise the flag before sweeping: a connection that closes after the
+                        // sweep passed its shard sees it and hands its slot over.
                         slotWaiting.store(true, ordering: .sequentiallyConsistent)
                     }
-                    if hasFreeSlot(&state) {
-                        state.taken += 1
-                        state.reserved += 1
+                    if drawSlot(&state, reserving: true, listener: 0) {
                         if state.capacityWaiters.isEmpty { slotWaiting.store(false, ordering: .sequentiallyConsistent) }
                         return true
                     }
+                    slotWaiting.store(true, ordering: .sequentiallyConsistent)
                     state.capacityWaiters[id] = continuation
                     return nil
                 }
@@ -1078,23 +1206,30 @@ final class ListenerGeneration: Sendable {
 
     /// Gives back a reserved slot that no connection used.
     func unreserve() {
-        let waiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
-            state.taken -= 1
-            state.reserved -= 1
-            return handOverSlot(&state)
+        counts.withCurrent { shard in
+            shard.reserved -= 1
+            shard.credit += 1
         }
-        waiter?.resume(returning: true)
-        checkDrained()
+        slotFreed()
+        if retiring.load(ordering: .sequentiallyConsistent) { checkDrained() }
     }
 
-    /// A connection from listener `index` closed: counted on the calling thread's shard.
+    /// A connection from listener `index` closed: counted, and its slot given back, on the
+    /// calling thread's shard.
     func connectionClosed(listener index: Int) {
-        closed.withCurrent { $0[index] += 1 }
-        if slotWaiting.load(ordering: .sequentiallyConsistent) {
-            let waiter = state.withLock { handOverSlot(&$0) }
-            waiter?.resume(returning: true)
+        counts.withCurrent { shard in
+            shard.closed[index] += 1
+            shard.credit += 1
         }
+        slotFreed()
         if retiring.load(ordering: .sequentiallyConsistent) { checkDrained() }
+    }
+
+    /// After a slot went back to a shard: hands it to a waiting accept loop, if there is one.
+    private func slotFreed() {
+        guard slotWaiting.load(ordering: .sequentiallyConsistent) else { return }
+        let waiter = state.withLock { handOverSlot(&$0) }
+        waiter?.resume(returning: true)
     }
 
     /// Gives a free slot, if there is one, to a waiting accept loop as a reservation.
@@ -1103,30 +1238,32 @@ final class ListenerGeneration: Sendable {
             slotWaiting.store(false, ordering: .sequentiallyConsistent)
             return nil
         }
-        guard state.admitting, hasFreeSlot(&state) else { return nil }
-        state.taken += 1
-        state.reserved += 1
+        guard drawSlot(&state, reserving: true, listener: 0) else { return nil }
         defer { if state.capacityWaiters.isEmpty { slotWaiting.store(false, ordering: .sequentiallyConsistent) } }
         return state.capacityWaiters.removeValue(forKey: id)
     }
 
     // MARK: Statistics
 
-    /// Counts now: `open` summed over the shards.
+    /// Counts now, summed over the shards.
     func totals() -> GenerationTotals {
-        let closed = closedTotal()
+        let sums = sums()
+        let open = max(0, sums.open)
         return state.withLock { state in
-            GenerationTotals(open: max(0, state.taken - state.reserved - closed), accepted: state.accepted,
-                             refused: state.refused, peakOpen: state.peakOpen)
+            state.peakOpen = max(state.peakOpen, open)
+            return GenerationTotals(open: open, accepted: sums.accepted.reduce(0, +),
+                                    refused: sums.refused.reduce(0, +), peakOpen: state.peakOpen)
         }
     }
 
-    /// Per-listener counts now: `open` summed over the shards.
+    /// Per-listener counts now, summed over the shards.
     func statistics() -> [ListenerStatistics] {
-        let closed = closedPerListener()
+        let sums = sums()
         var statistics = state.withLock { $0.perListener }
         for index in statistics.indices {
-            statistics[index].open = max(0, statistics[index].accepted - closed[index])
+            statistics[index].accepted = sums.accepted[index]
+            statistics[index].refused = sums.refused[index]
+            statistics[index].open = max(0, sums.accepted[index] - sums.closed[index])
         }
         return statistics
     }
@@ -1142,6 +1279,7 @@ final class ListenerGeneration: Sendable {
             state.grace = grace
             guard retirement == .shutdown else { return [] }
             state.admitting = false
+            admitting.store(false, ordering: .sequentiallyConsistent)
             defer { state.capacityWaiters = [:] }
             return Array(state.capacityWaiters.values)
         }
@@ -1152,16 +1290,14 @@ final class ListenerGeneration: Sendable {
         checkDrained()
     }
 
-    /// Triggers ``drained`` once retired with no accept loop and no connection left.
+    /// Triggers ``drained`` once retired with no accept loop, no reservation and no
+    /// connection left.
     func checkDrained() {
         guard !drained.isTriggered else { return }
-        let done = state.withLock { state -> Bool in
-            guard state.retirement != nil, state.activeAcceptLoops == 0 else { return false }
-            if state.taken == state.knownClosed { return true }
-            sumClosed(&state)
-            return state.taken == state.knownClosed
-        }
-        if done { drained.trigger() }
+        let ready = state.withLock { $0.retirement != nil && $0.activeAcceptLoops == 0 }
+        guard ready else { return }
+        let sums = sums()
+        if sums.open == 0 && sums.reserved == 0 { drained.trigger() }
     }
 }
 
