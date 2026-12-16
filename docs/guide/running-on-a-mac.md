@@ -214,7 +214,7 @@ server-sent events.
 | `http3.qpackMaxTableCapacity` | integer 0–1048576 | `0` | QPACK dynamic table offered to clients; `0` = static table only |
 | `http3.qpackBlockedStreams` | integer 0–1000 | `0` | Streams that may wait on QPACK inserts |
 | `http3.engineThreads` | integer 0–255 | `0` | ngtcp2 engine threads per listener; `0` = one per core. On macOS (NGTCP2 trait) the engines share the port through per-client connected UDP sockets (#0214); Network.framework ignores it |
-| `http3.packEngines` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): new clients go to one engine while it is less than 75% busy and a burst of new clients is small, then to the next, so a lightly loaded server runs on few engines (#0217). `false` spreads clients over every engine by address. Linux ignores it |
+| `http3.packEngines` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): new clients go to the lowest-numbered engine that is less than 75% busy and has not just taken a burst of new clients, so a server runs on as few engines as its load keeps busy (#0217, #0221). `false` spreads clients over every engine by address. Linux ignores it |
 | `http3.engine` | `"network"` or `"ngtcp2"` | `"ngtcp2"` when built in (Linux; macOS with the `NGTCP2` trait, #0214), else `"network"` | QUIC implementation (`ngtcp2` on macOS needs the `NGTCP2` trait) |
 | `http3.enabled` | bool | `true` | `false` turns it off |
 

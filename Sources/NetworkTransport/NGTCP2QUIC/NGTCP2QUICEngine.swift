@@ -396,8 +396,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // Datagrams other engines forwarded (#0186, #0209).
             forwarded.popAll { datagram in
                 #if !os(Linux)
-                // #0217: an engine that took a routed path while busy; shard 0 moves its cursor on.
-                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source)) ?? () }
+                // #0217: an engine that took a routed path while busy; shard 0 holds it for a while.
+                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source), now: Libc.uptimeNanoseconds()) ?? () }
                 #endif
                 var remote = datagram.remote
                 var local = datagram.local
@@ -590,7 +590,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     }
 
     func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
-                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false) {
+                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false, ownPath: Bool = false) {
         let bytes = packet.baseAddress!.assumingMemoryBound(to: UInt8.self)
         var versionCID = ngtcp2_version_cid()
         let decoded = ngtcp2_pkt_decode_version_cid(&versionCID, bytes, packet.count, Int(QUICConnectionID.serverLength))
@@ -605,7 +605,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             #else
             // macOS (#0214, #0217): Initials too, to the engine shard 0 chooses for the path
             // (NGTCP2QUICEngine+Darwin.swift).
-            let (owner, toRoute) = owner(of: bytes, versionCID: versionCID, remote: remote, local: local)
+            let (owner, toRoute) = owner(of: bytes, versionCID: versionCID, remote: remote, local: local, ownPath: ownPath)
             let kind: ForwardedDatagram.Kind = toRoute ? .route : .datagram
             #endif
             if owner != Int(shard) {

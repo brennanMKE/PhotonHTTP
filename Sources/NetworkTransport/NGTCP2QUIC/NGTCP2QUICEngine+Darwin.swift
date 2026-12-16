@@ -26,20 +26,20 @@ import HTTPCore
 /// packets from an address a connection migrated to. It forwards each to its owner through that
 /// engine's single-producer ring: once or twice per path, not per request.
 ///
-/// ## Packing paths onto few engines (#0217)
+/// ## Packing paths onto few engines (#0217, #0221)
 ///
 /// Shard 0 chooses the engine of each new path once (``QUICPathRouter``) and remembers it while
-/// the path's datagrams can still reach shard 0. New paths go to one engine, the router's
-/// *cursor*, while that engine is less than ``LoopLoad/keepThreshold`` busy (time not blocked in
-/// `kevent`, ``LoopLoad``), and to the next engine once it is not: the way the kqueue loops
-/// pass the accept turn (#0211). An engine that accepts a routed connection while busy tells
-/// shard 0 so through its existing ring into shard 0 (``ForwardedDatagram/Kind/busy``), without
-/// waking it. A burst of new paths (more than ``QUICPathRouter/burstLimit`` within a
-/// millisecond) moves the turn on too: it arrives faster than any busy share can show, and
-/// connections never move once placed. Every engine measures only itself; nothing is shared
-/// but the rings. A lightly loaded server so runs on one or two engines, and pays one engine's
-/// sleeps and wake-ups per request instead of every engine's; under load the turn moves on and
-/// every engine works.
+/// the path's datagrams can still reach shard 0. A new path goes to the lowest-numbered engine
+/// that is not held. An engine is held for a while once it is ``LoopLoad/keepThreshold`` busy
+/// (time not blocked in `kevent`, ``LoopLoad``): shard 0 checks its own share, and another
+/// engine that accepts a routed connection while busy tells shard 0 so through its existing
+/// ring into shard 0 (``ForwardedDatagram/Kind/busy``), without waking it. A burst of new paths
+/// (more within a millisecond than ``QUICPathRouter/burstLimit`` and than twice the recent rate)
+/// holds an engine for the rest of the millisecond once it took its share: a burst arrives
+/// faster than any busy share can show, and connections never move once placed. Every engine
+/// measures only itself; nothing is shared but the rings. A lightly loaded server so runs on
+/// one or two engines, and pays one engine's sleeps and wake-ups per request instead of every
+/// engine's; under load more engines are busy and new paths go further up.
 /// ``QUICConfiguration/packEngines`` false restores #0214's spread by a hash of the client
 /// address.
 ///
@@ -109,7 +109,10 @@ extension NGTCP2QUICEngine {
                 // Never treated as this path's: routed (or forwarded) by its own address and ID.
                 dispatch(packet, remote: &other, remoteLength: otherLength, local: &local, localLength: localLength)
             } else {
-                dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength)
+                // From the path's client, on the socket this engine holds for the path: a new
+                // connection of the path starts here (#0221).
+                dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength,
+                         ownPath: !socket.isFree)
             }
             if socket.isClosed { return }
         }
@@ -133,20 +136,38 @@ extension NGTCP2QUICEngine {
     /// connection, the engine shard 0 chooses for its path (#0217; with packing off, the one
     /// its client address hashes to); otherwise the shard its server-issued destination ID
     /// names.
+    ///
+    /// `ownPath`: the datagram came from the client of a path whose connected socket this
+    /// engine holds. A packet that starts a connection then stays here (#0221): the kernel
+    /// delivers the path's datagrams to this engine's socket, and only one socket can be
+    /// connected to the path.
     func owner(of bytes: UnsafePointer<UInt8>, versionCID: ngtcp2_version_cid, remote: sockaddr_storage,
-               local: sockaddr_storage) -> (engine: Int, toRoute: Bool) {
+               local: sockaddr_storage, ownPath: Bool = false) -> (engine: Int, toRoute: Bool) {
         let count = shards.count
-        if bytes[0] & 0x80 == 0 || !Self.startsConnection(bytes[0], version: versionCID.version) {
+        let starts = bytes[0] & 0x80 != 0 && Self.startsConnection(bytes[0], version: versionCID.version)
+        if !starts {
             if versionCID.dcidlen == QUICConnectionID.serverLength, let dcid = versionCID.dcid, Int(dcid[0]) < count {
                 return (Int(dcid[0]), false)
             }
+        } else if ownPath {
+            return (Int(shard), false)
         }
         guard configuration.packEngines else { return (Int(QUICPathKey.hash(remote) % UInt64(count)), false) }
         // Only shard 0 chooses. Its router is mutated in place (a copy would copy its table).
         guard shard == 0, router != nil else { return (0, true) }
-        // Shard 0 itself holds the turn: its own load decides whether it keeps it.
-        if router!.cursor == 0 && !hasRoomForPath() { router!.engineIsBusy(0) }
-        return (router!.owner(of: QUICPathKey(remote: remote, local: local), now: Libc.uptimeNanoseconds()), false)
+        // Shard 0's own load counts like the other engines' reports.
+        let now = Libc.uptimeNanoseconds()
+        if !hasRoomForPath() { router!.engineIsBusy(0, now: now) }
+        // The destination ID tells a new connection from a reused client port apart from a
+        // later packet of a connection that already has an engine (#0221).
+        var connectionID: UInt64 = UInt64(versionCID.dcidlen) << 56
+        var serverShard = -1
+        if let dcid = versionCID.dcid {
+            for index in 0..<min(versionCID.dcidlen, 7) { connectionID |= UInt64(dcid[index]) << (8 * UInt64(index)) }
+            if versionCID.dcidlen == QUICConnectionID.serverLength { serverShard = Int(dcid[0]) }
+        }
+        return (router!.owner(of: QUICPathKey(remote: remote, local: local), connectionID: connectionID,
+                              serverShard: serverShard, now: now), false)
     }
 
     /// Whether this engine has room for another client path: less than
@@ -156,7 +177,7 @@ extension NGTCP2QUICEngine {
     }
 
     /// A connection on a path shard 0 routed here was accepted (#0217): if this engine is busy,
-    /// shard 0 moves its cursor on. Pushed onto this engine's ring in shard 0 without a wake-up:
+    /// shard 0 holds it (gives new paths to other engines for a while). Pushed onto this engine's ring in shard 0 without a wake-up:
     /// it matters only when shard 0 routes the next new path, and that datagram wakes it.
     func reportLoadAfterAccepting() {
         guard shard != 0, configuration.packEngines, shards.count > 1, !hasRoomForPath() else { return }
@@ -334,14 +355,25 @@ extension NGTCP2QUICEngine {
     }
 }
 
-/// Shard 0's choice of engine for new client paths (#0217). Engine-confined to shard 0.
+/// Shard 0's choice of engine for new client paths (#0217, #0221). Engine-confined to shard 0.
 ///
-/// A new path goes to the ``cursor`` engine, and the choice is remembered (``lifetime``) so the
-/// path's later Initials and 0-RTT packets, which reach shard 0 until the owner's connected
-/// socket takes the path over, go to the same engine: every connection of one path lives on
-/// one engine, the one that holds the path's socket. The cursor moves on when the cursor
-/// engine reports it is busy (``engineIsBusy(_:)``), and after ``burstLimit`` new paths within
-/// ``burstWindow``.
+/// A new path goes to the lowest-numbered engine that is not *held*, and the choice is
+/// remembered (``lifetime``) so the path's later Initials and 0-RTT packets, which reach shard 0
+/// until the owner's connected socket takes the path over, go to the same engine: every
+/// connection of one path lives on one engine, the one that holds the path's socket.
+///
+/// An engine is held for ``busyHold`` after it reports that it is busy (``engineIsBusy(_:now:)``),
+/// and for the rest of the current ``burstWindow`` once it took a burst of new paths in it. So
+/// a server runs on as few engines as its load keeps busy, and engines whose load eased take
+/// new paths again: the lowest ones are always tried first (#0221; #0217's turn went round all
+/// engines in order, so a steady stream of short connections used every engine).
+///
+/// A burst is more new paths within ``burstWindow`` than ``burstLimit`` or twice the recent
+/// rate (an average over about 8 windows), whichever is higher. A load generator opens all its
+/// connections within a fraction of a millisecond and keeps them, and a burst arrives faster
+/// than any busy share can show; spread by the limit, 16 such connections get 4 engines. A
+/// steady stream of new paths at the same rate (short connections) is not a burst: those go by
+/// busy share only (#0221).
 ///
 /// An entry that outlives the path is harmless: once the owner holds the path's connected
 /// socket, the kernel delivers the path's datagrams there and shard 0 no longer sees them; once
@@ -349,22 +381,27 @@ extension NGTCP2QUICEngine {
 /// served it.
 struct QUICPathRouter {
     let engineCount: Int
-    /// The engine new paths go to.
-    private(set) var cursor = 0
-    private var assignments: [QUICPathKey: (engine: Int, at: UInt64)] = [:]
+    private var assignments: [QUICPathKey: (engine: Int, at: UInt64, connectionID: UInt64)] = [:]
     /// Prune expired entries when the table reaches this size.
     private var pruneAt = Self.minimumPrune
-    /// New paths the cursor engine got in the current burst window, and when it started.
-    private var burstCount = 0
-    private var burstStart: UInt64 = 0
-    /// The most new paths the cursor engine gets within ``burstWindow`` before the turn moves
-    /// on. A burst of new paths arrives faster than any engine's busy share can show it: a load
-    /// generator opens all its connections within a fraction of a millisecond, and keeps them,
-    /// so where they land decides how many engines serve the run. A burst is taken as load
-    /// ahead of time. Measured on an M4 Pro with oha (`issues/0217.md`): 4 gives a 16-connection
-    /// burst 4 engines (110k req/s, the 4-engine rate); 8 gives it 2 (90k).
+    /// Until when each engine takes no new paths (busy, or full for the current burst window).
+    private var heldUntil: [UInt64]
+    /// The current burst window: when it started, new paths in it, and those the last chosen
+    /// engine got in it.
+    private var windowStart: UInt64 = 0
+    private var windowCount = 0
+    private var engineCountInWindow = 0
+    private var lastChosen = -1
+    /// New paths per window, an exponential average over about 8 windows, in 1/256ths.
+    private var rate: UInt64 = 0
+    /// The fewest new paths an engine gets within ``burstWindow`` before the next one gets them:
+    /// with 4, a burst of 16 long-lived connections gets 4 engines (#0217: 110k req/s with oha;
+    /// 8 gave it 2 engines, 90k).
     static let burstLimit = 4
     static let burstWindow: UInt64 = 1_000_000
+    /// How long an engine that reported busy takes no new paths: two of its busy-share windows
+    /// (``LoopLoad/window``). Still busy after, it reports again on the next path it gets.
+    static let busyHold: UInt64 = 2_000_000
     /// How long a choice is remembered after the path's last datagram reached shard 0: longer
     /// than a client retransmits its first Initial.
     static let lifetime: UInt64 = 10_000_000_000
@@ -373,39 +410,71 @@ struct QUICPathRouter {
     init(engineCount: Int) {
         precondition(engineCount > 0)
         self.engineCount = engineCount
+        heldUntil = Array(repeating: 0, count: engineCount)
     }
 
     /// Paths remembered (tests).
     var count: Int { assignments.count }
 
-    /// The engine that owns `path`: the one chosen earlier, or the cursor (remembered).
-    mutating func owner(of path: QUICPathKey, now: UInt64) -> Int {
-        if let known = assignments[path], now &- known.at < Self.lifetime {
-            assignments[path] = (known.engine, now)
+    /// The engine a new path would get at `now` (tests).
+    func nextEngine(now: UInt64) -> Int { choose(now: now) }
+
+    /// The engine that owns a packet that may start a connection on `path`: the one chosen
+    /// earlier for the same connection (`connectionID`, from its destination ID, or a
+    /// server-issued ID naming that engine, `serverShard`), or the lowest engine not held
+    /// (remembered). A new connection from a client port that an ended connection used is
+    /// placed like any new path (#0221): under connection churn most client ports come back
+    /// within ``lifetime``, and sending each to its old engine spread them over every engine
+    /// whatever the load. A connection that shares a path with a live one never gets here: its
+    /// packets reach the engine holding the path's socket, which keeps it.
+    mutating func owner(of path: QUICPathKey, connectionID: UInt64 = 0, serverShard: Int = -1, now: UInt64) -> Int {
+        if let known = assignments[path], now &- known.at < Self.lifetime,
+           known.connectionID == connectionID || known.engine == serverShard {
+            assignments[path] = (known.engine, now, known.connectionID)
             return known.engine
         }
         if assignments.count >= pruneAt { prune(now: now) }
-        if now &- burstStart >= Self.burstWindow {
-            burstStart = now
-            burstCount = 0
-        } else if burstCount >= Self.burstLimit {
-            advance(now: now)
+        let elapsed = now &- windowStart
+        if elapsed >= Self.burstWindow {
+            // Close the window (and any empty ones since) into the average.
+            let windows = min(elapsed / Self.burstWindow, 64)
+            rate = (rate * 7 + UInt64(windowCount) << 8) / 8
+            for _ in 1..<max(windows, 1) { rate = rate * 7 / 8 }
+            windowStart = now
+            windowCount = 0
+            engineCountInWindow = 0
         }
-        burstCount += 1
-        assignments[path] = (cursor, now)
-        return cursor
+        var engine = choose(now: now)
+        if engine != lastChosen {
+            lastChosen = engine
+            engineCountInWindow = 0
+        } else if engineCountInWindow >= max(Self.burstLimit, Int(rate >> 7)) {
+            // A burst: this engine is full until the window ends.
+            heldUntil[engine] = max(heldUntil[engine], windowStart &+ Self.burstWindow)
+            engine = choose(now: now)
+            lastChosen = engine
+            engineCountInWindow = 0
+        }
+        windowCount += 1
+        engineCountInWindow += 1
+        assignments[path] = (engine, now, connectionID)
+        return engine
     }
 
-    private mutating func advance(now: UInt64) {
-        cursor = (cursor + 1) % engineCount
-        burstStart = now
-        burstCount = 0
+    /// `engine` is busy: it takes no new paths for ``busyHold``.
+    mutating func engineIsBusy(_ engine: Int, now: UInt64) {
+        guard engine < engineCount else { return }
+        heldUntil[engine] = max(heldUntil[engine], now &+ Self.busyHold)
     }
 
-    /// `engine` is busy: if it holds the turn, the next engine gets new paths.
-    mutating func engineIsBusy(_ engine: Int) {
-        guard engine == cursor else { return }
-        advance(now: burstStart)
+    /// The lowest engine not held at `now`, or, when every engine is held, the one free soonest.
+    private func choose(now: UInt64) -> Int {
+        var soonest = 0
+        for engine in 0..<engineCount {
+            if heldUntil[engine] <= now { return engine }
+            if heldUntil[engine] < heldUntil[soonest] { soonest = engine }
+        }
+        return soonest
     }
 
     private mutating func prune(now: UInt64) {
