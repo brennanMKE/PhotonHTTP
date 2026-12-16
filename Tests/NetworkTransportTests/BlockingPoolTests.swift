@@ -306,7 +306,15 @@ import Testing
             #expect(inline(FileRegion.blockingReadSize) == FileRegion.wouldBlock, "not known to be cached yet")
             var buffer = ByteBuffer()
             let before = BlockingPool.shared.enqueuedJobs
-            let n = try await long.read(at: 4096, count: FileRegion.blockingReadSize, into: &buffer)
+            var n = try await long.read(at: 4096, count: FileRegion.blockingReadSize, into: &buffer)
+            #if os(Linux)
+            // The NOWAIT probe above may have started readahead, so the piece can be cached by
+            // now (read inline, correctly). Drop it again until a read has to wait.
+            for _ in 0..<5 where BlockingPool.shared.enqueuedJobs == before {
+                _ = posix_fadvise(file.rawValue, 0, 0, POSIX_FADV_DONTNEED)
+                n = try await long.read(at: 4096, count: FileRegion.blockingReadSize, into: &buffer)
+            }
+            #endif
             #expect(n > 0)
             #expect(BlockingPool.shared.enqueuedJobs > before, "the uncached piece went to the pool")
             #expect(WorkerThread.current == worker)
