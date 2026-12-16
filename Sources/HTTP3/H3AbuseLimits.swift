@@ -276,6 +276,9 @@ final class H3ConnectionRecord: Sendable {
     let idleSince = Atomic<UInt64>(0)
     /// Set once the tracker has told this connection to shut down for being idle too long.
     let evicted = Atomic<Bool>(false)
+    /// Set when the connection ended on another thread than the one whose shard registered it
+    /// (#0207): the record stays in that shard's table, skipped, until the shard compacts.
+    let closed = Atomic<Bool>(false)
     let evict: ShutdownSignal
     /// The tracker shard this connection is registered in.
     let shard: Int
@@ -322,57 +325,95 @@ final class H3ConnectionRecord: Sendable {
 /// (``H3AbuseLimits/maxIdleConnections``) and debug counters of what is alive, which tests use
 /// to check that cancelled requests leave no task or stream behind (#0104).
 ///
-/// ## No server-wide state per request (#0189)
+/// ## No server-wide state per request or per connection (#0189, #0207)
 ///
 /// Each connection keeps its idle-since instant and its counters in its own
 /// ``H3ConnectionRecord``; a request touches only that. The tracker is a registry of the live
-/// connections, sharded (per ``WorkerThread`` where the connection opens on a worker thread,
-/// else by the record's address) and touched only when a connection opens or closes. The idle
-/// limit is enforced by a sweep over the registry when a connection opens while more than
-/// ``H3AbuseLimits/maxIdleConnections`` connections are live: the longest-idle connections
-/// over the limit are told to shut down (GOAWAY, then `H3_NO_ERROR`). Sweeps under a flood
-/// run at most once per ``sweepInterval``. A connection that goes idle later is counted at the
-/// next sweep; its QUIC idle timeout closes it meanwhile. The counters read here are the sums
-/// over the live connections (and, for the cumulative QPACK counts, the ended ones), computed
-/// when read.
+/// connections with one shard per thread (``ThreadIndex``: the ngtcp2 engine or event loop
+/// that owns the connection by its worker index, other threads such as Network.framework's by
+/// an index of their own). A connection registers in its opening thread's shard, and a shard is
+/// written only by its own thread:
+///
+/// - Opening inserts the record into the own shard's table and adds to the shard's `opened`.
+/// - Closing on the same thread (always, on an engine or loop) removes it there. Closing on
+///   another thread (Network.framework's pool) flags the record `closed` and counts the close,
+///   and the ended connection's cumulative counters, in the closing thread's own shard; the
+///   owning shard drops flagged records when its table has doubled since it last compacted.
+/// - ``liveConnections`` is the sum of every shard's `opened` minus `closed`.
+///
+/// The idle limit is enforced by a sweep, merged over the shards (O(shards)), when a connection
+/// opens while more connections are live than ``H3AbuseLimits/maxIdleConnections``: the
+/// longest-idle connections over the limit are told to shut down (GOAWAY, then
+/// `H3_NO_ERROR`). An open does not read the other shards: each shard re-reads their counts at
+/// most once per ``idleCheckInterval`` and adds its own live count to that, and sweeps at most
+/// once per interval. So the limit can be passed for up to one interval (50 ms) per shard
+/// before a sweep notices; a connection that goes idle later is counted at the next sweep, and
+/// its QUIC idle timeout closes it meanwhile. The counters read here are the sums over the live
+/// connections (and, for the cumulative QPACK counts, the ended ones), computed when read.
 public final class H3ConnectionTracker: Sendable {
     struct ShardState {
         var connections: [ObjectIdentifier: H3ConnectionRecord] = [:]
-        /// Cumulative counts of the connections that ended.
+        /// Compact (drop records flagged `closed`) when the table reaches this size.
+        var compactAt = 16
+        /// Cumulative counts of the connections that ended on this shard's thread.
         var endedDynamicInserts = 0
         var endedDynamicSections = 0
         var evicted = 0
         var sendBufferHighWater = 0
+        /// Idle-limit bookkeeping, this shard's own (``Libc/uptimeNanoseconds()``).
+        var lastRefresh: UInt64 = 0
+        var lastSweep: UInt64 = 0
+        /// The other shards' live connections at `lastRefresh`.
+        var othersLive = 0
     }
 
     final class Shard: Sendable {
+        /// Taken by the shard's own thread per open (and per close on that thread), and by
+        /// sweeps and statistics, one shard at a time.
         let state = Mutex(ShardState())
-        /// `state.connections.count`, readable without the lock.
-        let live = Atomic<Int>(0)
+        /// Connections registered in this shard. Written only by the shard's thread.
+        let opened = Atomic<Int>(0)
+        /// Connections that ended on this shard's thread (wherever they opened). Written only
+        /// by the shard's thread.
+        let closed = Atomic<Int>(0)
+        // Keeps the next shard (written by another thread) off this one's cache lines.
+        private let padding: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+                              UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+        var live: Int { opened.load(ordering: .relaxed) &- closed.load(ordering: .relaxed) }
     }
 
-    /// Shards (``WorkerThread/capacity``, so each worker thread has its own).
-    static let shardCount = WorkerThread.capacity
-    /// The least time between two sweeps while the idle limit is under pressure.
+    /// Shards: one per ``ThreadIndex``.
+    static let shardCount = ThreadIndex.capacity
+    /// The default least time between two reads of the other shards, and between two sweeps,
+    /// per shard.
     static let sweepInterval: UInt64 = 50_000_000
 
     let shards: [Shard] = (0..<H3ConnectionTracker.shardCount).map { _ in Shard() }
-    /// When the last sweep ran (``Libc/uptimeNanoseconds()``). Only taken when a connection
-    /// opens while more connections are live than the idle limit allows.
-    private let lastSweep = Mutex<UInt64>(0)
+    /// Nanoseconds between a shard's reads of the other shards' counts, and between its sweeps.
+    let idleCheckInterval: UInt64
 
-    public init() {}
+    public init() {
+        idleCheckInterval = Self.sweepInterval
+    }
+
+    /// Tests use 0: every open re-reads the counts, so the limit is exact.
+    package init(idleCheckInterval: UInt64) {
+        self.idleCheckInterval = idleCheckInterval
+    }
 
     private func sum(_ value: (H3ConnectionRecord) -> Int, ended: (ShardState) -> Int = { _ in 0 }) -> Int {
         shards.reduce(0) { total, shard in
             total + shard.state.withLock { state in
-                state.connections.values.reduce(ended(state)) { $0 + value($1) }
+                state.connections.values.reduce(ended(state)) { total, record in
+                    record.closed.load(ordering: .acquiring) ? total : total + value(record)
+                }
             }
         }
     }
 
     /// Connections being served.
-    public var liveConnections: Int { shards.reduce(0) { $0 + $1.live.load(ordering: .relaxed) } }
+    public var liveConnections: Int { shards.reduce(0) { $0 + $1.live } }
     /// Request stream tasks running (admitted or rejected, until the stream is closed).
     public var liveRequestStreams: Int { sum { $0.requestStreams.load(ordering: .relaxed) } }
     /// Handler calls in progress (a `.stream` body writer counts until it returns).
@@ -407,53 +448,82 @@ public final class H3ConnectionTracker: Sendable {
 
     // MARK: Runner side
 
-    /// Registers a new connection (idle, since it has no request stream yet) and, when more
-    /// connections are live than `idleLimit`, sweeps for idle ones over the limit.
+    /// Registers a new connection (idle, since it has no request stream yet) in the calling
+    /// thread's shard and, when more connections are live than `idleLimit`, sweeps for idle
+    /// ones over the limit.
     func connectionStarted(evict: ShutdownSignal, idleLimit: Int?) -> H3ConnectionRecord {
         let record = H3ConnectionRecord(evict: evict, shard: Self.shardIndex(for: evict))
         record.becameIdle()
         let shard = shards[record.shard]
-        shard.state.withLock { state in
+        let interval = idleCheckInterval
+        let sweepDue = shard.state.withLock { state -> Bool in
             state.connections[ObjectIdentifier(record)] = record
-            shard.live.store(state.connections.count, ordering: .relaxed)
+            if state.connections.count >= state.compactAt { Self.compact(&state) }
+            shard.opened.wrappingAdd(1, ordering: .relaxed)
+            guard let idleLimit else { return false }
+            let now = Libc.uptimeNanoseconds()
+            let own = shard.live
+            if state.lastRefresh == 0 || now &- state.lastRefresh >= interval {
+                state.lastRefresh = now
+                state.othersLive = liveConnections &- own
+            }
+            guard state.othersLive &+ own > idleLimit,
+                  state.lastSweep == 0 || now &- state.lastSweep >= interval else { return false }
+            state.lastSweep = now
+            return true
         }
-        if let idleLimit, liveConnections > idleLimit { sweep(limit: idleLimit) }
+        if sweepDue, let idleLimit { sweep(limit: idleLimit) }
         return record
     }
 
     func connectionEnded(_ record: H3ConnectionRecord, sendBufferHighWater: Int) {
+        let here = ThreadIndex.current
+        if let here, here != record.shard {
+            // Opened on another thread's shard: leave its table to its own thread.
+            record.closed.store(true, ordering: .releasing)
+            let shard = shards[here]
+            shard.state.withLock { state in Self.addEnded(record, sendBufferHighWater, to: &state) }
+            shard.closed.wrappingAdd(1, ordering: .relaxed)
+            return
+        }
+        // Its own shard (or, with no thread index, the shard it registered in).
         let shard = shards[record.shard]
         shard.state.withLock { state in
             state.connections.removeValue(forKey: ObjectIdentifier(record))
-            shard.live.store(state.connections.count, ordering: .relaxed)
-            state.endedDynamicInserts += record.dynamicInserts.load(ordering: .relaxed)
-            state.endedDynamicSections += record.dynamicSections.load(ordering: .relaxed)
-            state.sendBufferHighWater = Swift.max(state.sendBufferHighWater, sendBufferHighWater)
+            Self.addEnded(record, sendBufferHighWater, to: &state)
         }
+        shard.closed.wrappingAdd(1, ordering: .relaxed)
     }
 
-    /// The shard for a connection opening on the calling thread: the worker's own, else one
-    /// picked by the address of the connection's own `object`.
+    private static func addEnded(_ record: H3ConnectionRecord, _ sendBufferHighWater: Int, to state: inout ShardState) {
+        state.endedDynamicInserts += record.dynamicInserts.load(ordering: .relaxed)
+        state.endedDynamicSections += record.dynamicSections.load(ordering: .relaxed)
+        state.sendBufferHighWater = Swift.max(state.sendBufferHighWater, sendBufferHighWater)
+    }
+
+    /// Drops the records of connections that ended on another thread; amortized O(1) per open.
+    private static func compact(_ state: inout ShardState) {
+        state.connections = state.connections.filter { !$0.value.closed.load(ordering: .acquiring) }
+        state.compactAt = Swift.max(16, state.connections.count * 2)
+    }
+
+    /// The shard for a connection opening on the calling thread: its own (``ThreadIndex``),
+    /// else (more threads than indices) one picked by the address of the connection's own
+    /// `object`.
     static func shardIndex(for object: AnyObject) -> Int {
-        if let worker = WorkerThread.current { return worker % shardCount }
+        if let index = ThreadIndex.current { return index }
         let address = UInt(bitPattern: ObjectIdentifier(object))
         return Int(truncatingIfNeeded: ((address >> 4) ^ (address >> 12)) % UInt(shardCount))
     }
 
-    /// Tells the longest-idle connections over `limit` to shut down. At most one sweep runs at
-    /// a time, and at most one per ``sweepInterval``.
-    func sweep(limit: Int, force: Bool = false) {
-        let now = Libc.uptimeNanoseconds()
-        let due: Bool = lastSweep.withLockIfAvailable { last in
-            guard force || last == 0 || now &- last >= Self.sweepInterval else { return false }
-            last = now
-            return true
-        } ?? false
-        guard due else { return }
+    /// Tells the longest-idle connections over `limit` to shut down, merging every shard's
+    /// table one lock at a time. Runs at most once per ``idleCheckInterval`` per shard, only
+    /// while the limit is passed.
+    func sweep(limit: Int) {
         var idle: [(since: UInt64, record: H3ConnectionRecord)] = []
         for shard in shards {
             shard.state.withLock { state in
-                for record in state.connections.values {
+                for record in state.connections.values where !record.closed.load(ordering: .acquiring) {
                     let since = record.idleSince.load(ordering: .relaxed)
                     if since != 0 && !record.evicted.load(ordering: .relaxed) { idle.append((since, record)) }
                 }

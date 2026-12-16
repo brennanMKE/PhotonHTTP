@@ -183,7 +183,28 @@ import Testing
         let limiter = FailureLimiter(maximumFailures: 2, window: 60, capacity: 100)
         #expect(limiter.capacity == 128)
         for i in 0..<10_000 { limiter.recordFailure(peer: "10.\(i / 65536).\(i / 256 % 256).\(i % 256)", now: 1) }
-        #expect(limiter.buckets.withLock { $0.count } == 128)
+        // Every bucket is full: a new peer shares a blocked bucket (stricter, never looser).
+        #expect(limiter.retryAfter(peer: "192.0.2.1", now: 1) == 60)
+        #expect(limiter.retryAfter(peer: "192.0.2.1", now: 61) == 0)
+    }
+
+    /// #0207: buckets are atomic words updated by compare-and-swap; failures recorded from
+    /// many threads at once are all counted, and checks take no lock.
+    @Test func concurrentFailuresAreAllCounted() async {
+        let limiter = FailureLimiter(maximumFailures: 1000, window: 60, capacity: 64)
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask { for _ in 0..<100 { limiter.recordFailure(peer: "198.51.100.7", now: 5) } }
+            }
+        }
+        #expect(limiter.retryAfter(peer: "198.51.100.7", now: 5) == 0)
+        for _ in 0..<199 { limiter.recordFailure(peer: "198.51.100.7", now: 5) }
+        #expect(limiter.retryAfter(peer: "198.51.100.7", now: 5) == 0)
+        limiter.recordFailure(peer: "198.51.100.7", now: 6)
+        #expect(limiter.retryAfter(peer: "198.51.100.7", now: 6) == 59)
+        // A new window starts after the old one ends.
+        limiter.recordFailure(peer: "198.51.100.7", now: 65)
+        #expect(limiter.retryAfter(peer: "198.51.100.7", now: 65) == 0)
     }
 }
 

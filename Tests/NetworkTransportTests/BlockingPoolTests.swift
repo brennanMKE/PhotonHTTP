@@ -275,27 +275,58 @@ import Testing
         #expect(BlockingPool.shared.threadCount >= 1)
     }
 
-    /// A long file region is read on the pool, a short one inline; both read the right bytes.
+    /// A long file region is read on the pool when its data may not be in the page cache, and
+    /// inline when it is (#0207); a short one is always inline. All read the right bytes.
     @Test(.timeLimit(.minutes(1)))
     func fileRegionReadsLongRegionsOnThePool() async throws {
-        let url = FileManager.default.temporaryDirectory.appending(path: "sws-blocking-\(UInt64.random(in: 0...UInt64.max))")
+        // In the package (a disk file system on Linux, where /tmp is often tmpfs, so dropping
+        // the file from the page cache works).
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: ".build")
+        let url = directory.appending(path: "sws-blocking-\(UInt64.random(in: 0...UInt64.max))")
         defer { try? FileManager.default.removeItem(at: url) }
         let size = Int(FileRegion.inlineReadLimit) + 4096
         let bytes = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }
         try Data(bytes).write(to: url)
         let file = try OwnedFileDescriptor.openForReading(path: url.path)
+        #if os(Linux)
+        // Written back and dropped from the page cache, so the first read must wait for the disk.
+        _ = fsync(file.rawValue)
+        _ = posix_fadvise(file.rawValue, 0, 0, POSIX_FADV_DONTNEED)
+        #endif
         try await Self.onEventLoop { worker in
             let long = FileRegion(file: file, offset: 0, length: Int64(size))
             let short = FileRegion(file: file, offset: 100, length: 1000)
             #expect(long.readsOnBlockingPool)
             #expect(!short.readsOnBlockingPool)
+            // Whether a piece would be read inline, asked on this thread (other suites use the
+            // shared pool at the same time, so its job count can't tell).
+            let probe = UnsafeMutableRawBufferPointer.allocate(byteCount: FileRegion.blockingReadSize, alignment: 16)
+            defer { probe.deallocate() }
+            func inline(_ count: Int) -> Int { FileRegion.readIfCached(file, probe, count, 4096) }
+            #expect(inline(FileRegion.blockingReadSize) == FileRegion.wouldBlock, "not known to be cached yet")
             var buffer = ByteBuffer()
             let before = BlockingPool.shared.enqueuedJobs
             let n = try await long.read(at: 4096, count: FileRegion.blockingReadSize, into: &buffer)
-            #expect(n == FileRegion.blockingReadSize)
-            #expect(BlockingPool.shared.enqueuedJobs > before)
+            #expect(n > 0)
+            #expect(BlockingPool.shared.enqueuedJobs > before, "the uncached piece went to the pool")
             #expect(WorkerThread.current == worker)
             buffer.withUnsafeReadableBytes { #expect(Array($0) == Array(bytes[4096..<(4096 + n)])) }
+            // Now in the page cache: read inline (RWF_NOWAIT on Linux, this thread's record of
+            // what it read through the pool on Apple platforms).
+            #expect(inline(n) == n, "a page-cache hit is read inline")
+            #expect(Array(UnsafeRawBufferPointer(rebasing: probe[0..<n])) == Array(bytes[4096..<(4096 + n)]))
+            let again = try await long.read(at: 4096, count: n, into: &buffer)
+            #expect(again == n)
+            buffer.withUnsafeReadableBytes { #expect(Array($0) == Array(bytes[4096..<(4096 + n)])) }
+            // Another thread has its own record (Apple platforms; Linux asks the kernel).
+            #if !os(Linux)
+            let elsewhere = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                Thread {
+                    continuation.resume(returning: RecentReads.covers(file, offset: 4096, count: n))
+                }.start()
+            }
+            #expect(!elsewhere)
+            #endif
             let m = try await short.read(at: 100, count: 1000, into: &buffer)
             #expect(m == 1000)
             buffer.withUnsafeReadableBytes { #expect(Array($0) == Array(bytes[100..<1100])) }

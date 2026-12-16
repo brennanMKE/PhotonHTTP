@@ -6,12 +6,13 @@ import Synchronization
 ///
 /// No lock per request (#0194): health is a few atomics per upstream, read with plain loads
 /// and written only when it changes (a failure, the first success after failures, an active
-/// check that flips). The round-robin position is per worker thread (``WorkerThread``, the
-/// epoll loops on Linux), touched only by that thread, each starting at a different upstream;
-/// other threads (macOS until it has loop executors) share one atomic position.
+/// check that flips). The round-robin position is per thread (``ThreadIndex``: the event
+/// loops by their worker index, Network.framework's queues and other threads by their own,
+/// #0207), touched only by that thread, each starting at a different upstream. A thread
+/// without an index starts from the clock. No position is shared.
 final class UpstreamBalancer: @unchecked Sendable {
     // @unchecked: `health` is only accessed through its atomics; `rotation[i * stride]` only
-    // by worker thread `i`.
+    // by the thread holding ThreadIndex `i`.
 
     /// Words per upstream and per worker row (128 bytes: one row per cache line pair).
     static let stride = 16
@@ -26,7 +27,6 @@ final class UpstreamBalancer: @unchecked Sendable {
     private let epoch = ContinuousClock.now
     private let health: UnsafeMutablePointer<Atomic<Int64>>
     private let rotation: UnsafeMutablePointer<Int>
-    private let sharedNext = Atomic<Int>(0)
 
     init(count: Int, policy: UpstreamHealthPolicy) {
         self.count = count
@@ -37,18 +37,18 @@ final class UpstreamBalancer: @unchecked Sendable {
         for i in 0..<words {
             (health + i).initialize(to: Atomic(i % Self.stride == Self.downUntil ? Self.notDown : 0))
         }
-        let rows = WorkerThread.capacity * Self.stride
+        let rows = ThreadIndex.capacity * Self.stride
         rotation = UnsafeMutableRawPointer.allocate(byteCount: rows * MemoryLayout<Int>.stride, alignment: 128)
             .bindMemory(to: Int.self, capacity: rows)
-        for worker in 0..<WorkerThread.capacity {
-            for word in 0..<Self.stride { (rotation + worker * Self.stride + word).initialize(to: worker) }
+        for thread in 0..<ThreadIndex.capacity {
+            for word in 0..<Self.stride { (rotation + thread * Self.stride + word).initialize(to: thread) }
         }
     }
 
     deinit {
         health.deinitialize(count: max(1, count) * Self.stride)
         health.deallocate()
-        rotation.deinitialize(count: WorkerThread.capacity * Self.stride)
+        rotation.deinitialize(count: ThreadIndex.capacity * Self.stride)
         rotation.deallocate()
     }
 
@@ -68,15 +68,14 @@ final class UpstreamBalancer: @unchecked Sendable {
     func order(now: ContinuousClock.Instant = .now) -> [Int] {
         guard count > 1 else { return count == 1 ? [0] : [] }
         let start: Int
-        if let worker = WorkerThread.current {
-            let position = rotation + worker &* Self.stride
+        let time = nanoseconds(now)
+        if let thread = ThreadIndex.current {
+            let position = rotation + thread &* Self.stride
             start = position.pointee % count
             position.pointee = (start + 1) % count
         } else {
-            let old = sharedNext.wrappingAdd(1, ordering: .relaxed).oldValue
-            start = (old % count + count) % count
+            start = Int(truncatingIfNeeded: (UInt64(bitPattern: time) >> 10) % UInt64(count))
         }
-        let time = nanoseconds(now)
         var healthy: [Int] = []
         healthy.reserveCapacity(count)
         for offset in 0..<count {
@@ -87,13 +86,20 @@ final class UpstreamBalancer: @unchecked Sendable {
         return (0..<count).map { (start + $0) % count }
     }
 
+    /// Sets the calling thread's next start position (tests: a thread's rotation otherwise
+    /// starts at its own index).
+    func rotate(to position: Int) {
+        guard let thread = ThreadIndex.current else { return }
+        rotation[thread &* Self.stride] = position
+    }
+
     /// The upstream the next request would start with, without advancing the rotation (for
     /// upgrade checks that usually do not send anything).
     func peek(now: ContinuousClock.Instant = .now) -> Int? {
         guard count > 1 else { return count == 1 ? 0 : nil }
-        let next = WorkerThread.current.map { rotation[$0 &* Self.stride] } ?? sharedNext.load(ordering: .relaxed)
-        let start = (next % count + count) % count
         let time = nanoseconds(now)
+        let next = ThreadIndex.current.map { rotation[$0 &* Self.stride] } ?? Int(truncatingIfNeeded: UInt64(bitPattern: time) >> 10)
+        let start = (next % count + count) % count
         for offset in 0..<count where isUp((start + offset) % count, at: time) {
             return (start + offset) % count
         }

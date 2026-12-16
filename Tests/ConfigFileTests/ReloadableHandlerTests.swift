@@ -178,6 +178,21 @@ import Testing
         #expect(MiddlewareChainInspector.connectionObservers(in: reloadable).count == 1)
     }
 
+    /// #0207: a connection start reads the protocols from its shard's current generation,
+    /// found once per generation, without the handler's lock (held here: taking it again
+    /// would trap), on any thread.
+    @Test func extendedConnectProtocolsTakeNoSharedLock() async {
+        let reloadable = ReloadableHandler(EitherHandler<WebSocketLike, Probe>.first(WebSocketLike()))
+        let held = reloadable.state.withLock { _ in reloadable.extendedConnectProtocols }
+        #expect(held == ["websocket"])
+        reloadable.replace(with: .second(Probe(tag: "b", status: .ok, events: Events())))
+        let elsewhere = await withCheckedContinuation { (continuation: CheckedContinuation<[String], Never>) in
+            Thread { continuation.resume(returning: reloadable.extendedConnectProtocols) }.start()
+        }
+        #expect(elsewhere.isEmpty)
+        #expect(reloadable.state.withLock { _ in reloadable.extendedConnectProtocols }.isEmpty)
+    }
+
     @Test func reloadOnlyKeysAreNotReportedAsRestartChanges() {
         let old = ServerSettings()
         var next = old

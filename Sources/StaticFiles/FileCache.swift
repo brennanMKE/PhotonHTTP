@@ -22,7 +22,7 @@ import Synchronization
 /// A popular file lives in one shard, so if every request took the shard's lock, every core
 /// serving it would queue on that one lock (on Linux arm64 a contended `Mutex` spun in `wfe`
 /// and was a third of the server's CPU time). So every thread that looks something up first
-/// looks in its own front table (a row, ``ReaderThread``), which only that thread touches:
+/// looks in its own front table (a row, ``ThreadIndex``), which only that thread touches:
 /// a hit takes no lock and writes nothing shared. That covers the event loops (``WorkerThread``,
 /// epoll and kqueue) and every other thread too: Network.framework's queues (TLS and QUIC on
 /// macOS), the ngtcp2 engine threads and the global pool.
@@ -33,13 +33,23 @@ import Synchronization
 /// that revalidates. The shard lock is therefore taken on a miss, on a front-table eviction and
 /// at most about once per interval per thread per file, never per request.
 ///
+/// ## Negative entries (#0207)
+///
+/// A path with no file (`404`) is never put in the shared table, so without more every 404
+/// would take a shard lock (and run `realpath` on the blocking pool). After a lookup resolved
+/// to "not found", the thread that asked records a negative front entry
+/// (``rememberNotFound(_:key:now:)``): the hash, the raw path bytes and the time. Repeats of
+/// that path on that thread answer `404` from the row, without a lock or a hand-off, for one
+/// ``revalidationInterval``, the same staleness a cached file has (a file created meanwhile is
+/// found after at most that long). Negative entries live only in the per-thread rows.
+///
 /// Why not a table published through an atomic pointer: a reader that loads a class reference
 /// and retains it races with the writer releasing it, so it needs hazard pointers or epochs,
 /// and a per-entry atomic `validatedAt` is itself a cache line every reader writes. Per-thread
 /// rows need neither.
 final class FileCache: @unchecked Sendable {
     // @unchecked: the shards are Mutexes; row `i` (and `rows[i]`) is touched only by the thread
-    // that holds reader index `i` (``ReaderThread``), and by `deinit`.
+    // that holds thread index `i` (``ThreadIndex``), and by `deinit`.
     struct Slot {
         var validatedAt: UInt64
         let file: CachedFile
@@ -49,6 +59,10 @@ final class FileCache: @unchecked Sendable {
         var hash: UInt64 = 0
         var validatedAt: UInt64 = 0
         var file: CachedFile?
+        /// The raw path of a negative entry (no file: `404`); `nil` otherwise.
+        var notFoundKey: [UInt8]?
+
+        var isEmpty: Bool { file == nil && notFoundKey == nil }
     }
 
     struct ShardState {
@@ -69,6 +83,9 @@ final class FileCache: @unchecked Sendable {
         /// Due for revalidation; this caller does it.
         case stale(CachedFile)
         case miss
+        /// This thread found no file for the path less than an interval ago (#0207); the
+        /// caller still compares `key` with the request's path.
+        case notFound(key: [UInt8])
     }
 
     let shards: [Shard]
@@ -77,7 +94,7 @@ final class FileCache: @unchecked Sendable {
     let revalidationInterval: UInt64
     /// Front slots per row (a power of two).
     let rowSize: Int
-    /// One lazily allocated row per ``ReaderThread`` index.
+    /// One lazily allocated row per ``ThreadIndex`` index.
     private let rows: UnsafeMutablePointer<UnsafeMutablePointer<FrontSlot>?>
 
     init(maxEntries: Int, revalidationInterval interval: Duration) {
@@ -90,8 +107,8 @@ final class FileCache: @unchecked Sendable {
         var size = 16
         while size < min(maxEntries, 1024) { size &<<= 1 }
         rowSize = size
-        rows = .allocate(capacity: ReaderThread.capacity)
-        rows.initialize(repeating: nil, count: ReaderThread.capacity)
+        rows = .allocate(capacity: ThreadIndex.capacity)
+        rows.initialize(repeating: nil, count: ThreadIndex.capacity)
     }
 
     @inline(__always)
@@ -100,20 +117,20 @@ final class FileCache: @unchecked Sendable {
     }
 
     deinit {
-        for i in 0..<ReaderThread.capacity {
+        for i in 0..<ThreadIndex.capacity {
             guard let row = rows[i] else { continue }
             row.deinitialize(count: rowSize)
             UnsafeMutableRawPointer(row).deallocate()
         }
-        rows.deinitialize(count: ReaderThread.capacity)
+        rows.deinitialize(count: ThreadIndex.capacity)
         rows.deallocate()
     }
 
     /// The calling thread's row, allocated on its first lookup; `nil` only when the thread has
-    /// no reader index (more live threads than ``ReaderThread/capacity``).
+    /// no thread index (more live threads than ``ThreadIndex/capacity``).
     @inline(__always)
     private func row() -> UnsafeMutablePointer<FrontSlot>? {
-        guard let index = ReaderThread.current else { return nil }
+        guard let index = ThreadIndex.current else { return nil }
         if let row = rows[index] { return row }
         return allocateRow(index)
     }
@@ -141,12 +158,15 @@ final class FileCache: @unchecked Sendable {
         for i in 0..<Self.probe {
             let index = (base &+ i) & mask
             let slot = row + index
-            guard let file = slot.pointee.file else {
+            if slot.pointee.isEmpty {
                 if victimAge != 0 { victim = index; victimAge = 0 }
                 continue
             }
             if slot.pointee.hash == hash {
-                if now &- slot.pointee.validatedAt < interval { return .hit(file) }
+                if now &- slot.pointee.validatedAt < interval {
+                    if let file = slot.pointee.file { return .hit(file) }
+                    if let key = slot.pointee.notFoundKey { return .notFound(key: key) }
+                }
                 victim = index
                 break
             }
@@ -159,10 +179,34 @@ final class FileCache: @unchecked Sendable {
         switch lookup {
         case .hit(let file):
             row[victim] = FrontSlot(hash: hash, validatedAt: validatedAt, file: file)
-        case .stale, .miss:
+        case .stale, .miss, .notFound:
             if row[victim].hash == hash { row[victim] = FrontSlot() }
         }
         return lookup
+    }
+
+    /// Records in the calling thread's row that `key` (hashing to `hash`) has no file, as
+    /// of `now` (#0207). Only this thread's row is written: no lock. Allocates the key copy,
+    /// on the miss path only.
+    func rememberNotFound(_ hash: UInt64, key: Span<UInt8>, now: UInt64) {
+        guard let row = row() else { return }
+        let mask = rowSize &- 1
+        let base = Int(truncatingIfNeeded: hash) & mask
+        var victim = base
+        var victimAge = UInt64.max
+        for i in 0..<Self.probe {
+            let index = (base &+ i) & mask
+            let slot = row + index
+            if slot.pointee.hash == hash || slot.pointee.isEmpty { victim = index; break }
+            if slot.pointee.validatedAt < victimAge {
+                victim = index
+                victimAge = slot.pointee.validatedAt
+            }
+        }
+        var copy = [UInt8]()
+        copy.reserveCapacity(key.count)
+        for i in 0..<key.count { copy.append(key[i]) }
+        row[victim] = FrontSlot(hash: hash, validatedAt: now, file: nil, notFoundKey: copy)
     }
 
     /// The shard lookup; also returns the entry's `validatedAt` for a hit.

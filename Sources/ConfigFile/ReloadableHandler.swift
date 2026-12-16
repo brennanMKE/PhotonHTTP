@@ -150,6 +150,9 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
         let protocolObservers: ProtocolResponseObservers
         /// Triggers when the generation is retired.
         let retired = ShutdownSignal()
+        /// The chain's extended CONNECT protocols, found once (#0207): HTTP/2 and HTTP/3 ask
+        /// at every connection start.
+        let extendedConnectProtocols: [String]
 
         init(number: UInt64, handler: Handler) {
             self.number = number
@@ -157,12 +160,14 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
             self.components = MiddlewareChainInspector.serverComponents(in: handler)
             self.observers = ConnectionObservers(chain: handler)
             self.protocolObservers = ProtocolResponseObservers(chain: handler)
+            self.extendedConnectProtocols = MiddlewareChainInspector.extendedConnectProtocols(in: handler)
             super.init()
         }
     }
 
-    /// Taken by reloads, by ``run(server:)``, and by a connection of an old generation when
-    /// it closes; never by a connection of the current generation.
+    /// Taken by reloads, by ``run(server:)``, by a connection of an old generation when it
+    /// closes, and by ``current`` / ``liveHandlers`` (tests, SIGHUP log reopen); never by a
+    /// connection of the current generation (#0207: not by connection starts either).
     @usableFromInline
     struct State {
         /// Live generations, oldest first; the last is current.
@@ -349,11 +354,13 @@ public final class ReloadableHandler<Handler: HTTPHandler>: HTTPHandler, Connect
 /// #0135: HTTP/2 and HTTP/3 look for extended CONNECT providers (WebSockets, a proxy with a
 /// `websocket` mount) with ``MiddlewareChainInspector/extendedConnectProtocols(in:)`` when a
 /// connection starts. The wrapper answers for its current chain, so a reload that adds or
-/// removes one is seen by new connections. It is deliberately not a
+/// removes one is seen by new connections. Each generation finds its protocols once, and a
+/// connection reads them from its own shard's current generation (#0190's ``PerShard``), so a
+/// connection start takes no lock other connections take (#0207). It is deliberately not a
 /// ``MiddlewareChainContainer``: the server would then also find, and run a second time, the
 /// chain's components and observers that the wrapper already manages per generation.
 extension ReloadableHandler: ExtendedConnectProvider {
     public var extendedConnectProtocols: [String] {
-        MiddlewareChainInspector.extendedConnectProtocols(in: current)
+        shards.withCurrent { $0.current }.extendedConnectProtocols
     }
 }
