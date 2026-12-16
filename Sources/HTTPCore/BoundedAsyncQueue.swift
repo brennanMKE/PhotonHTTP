@@ -1,4 +1,4 @@
-import Synchronization
+public import Synchronization
 
 /// Thrown by ``BoundedAsyncQueue/send(_:)`` after ``BoundedAsyncQueue/finish()``.
 public struct BoundedAsyncQueueFinishedError: Error, Sendable, Equatable {
@@ -21,18 +21,30 @@ public struct BoundedAsyncQueueFinishedError: Error, Sendable, Equatable {
 public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence {
     public typealias Failure = Never
 
+    @usableFromInline
     struct Producer {
-        let id: UInt64
-        let element: Element
-        let continuation: CheckedContinuation<Void, any Error>
+        @usableFromInline let id: UInt64
+        @usableFromInline let element: Element
+        @usableFromInline let continuation: CheckedContinuation<Void, any Error>
+        @inlinable init(id: UInt64, element: Element, continuation: CheckedContinuation<Void, any Error>) {
+            self.id = id
+            self.element = element
+            self.continuation = continuation
+        }
     }
 
+    @usableFromInline
     struct Consumer {
-        let id: UInt64
-        let continuation: CheckedContinuation<Element?, Never>
+        @usableFromInline let id: UInt64
+        @usableFromInline let continuation: CheckedContinuation<Element?, Never>
+        @inlinable init(id: UInt64, continuation: CheckedContinuation<Element?, Never>) {
+            self.id = id
+            self.continuation = continuation
+        }
     }
 
     /// What `send` does after leaving the critical section.
+    @usableFromInline
     enum SendAction {
         case accepted
         case handOff(CheckedContinuation<Element?, Never>)
@@ -41,6 +53,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     }
 
     /// What `trySend` does after leaving the critical section.
+    @usableFromInline
     enum TrySendOutcome {
         case accepted
         case handOff(CheckedContinuation<Element?, Never>)
@@ -48,32 +61,34 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     }
 
     /// What `next` does after leaving the critical section.
+    @usableFromInline
     enum NextAction {
         case deliver(Element, resuming: CheckedContinuation<Void, any Error>?)
         case end
         case suspended
     }
 
+    @usableFromInline
     struct State {
         /// Ring buffer, preallocated to `capacity`, so steady-state traffic does not allocate.
-        var ring: [Element?]
-        var head = 0
-        var count = 0
-        var producers: [Producer] = []
-        var consumer: Consumer?
-        var finished = false
-        var nextID: UInt64 = 0
+        @usableFromInline var ring: [Element?]
+        @usableFromInline var head = 0
+        @usableFromInline var count = 0
+        @usableFromInline var producers: [Producer] = []
+        @usableFromInline var consumer: Consumer?
+        @usableFromInline var finished = false
+        @usableFromInline var nextID: UInt64 = 0
 
-        init(capacity: Int) {
+        @inlinable init(capacity: Int) {
             ring = Array(repeating: nil, count: capacity)
         }
 
-        mutating func makeID() -> UInt64 {
+        @inlinable mutating func makeID() -> UInt64 {
             nextID &+= 1
             return nextID
         }
 
-        mutating func push(_ element: Element) {
+        @inlinable mutating func push(_ element: Element) {
             assert(count < ring.count)
             var tail = head + count
             if tail >= ring.count { tail -= ring.count }
@@ -81,7 +96,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
             count += 1
         }
 
-        mutating func pop() -> Element {
+        @inlinable mutating func pop() -> Element {
             assert(count > 0)
             let element = ring[head].take()!
             head += 1
@@ -93,9 +108,11 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
 
     /// Maximum number of buffered elements.
     public let capacity: Int
+    @usableFromInline
     let state: Mutex<State>
 
     /// Creates a queue that buffers up to `capacity` elements (at least 1).
+    @inlinable
     public init(capacity: Int) {
         precondition(capacity >= 1, "BoundedAsyncQueue capacity must be at least 1")
         self.capacity = capacity
@@ -114,6 +131,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     ///
     /// - Throws: `CancellationError` if the task is cancelled before the element is accepted
     ///   (the element is dropped), or ``BoundedAsyncQueueFinishedError`` after `finish()`.
+    @inlinable
     public func send(_ element: Element) async throws {
         try Task.checkCancellation()
         let id = state.withLock { $0.makeID() }
@@ -162,6 +180,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     /// returns `true`. Returns `false`, dropping nothing from the queue, when it is full or
     /// finished: the caller decides what to do with `element` (an access log drops and counts
     /// it rather than block the request path, #0090).
+    @inlinable
     public func trySend(_ element: Element) -> Bool {
         let outcome: TrySendOutcome = state.withLock { state in
             if state.finished { return .rejected }
@@ -185,6 +204,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
 
     /// Rejects further sends. Elements already buffered or held by suspended producers are
     /// still delivered; after them, iteration returns `nil`.
+    @inlinable
     public func finish() {
         let consumer: Consumer? = state.withLock { state in
             state.finished = true
@@ -199,6 +219,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
 
     /// Removes the next element, suspending while the queue is empty. Returns `nil` once the
     /// queue is finished and drained, or if the calling task is cancelled while waiting.
+    @inlinable
     public func next() async -> Element? {
         let id = state.withLock { $0.makeID() }
         return await withTaskCancellationHandler {
@@ -242,6 +263,7 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     /// Removes the next buffered element without suspending, or returns `nil` when none is
     /// buffered. For a consumer that drains in bursts (an access log writer, #0090). Same
     /// single-consumer rule as ``next()``.
+    @inlinable
     public func tryNext() -> Element? {
         let taken: (Element, CheckedContinuation<Void, any Error>?)? = state.withLock { state in
             guard state.count > 0 else { return nil }
@@ -260,14 +282,16 @@ public final class BoundedAsyncQueue<Element: Sendable>: Sendable, AsyncSequence
     }
 
     public struct AsyncIterator: AsyncIteratorProtocol {
-        let queue: BoundedAsyncQueue
+        @usableFromInline let queue: BoundedAsyncQueue
 
-        public mutating func next() async -> Element? {
+        @inlinable init(queue: BoundedAsyncQueue) { self.queue = queue }
+
+        @inlinable public mutating func next() async -> Element? {
             await queue.next()
         }
     }
 
-    public func makeAsyncIterator() -> AsyncIterator {
+    @inlinable public func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(queue: self)
     }
 }
