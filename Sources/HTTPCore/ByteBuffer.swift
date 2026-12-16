@@ -442,6 +442,31 @@ public struct ByteBuffer: Sendable {
         return try body(UnsafeMutableRawBufferPointer(start: storage.bytes + _writerIndex, count: writableBytes))
     }
 
+    /// Like ``withUnsafeMutableWritableBytes(minimumWritableBytes:_:)``, but `body` runs on
+    /// `executor` through ``runBlocking(on:_:)`` while the caller waits (#0205: a `pread` that
+    /// may block runs on a ``BlockingPool``). The buffer is borrowed for the whole call (it is
+    /// `inout`), so its storage cannot be replaced or mutated while `body` writes into it; call
+    /// ``commitWritten(_:)`` with the count afterwards.
+    package mutating func withUnsafeMutableWritableBytes<R: Sendable>(
+        minimumWritableBytes: Int,
+        on executor: any TaskExecutor,
+        _ body: @escaping @Sendable (UnsafeMutableRawBufferPointer) -> R
+    ) async -> R {
+        prepareForWriting(minimumWritableBytes)
+        let storage = storage
+        let tail = WritableTail(start: storage.bytes + _writerIndex, count: writableBytes)
+        let result = await runBlocking(on: executor) { body(tail.buffer) }
+        withExtendedLifetime(storage) {}
+        return result
+    }
+
+    /// The writable tail handed to another thread; valid while the buffer is borrowed.
+    private struct WritableTail: @unchecked Sendable {
+        let start: UnsafeMutablePointer<UInt8>
+        let count: Int
+        var buffer: UnsafeMutableRawBufferPointer { UnsafeMutableRawBufferPointer(start: start, count: count) }
+    }
+
     /// Makes `count` bytes written into the tail by ``withUnsafeMutableWritableBytes(minimumWritableBytes:_:)`` readable.
     @inlinable
     public mutating func commitWritten(_ count: Int) {
