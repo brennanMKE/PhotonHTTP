@@ -760,6 +760,15 @@ extension InMemoryMultiplexedTransport {
                 return (openers, consumers, state.all)
             }
             guard let work else { return }
+            let closedBy: Side? = if case .closed(let by, _) = termination { by } else { nil }
+            // CONNECTION_CLOSE ends every stream at once (#0210): before anyone is woken, the
+            // closing side's streams stop carrying data, so a task that ends its stream with a
+            // graceful close while the streams below are still being aborted cannot hand the
+            // peer a FIN after the close. The peer's side is left to `resetBothDirections`, so
+            // the closing side's pending receives still report `.closed`.
+            for stream in work.streams where closedBy == nil || stream.side == closedBy {
+                stream.endpoint.outbound.state.withLock { $0.reset = true }
+            }
             for (opener, side) in work.openers {
                 opener.continuation.resume(throwing: termination.error(for: side))
             }
@@ -770,7 +779,6 @@ extension InMemoryMultiplexedTransport {
                     consumer.continuation.resume(returning: nil)
                 }
             }
-            let closedBy: Side? = if case .closed(let by, _) = termination { by } else { nil }
             // Close the closing side's endpoints first so its pending operations report
             // `.closed` rather than the reset the peer sees.
             for stream in work.streams where stream.side == closedBy {
