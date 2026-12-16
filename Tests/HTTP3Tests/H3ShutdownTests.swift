@@ -218,6 +218,20 @@ struct H3ConnectionShutdownStateTests {
         #expect(connection.handle(.requestStream(streamID: 12)) == .serveRequest)
     }
 
+    @Test func streamCreditIsGrantedInBatches() {
+        // #0213: credit goes back up to closed + limit once half of it is used, not per stream.
+        var connection = H3Connection(configuration: H3Configuration(maxConcurrentRequestStreams: 10))
+        var grants: [UInt64] = []
+        for index in 0..<20 {
+            #expect(connection.handle(.requestStream(streamID: UInt64(index) * 4)) == .serveRequest)
+            if case .grantStreamCredit(let total) = connection.handle(.requestStreamClosed(served: true)) {
+                grants.append(total)
+            }
+        }
+        #expect(grants == [15, 20, 25, 30])
+        #expect(connection.grantedStreamCredit == 30)
+    }
+
     @Test func noGoawayOrCreditAfterAConnectionError() {
         var connection = H3Connection()
         _ = connection.handle(.requestStream(streamID: 0))

@@ -131,6 +131,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// something in it.
     let commandsPending = Atomic<Bool>(false)
 
+    /// Most rounds of jobs per pass before the engine looks for datagrams again (#0213).
+    static let maxJobRounds = 16
+
     // Engine-confined.
     var connections: [ObjectIdentifier: NGTCP2QUICConnection] = [:]
     var routes: [QUICConnectionID: NGTCP2QUICConnection] = [:]
@@ -351,6 +354,16 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // directly and mark connections to flush.
             runQueue.runJobs(on: executor)
             runDeferred()
+            // Run to completion (#0213): jobs those jobs enqueued here (a request's task tree
+            // starting, its handler, its send) run before the flush, so the response leaves in
+            // the packet that acknowledges the request instead of an ACK-only packet first.
+            // Bounded, so datagrams and timers are still read between rounds.
+            var rounds = 1
+            while rounds < Self.maxJobRounds && runQueue.hasLocalJobs {
+                runQueue.runJobs(on: executor)
+                runDeferred()
+                rounds += 1
+            }
             // Ends after the last connection, once no task sleeps on this thread's wheel (the
             // connections' tasks cancel their sleeps as they end).
             if !listening && connections.isEmpty && timers.count == 0 { break }

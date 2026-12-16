@@ -20,7 +20,8 @@ public struct H3Configuration: Sendable, Hashable {
     /// reading the QUIC stream (backpressure) while this many chunks wait.
     public var bodyQueueCapacity: Int
     /// The most request streams served at once. The peer's QUIC stream credit (MAX_STREAMS) is
-    /// raised to this at the start and by one as each request stream finishes, when the
+    /// raised to this at the start and again, in batches, as request streams finish (once half
+    /// of it is used, back to this many above the finished streams, #0213), when the
     /// transport is `StreamCreditGranting`; a stream beyond it anyway (the transport granted
     /// more) is reset with `H3_REQUEST_REJECTED`.
     public var maxConcurrentRequestStreams: Int
@@ -211,6 +212,9 @@ public struct H3Connection: Sendable {
     public private(set) var activeRequestStreams = 0
     /// Request streams (admitted or rejected) that are done, for stream credit.
     public private(set) var closedRequestStreams: UInt64 = 0
+    /// The cumulative bidirectional stream credit granted so far (MAX_STREAMS), starting at
+    /// ``initialStreamCredit``.
+    public private(set) var grantedStreamCredit: UInt64?
 
     var sawControlStream = false
     var sawEncoderStream = false
@@ -298,7 +302,16 @@ public struct H3Connection: Sendable {
         if goawayID != nil {
             return served && isDrained ? .drained : .none
         }
-        return .grantStreamCredit(bidirectional: closedRequestStreams + initialStreamCredit)
+        // Batched (#0213): raised only once the peer's unused credit fell to half the limit,
+        // so a busy connection sends one MAX_STREAMS frame (and often one packet) per
+        // limit / 2 requests, not one per request. Never above closed + limit, so the
+        // concurrency limit holds; a limit of 1 or 2 still grants on every close.
+        let granted = grantedStreamCredit ?? initialStreamCredit
+        let unused = granted > closedRequestStreams ? granted - closedRequestStreams : 0
+        guard unused <= initialStreamCredit / 2 else { return .none }
+        let total = closedRequestStreams + initialStreamCredit
+        grantedStreamCredit = total
+        return .grantStreamCredit(bidirectional: total)
     }
 
     mutating func beginShutdown(final: Bool) -> Action {

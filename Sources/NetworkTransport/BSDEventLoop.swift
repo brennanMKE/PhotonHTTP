@@ -187,6 +187,11 @@ final class LoopRunQueue: @unchecked Sendable {
         sleeping.store(false, ordering: .relaxed)
     }
 
+    /// Loop thread: whether jobs the loop's own thread enqueued are waiting (not counting
+    /// jobs from other threads).
+    @inline(__always)
+    var hasLocalJobs: Bool { !local.isEmpty }
+
     /// Loop thread: runs what is queued now. Jobs these enqueue run in the next round, after
     /// another look for events.
     func runJobs(on executor: UnownedTaskExecutor) {
