@@ -45,7 +45,8 @@
 # client_us_req is the load client's CPU time (user + system, from bash's time) per request.
 # cpu_us_req is the server's CPU time (user + system, its worker processes included) during the
 # run divided by the requests it answered, in microseconds; load1 is the 1-minute load average
-# when the run ended. Both come from the median run.
+# when the run ended. Both come from the median run. slow (sws-bench h3load only) is the number of
+# requests that took 900 ms or more in the median run: a lost first-flight datagram (#0219, #0221).
 set -o pipefail
 DUR="${1:-10}"
 REPS="${2:-3}"
@@ -304,7 +305,7 @@ cpu_seconds() {
 }
 load1() { uptime | sed 's/.*load averages*: //; s/,/ /g' | awk '{print $1}'; }
 
-# one run: server case conns mode -> "rps p50 p99 p999 ok errs cpu_us_req load1 client_us_req" (ms)
+# one run: server case conns mode -> "rps p50 p99 p999 ok errs cpu_us_req load1 client_us_req slow" (ms)
 one() {
   local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1 pidv=PID_$1 cpu0 cpu1 client=()
   case $cs in small) path=/hello.txt ;; page) path=/index.html ;; large) path=/large.bin ;; esac
@@ -332,7 +333,7 @@ try:
     client = sum(float(x) for x in open(sys.argv[5]).read().split()[-2:]) * 1e6 / ok if ok else 0
 except (OSError, ValueError):
     client = 0
-print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs} {cpu:.1f} {sys.argv[4]} {client:.1f}")
+print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs} {cpu:.1f} {sys.argv[4]} {client:.1f} {p.get('slow', '-')}")
 PY
   if [ "$mode" = close ]; then drain; else sleep 1; fi
 }
@@ -349,7 +350,7 @@ echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$AP
 echo "# load_before	$(uptime | sed 's/.*load averages*: //')"
 echo "# run	${DUR}s x ${REPS}"
 echo "# proto	$PROTO"
-echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1	client_us_req"
+echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1	client_us_req	slow"
 for cdef in $CASES; do
   IFS=: read -r cs mode c <<< "$cdef"
   for s in $SERVERS; do eval "RUNS_$s=''"; done
@@ -363,8 +364,8 @@ for cdef in $CASES; do
     pidv=PID_$s; rv=RUNS_$s; runs="${!rv}"
     med=$(printf "%s" "$runs" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
     spread=$(printf "%s" "$runs" | awk 'NR==1{mn=$1;mx=$1} {if($1<mn)mn=$1; if($1>mx)mx=$1} END{printf "%.0f", (mx>0 ? (mx-mn)*100/mx : 0)}')
-    read -r rps p50 p99 p999 ok errs cpu load ccpu <<< "$med"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")" "$cpu" "$load" "$ccpu"
+    read -r rps p50 p99 p999 ok errs cpu load ccpu slow <<< "$med"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")" "$cpu" "$load" "$ccpu" "$slow"
   done
 done
 echo "# load_after	$(uptime | sed 's/.*load averages*: //')"
