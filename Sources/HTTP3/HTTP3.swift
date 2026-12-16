@@ -825,14 +825,44 @@ where Transport.Stream: ResettableStream {
             return request
         }
         let status = rejection ?? .internalServerError
-        let observer = stream as? any PeerAbortObserving
+        // #0215: fewer tasks per request. A request whose stream already ended with nothing
+        // left to read (a GET, the common case) has its end read here, without suspending, in
+        // place of a body reader task.
+        var finishedBody: StreamOutcome?
+        if reader.buffer.readableBytes == 0, let input = stream as? any InputCompletionReporting, input.isInputFullyConsumed {
+            var reader = reader
+            finishedBody = await pumpBody(from: stream, reader: &reader, into: channel, limit: bodyLimit)
+        }
+        // A stream that reports a peer abort by callback cancels the handler's task from it,
+        // in place of an abort watcher task.
+        let notifier = stream as? any PeerAbortNotifying
+        let observer = notifier == nil ? stream as? any PeerAbortObserving : nil
         let (end, abandonBody) = await withTaskGroup(of: StreamOutcome.self) { group -> (RequestEnd, Bool) in
-            group.addTask {
-                var reader = reader
-                return await self.pumpBody(from: stream, reader: &reader, into: channel, limit: bodyLimit)
+            if finishedBody == nil {
+                group.addTask {
+                    var reader = reader
+                    return await self.pumpBody(from: stream, reader: &reader, into: channel, limit: bodyLimit)
+                }
             }
             group.addTask {
-                await self.respond(to: request, rejection: status, storage: reader.storage, on: stream, body: channel, watch: watch)
+                guard let notifier else {
+                    return await self.respond(to: request, rejection: status, storage: reader.storage, on: stream, body: channel, watch: watch)
+                }
+                let registered = withUnsafeCurrentTask { task -> Bool in
+                    let task = H3CancellableTask(task)
+                    return notifier.setPeerAbortHandler {
+                        // A running tunnel sees the reset in its receive and ends itself.
+                        if !channel.isTunnelling { task.cancel() }
+                    }
+                }
+                guard registered else { return .peerAborted }
+                let outcome = await self.respond(to: request, rejection: status, storage: reader.storage, on: stream, body: channel, watch: watch)
+                // Aborted while the response was not completed: what the watcher reported (a
+                // completed or signalled response still wins, as it did over the watcher).
+                if notifier.clearPeerAbortHandler(), case .responseEnded(let end) = outcome, end == .cancelled || end == .completed {
+                    return .peerAborted
+                }
+                return outcome
             }
             if let observer {
                 group.addTask {
@@ -845,7 +875,8 @@ where Transport.Stream: ResettableStream {
             var signalled = false
             var aborted = false
             var cancelled = false
-            for await outcome in group {
+            var pending = finishedBody
+            while let outcome = await Self.nextOutcome(&pending, from: &group) {
                 switch outcome {
                 case .bodyRead(let end):
                     switch end {
@@ -902,6 +933,15 @@ where Transport.Stream: ResettableStream {
             return .signalled
         }
         return end
+    }
+
+    /// The outcome already known (the body read inline, #0215), then the group's.
+    static func nextOutcome(_ pending: inout StreamOutcome?, from group: inout TaskGroup<StreamOutcome>) async -> StreamOutcome? {
+        if let outcome = pending {
+            pending = nil
+            return outcome
+        }
+        return await group.next()
     }
 
     /// Feeds DATA payload to `channel` until FIN or an error, and reports how the body ended.
@@ -1156,6 +1196,16 @@ where Transport.Stream: ResettableStream {
             return .signalled
         }
     }
+}
+
+/// The serving task, for a peer-abort callback to cancel (#0215). Only used while the task
+/// runs: the callback is removed (``PeerAbortNotifying/clearPeerAbortHandler()``) before the
+/// task returns.
+struct H3CancellableTask: @unchecked Sendable {
+    // @unchecked: UnsafeCurrentTask is only cancelled, which is thread-safe, while alive.
+    let task: UnsafeCurrentTask?
+    init(_ task: UnsafeCurrentTask?) { self.task = task }
+    func cancel() { task?.cancel() }
 }
 
 /// The send side of a request stream for the response: every send waits for its share of the

@@ -57,6 +57,12 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// (#0212), means one per core: as many as the event loops. At most 255. Network.framework
     /// (macOS) ignores it, and macOS's ngtcp2 transport runs one engine.
     public var engineThreads: Int
+    /// ngtcp2 (#0213): acknowledge every ack-eliciting packet in the next packet the
+    /// connection sends, so the acknowledgement rides in the response that the same engine pass
+    /// writes. Default true. False restores ngtcp2's default: acknowledge every second packet,
+    /// or after `smoothed RTT / 8`, which on its own usually costs an ACK-only packet per
+    /// request. Network.framework ignores it.
+    public var immediateAcknowledgements: Bool
 
     public init(
         alpn: [String] = ["h3"],
@@ -70,7 +76,8 @@ public struct QUICConfiguration: Sendable, Hashable {
         sendChunkSize: Int = 64 << 10,
         pendingStreamLimit: Int? = nil,
         rejectedStreamErrorCode: UInt64 = 0x10b,
-        engineThreads: Int = 0
+        engineThreads: Int = 0,
+        immediateAcknowledgements: Bool = true
     ) {
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")
@@ -86,6 +93,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         self.initialMaxStreamDataUnidirectional = initialMaxStreamDataUnidirectional
         self.idleTimeoutMilliseconds = idleTimeoutMilliseconds
         self.engineThreads = engineThreads
+        self.immediateAcknowledgements = immediateAcknowledgements
         self.sendChunkSize = sendChunkSize
         self.pendingStreamLimit = pendingStreamLimit
         self.rejectedStreamErrorCode = rejectedStreamErrorCode

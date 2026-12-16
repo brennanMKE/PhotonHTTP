@@ -287,6 +287,30 @@ extension InMemoryMultiplexedTransport.Stream: PeerAbortObserving {
     }
 }
 
+/// The same aborts through a callback (#0215), as the ngtcp2 stream reports them.
+extension InMemoryMultiplexedTransport.Stream: PeerAbortNotifying {
+    public func setPeerAbortHandler(_ handler: @escaping @Sendable () -> Void) -> Bool {
+        let index = side.index
+        let aborted = codes.aborted[index].isTriggered
+        return codes.handlers.withLock { notifications in
+            if notifications[index].fired || aborted {
+                notifications[index].fired = true
+                return false
+            }
+            notifications[index].handler = handler
+            return true
+        }
+    }
+
+    public func clearPeerAbortHandler() -> Bool {
+        let index = side.index
+        return codes.handlers.withLock { notifications in
+            notifications[index].handler = nil
+            return notifications[index].fired
+        }
+    }
+}
+
 extension InMemoryMultiplexedTransport {
     /// One endpoint of a QUIC-like stream: a ``ByteStreamTransport`` with an RFC 9000 stream ID.
     public final class Stream: ByteStreamTransport, StreamIdentified, Sendable {
@@ -317,6 +341,25 @@ extension InMemoryMultiplexedTransport {
             /// STOP_SENDING on the direction it writes, or the connection ends
             /// (``Stream/waitForPeerAbort()``).
             let aborted = [ShutdownSignal(), ShutdownSignal()]
+
+            /// ``PeerAbortNotifying`` handlers, by side; each runs under its side's lock.
+            struct Notification {
+                var handler: (@Sendable () -> Void)?
+                var fired = false
+            }
+            let handlers = Mutex([Notification(), Notification()])
+
+            /// Ends `index`'s ``Stream/waitForPeerAbort()`` and runs its handler once.
+            func abort(_ index: Int) {
+                aborted[index].trigger()
+                handlers.withLock { notifications in
+                    guard !notifications[index].fired else { return }
+                    notifications[index].fired = true
+                    let handler = notifications[index].handler
+                    notifications[index].handler = nil
+                    handler?()
+                }
+            }
         }
 
         init(streamID: UInt64, side: Side, endpoint: InMemoryTransport, codes: Codes,
@@ -354,7 +397,7 @@ extension InMemoryMultiplexedTransport {
                         codes.stopSending[side.index] = 0
                     }
                 }
-                if canSend && outputOpen || canReceive && inputOpen { codes.aborted[side.peer.index].trigger() }
+                if canSend && outputOpen || canReceive && inputOpen { codes.abort(side.peer.index) }
             }
             await endpoint.close(reason)
         }
@@ -401,7 +444,7 @@ extension InMemoryMultiplexedTransport {
         ) async {
             codes.value.withLock { if $0.reset[from.index] == nil { $0.reset[from.index] = code } }
             pipe.state.withLock { $0.reset = true }
-            codes.aborted[from.peer.index].trigger()
+            codes.abort(from.peer.index)
             await pipe.drainAsync()
         }
 
@@ -418,13 +461,13 @@ extension InMemoryMultiplexedTransport {
                 $0.readerClosed = true
                 $0.reset = true
             }
-            codes.aborted[from.peer.index].trigger()
+            codes.abort(from.peer.index)
             await pipe.drainAsync()
         }
 
         /// Connection termination: both directions fail.
         func resetBothDirections() async {
-            codes.aborted[side.index].trigger()
+            codes.abort(side.index)
             for pipe in [endpoint.outbound, endpoint.inbound] {
                 pipe.state.withLock {
                     $0.reset = true

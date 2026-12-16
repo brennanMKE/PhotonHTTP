@@ -142,6 +142,7 @@ Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.engines  startup-reload-shutdown: the listener's shard list (#0186), written at start; read by port, once per accept loop (connections) and close. The engines never take it.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.state  per stream: the stream's task and its engine.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.abortNotification  per stream: the stream's handler task registers, its engine fires it (#0215).
 Sources/NetworkTransport/PublishedValue.swift|PublishedValue.head  startup-reload-shutdown (#0208): the TLS identity; CAS'd only by replace (reload, ACME renewal). Handshakes do one acquiring load, never a write or a lock.
 Sources/NetworkTransport/QUICConnection.swift|QUICConnection.Core.state  per connection: its own NW callbacks (own serial queue) and its tasks.
 Sources/NetworkTransport/QUICStreamTransport.swift|QUICStreamTransport.Core.state  per stream: that stream's NW callbacks and its task.

@@ -222,6 +222,10 @@ public struct ServerSettings: Sendable, Equatable {
         /// event loops. On macOS the engines share the port through per-client connected
         /// sockets (#0214). Network.framework ignores it.
         public var engineThreads: Int = 0
+        /// `"immediateAcks"` (#0213): the ngtcp2 engine acknowledges every packet in the next
+        /// packet it sends, which rides in the response (default true). False restores ngtcp2's
+        /// delayed acknowledgements. Network.framework ignores it.
+        public var immediateAcknowledgements: Bool = true
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 

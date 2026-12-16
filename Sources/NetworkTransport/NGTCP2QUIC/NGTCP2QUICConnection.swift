@@ -202,7 +202,8 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             max_stream_data_bidi_local: UInt64(configuration.initialMaxStreamDataBidirectionalLocal),
             max_stream_data_bidi_remote: UInt64(configuration.initialMaxStreamDataBidirectionalRemote),
             max_stream_data_uni: UInt64(configuration.initialMaxStreamDataUnidirectional),
-            idle_timeout_ns: UInt64(configuration.idleTimeoutMilliseconds) * 1_000_000)
+            idle_timeout_ns: UInt64(configuration.idleTimeoutMilliseconds) * 1_000_000,
+            ack_threshold: configuration.immediateAcknowledgements ? 1 : 0)
         var callbacks = Self.callbacks
         var error: Int32 = 0
         let made = photon_quic_server_new(context, &header, &path, &callbacks, &params, engine.shard,
@@ -237,7 +238,10 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             }
             return
         }
-        flush()
+        // Flushed at the end of the pass (#0213), after the tasks this datagram woke have run:
+        // the acknowledgement then rides in the response's packet, and a burst of datagrams
+        // for one connection is answered once.
+        markNeedsFlush()
     }
 
     func handleExpiry(now: UInt64) {
@@ -250,7 +254,9 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             ngtcp2_ccerr_set_liberr(&ccerr, rv, nil, 0)
             return closeWith(&ccerr)
         }
-        flush()
+        // At the end of the pass too (#0213): an acknowledgement that fell due waits for the
+        // tasks that run first, and rides in their packet.
+        markNeedsFlush()
     }
 
     /// Writes every packet ngtcp2 has ready: stream data round-robin, then acknowledgements and

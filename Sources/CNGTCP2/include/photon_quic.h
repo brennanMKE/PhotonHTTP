@@ -34,6 +34,9 @@ typedef struct {
     uint64_t max_stream_data_bidi_remote;
     uint64_t max_stream_data_uni;
     uint64_t idle_timeout_ns;
+    /// Ack-eliciting packets received before an immediate acknowledgement (ngtcp2's
+    /// `ack_thresh`; 0 keeps ngtcp2's default, 2). #0213.
+    uint64_t ack_threshold;
 } photon_quic_params;
 
 typedef struct photon_quic_conn photon_quic_conn;

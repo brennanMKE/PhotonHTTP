@@ -134,6 +134,28 @@ public protocol PeerAbortObserving: Sendable {
     func waitForPeerAbort() async
 }
 
+/// A ``PeerAbortObserving`` stream that can also report the abort through a callback, so a
+/// protocol can react to it without a task parked in ``PeerAbortObserving/waitForPeerAbort()``
+/// for every stream (#0215: HTTP/3 cancels the handler's task from the callback).
+public protocol PeerAbortNotifying: PeerAbortObserving {
+    /// Stores `handler`, called at most once, on any thread, when the peer resets the stream or
+    /// sends STOP_SENDING, or the stream or its connection fails. Returns false (and stores
+    /// nothing) if that already happened. One handler at a time; a later call replaces it.
+    func setPeerAbortHandler(_ handler: @escaping @Sendable () -> Void) -> Bool
+
+    /// Removes the handler. Returns true if it was called. Once this returns, the handler is
+    /// not running and never runs.
+    func clearPeerAbortHandler() -> Bool
+}
+
+/// A stream that can tell, without waiting, that every byte the peer will send has arrived
+/// and been read: the peer ended its side and nothing is left to receive (#0215). HTTP/3 then
+/// skips the body reader task for a request without a body.
+public protocol InputCompletionReporting: Sendable {
+    /// True once the peer's FIN arrived and every received byte was taken by `receive`.
+    var isInputFullyConsumed: Bool { get }
+}
+
 /// A multiplexed connection whose stream credit (QUIC MAX_STREAMS, RFC 9000 §4.6) the
 /// protocol can raise, so that the number of streams the peer can have open at once follows
 /// the protocol's own concurrency limit. HTTP/3 grants one more request stream each time a
