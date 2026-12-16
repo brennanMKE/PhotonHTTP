@@ -6,12 +6,27 @@ Relevant issues: #0173, #0187, #0192, #0205.
 
 ## Rules
 
-1. Never block on an event loop thread. Run blocking code through `runBlocking`.
+1. Never block on an event loop thread. Run blocking code through `runBlocking`. On Linux the ngtcp2 QUIC engine thread is an event loop too (#0191): HTTP/3 handlers run on it, and a handler that blocks stalls every QUIC connection of that engine, its packets, acknowledgements and timers included.
 2. Never use `withTaskExecutorPreference` to offload blocking work. See [Why not the scoped form](#why-not-the-scoped-form).
 3. Build the `blocking { }` handler API on `runBlocking`. Do not expose the scoped form to handlers.
 4. Do not use `DispatchQueue` for this. `AGENTS.md` rules it out.
 5. Use `runBlocking` only where a call can actually block, such as a cache miss. Never call it on every request: each call costs a thread handoff and takes the pool's shared lock.
 6. The pool's queue is shared by all connections, so rule 5 of `docs/PRIORITY.md` applies. Get the owner's approval and run a contention benchmark before merging.
+
+## In Photon (#0205)
+
+| Piece | Where |
+|---|---|
+| `BlockingPool` (a `TaskExecutor` over plain pthreads, one `pthread_mutex_t` + condition queue) | `Sources/HTTPCore/BlockingPool.swift` |
+| `runBlocking(on:_:)` (package) | same file |
+| `blocking(on:_:)`, the public handler API built on `runBlocking` | same file; documented in [the guide](guide/dynamic-sites.md#blocking-calls-in-handlers) |
+| StaticFiles: a miss, a revalidation, and every lookup with the cache off (`realpath`, `stat`, `open`, `fstat`, small-file and sidecar reads, precompression) | `StaticFiles.respondOffloadingMisses(to:)`, used by `handle`; a hit (front table or shard) answers inline with no hop |
+| `pread` of a `FileRegion` longer than `FileRegion.inlineReadLimit` (256 KiB), in pieces of at least `FileRegion.blockingReadSize` (128 KiB) | `FileRegion.read(at:count:into:)`, used by `sendFileByReading` (TLS, HTTP/3 and other transports without `sendfile`), HTTP/2 `sendFile` and Compression's file writer |
+| Stays inline | cache hits, page-cache `sendfile` on the BSD transport, regions up to 256 KiB |
+
+Thread identity in tests uses `WorkerThread.current` (the loops) and `BlockingPool.current` (thread-specific data). Tests: `Tests/NetworkTransportTests/BlockingPoolTests.swift` (the required table below, on a real event loop) and `Tests/StaticFilesTests/BlockingMissTests.swift`.
+
+Photon does not enable `NonisolatedNonsendingByDefault`, so the suite has not been run with it.
 
 ## Use this
 
@@ -121,7 +136,7 @@ final class BlockingPool: TaskExecutor, @unchecked Sendable {
 }
 ```
 
-**Size:** four threads is a starting point, not a measured value. With N threads, N slow calls make all other blocking work wait. Choose the size from a benchmark. If one library can block for a long time, give it its own pool and pass it as `on:`.
+**Size:** Photon's default is four threads (`BlockingPool.defaultThreadCount`), set with `BlockingPool.configureShared(threads:)` before first use or `PHOTON_BLOCKING_THREADS` for `photon` and `sws-bench serve`. Measured in #0205 on a 12-core M4 Pro: a storm of `404` misses, every request through the pool, saturated the load client with 2 to 4 threads; more threads gained nothing measurable (the machine was shared, load average 8 to 50, so only large differences count). More threads help only when calls really block, such as a cold disk or a network file system. With N threads, N slow calls make all other blocking work wait. Choose the size from a benchmark. If one library can block for a long time, give it its own pool and pass it as `on:`.
 
 **Deadlock:** never wait synchronously inside `work` for something that needs the same pool. Once every thread is waiting, nothing can finish.
 

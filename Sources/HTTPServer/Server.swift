@@ -687,7 +687,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         _ listener: L, protocol proto: P, generation: ListenerGeneration, index: Int
     ) async {
         await acceptLoop(listener.connections, generation: generation, index: index,
-                         executor: { _ in nil },
+                         executor: { connection in connection.preferredTaskExecutor },
                          refuse: { connection in await listener.refuse(connection) },
                          serve: { connection in
                              var context = ConnectionContext(info: listener.connectionInfo(connection),

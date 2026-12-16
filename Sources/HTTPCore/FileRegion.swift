@@ -78,8 +78,10 @@ extension ByteStreamTransport {
     /// Sends `region` by reading at most `chunkSize` bytes at a time with `pread` into one
     /// reusable buffer and sending each chunk with `send(_:endOfStream: false)`.
     ///
-    /// Memory stays bounded by `chunkSize` regardless of the region's length, and each `send`
-    /// applies the transport's backpressure. Checks for cancellation between chunks.
+    /// A region longer than ``FileRegion/inlineReadLimit`` is read on ``BlockingPool/shared``
+    /// in pieces of at least ``FileRegion/blockingReadSize`` (#0205); shorter ones are read
+    /// inline. Memory stays bounded by one piece regardless of the region's length, and each
+    /// `send` applies the transport's backpressure. Checks for cancellation between pieces.
     ///
     /// - Throws: ``TransportError/fileReadFailed(errno:)`` if `pread` fails,
     ///   ``TransportError/unexpectedEndOfFile`` if the file is shorter than the region, any error
@@ -89,25 +91,77 @@ extension ByteStreamTransport {
         var remaining = region.length
         guard remaining > 0 else { return }
         var offset = region.offset
-        let fd = region.file.rawValue
-        var buffer = ByteBuffer(capacity: Int(min(Int64(chunkSize), remaining)))
+        let pieceSize = region.readSize(chunkSize: chunkSize)
+        var buffer = ByteBuffer(capacity: Int(min(Int64(pieceSize), remaining)))
         while remaining > 0 {
             try Task.checkCancellation()
-            let want = Int(min(Int64(chunkSize), remaining))
-            buffer.clear()
-            let result: Int = buffer.withUnsafeMutableWritableBytes(minimumWritableBytes: want) { tail in
-                while true {
-                    let n = pread(fd, tail.baseAddress, want, off_t(offset))
-                    if n >= 0 { return n }
-                    if errno != EINTR { return -Int(errno) }
-                }
-            }
-            if result < 0 { throw TransportError.fileReadFailed(errno: Int32(-result)) }
-            if result == 0 { throw TransportError.unexpectedEndOfFile }
-            buffer.commitWritten(result)
+            let want = Int(min(Int64(pieceSize), remaining))
+            let read = try await region.read(at: offset, count: want, into: &buffer)
             try await send(buffer, endOfStream: false)
-            offset += Int64(result)
-            remaining -= Int64(result)
+            offset += Int64(read)
+            remaining -= Int64(read)
+        }
+    }
+}
+
+extension FileRegion {
+    /// Regions up to this many bytes are read inline on the calling thread; longer ones are
+    /// read on ``BlockingPool/shared`` (#0205). A short region is usually in the page cache
+    /// (and small static files are served from memory anyway), so a hand-off would cost more
+    /// than the read; a long one is where a cold disk read stalls an event loop.
+    public static let inlineReadLimit: Int64 = 256 * 1024
+
+    /// Smallest read size for a region read on the blocking pool, so a hand-off moves a
+    /// reasonable amount of data.
+    public static let blockingReadSize = 128 * 1024
+
+    /// Whether reads of this region run on the blocking pool.
+    @inlinable
+    public var readsOnBlockingPool: Bool { length > Self.inlineReadLimit }
+
+    /// The size to read at a time: `chunkSize`, or at least ``blockingReadSize`` when reads go
+    /// to the blocking pool.
+    @inlinable
+    public func readSize(chunkSize: Int) -> Int {
+        readsOnBlockingPool ? Swift.max(chunkSize, Self.blockingReadSize) : chunkSize
+    }
+
+    /// Clears `buffer` and reads `count` (> 0) bytes at absolute file offset `offset` into it
+    /// with `pread`: inline for a short region, on ``BlockingPool/shared`` for a long one
+    /// (``readsOnBlockingPool``). Returns the count read (> 0).
+    ///
+    /// - Throws: ``TransportError/fileReadFailed(errno:)`` if `pread` fails,
+    ///   ``TransportError/unexpectedEndOfFile`` at end of file.
+    public func read(at offset: Int64, count: Int, into buffer: inout ByteBuffer) async throws(TransportError) -> Int {
+        let fd = file.rawValue
+        buffer.clear()
+        let result: Int
+        if readsOnBlockingPool {
+            result = await buffer.withUnsafeMutableWritableBytes(minimumWritableBytes: count, on: BlockingPool.shared) {
+                tail in withExtendedLifetime(file) { Self.pread(fd, tail, count, offset) }
+            }
+        } else {
+            result = buffer.withUnsafeMutableWritableBytes(minimumWritableBytes: count) { Self.pread(fd, $0, count, offset) }
+        }
+        if result < 0 { throw .fileReadFailed(errno: Int32(-result)) }
+        if result == 0 { throw .unexpectedEndOfFile }
+        buffer.commitWritten(result)
+        return result
+    }
+
+    /// `pread` retried on `EINTR`; the count read, or `-errno`.
+    @usableFromInline
+    static func pread(_ fd: Int32, _ tail: UnsafeMutableRawBufferPointer, _ count: Int, _ offset: Int64) -> Int {
+        while true {
+            #if canImport(Darwin)
+            let n = Darwin.pread(fd, tail.baseAddress, count, off_t(offset))
+            #elseif canImport(Glibc)
+            let n = Glibc.pread(fd, tail.baseAddress, count, off_t(offset))
+            #else
+            let n = Musl.pread(fd, tail.baseAddress, count, off_t(offset))
+            #endif
+            if n >= 0 { return n }
+            if errno != EINTR { return -Int(errno) }
         }
     }
 }

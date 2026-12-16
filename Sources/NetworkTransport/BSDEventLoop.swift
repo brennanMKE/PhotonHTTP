@@ -57,14 +57,17 @@ class KQueueTarget: @unchecked Sendable {
 /// The loop thread reads the flags only once per round and takes the lock only when
 /// `remotePending` is set.
 final class LoopRunQueue: @unchecked Sendable {
-    // @unchecked: `local` and `running` are touched only by the loop thread (`index`);
-    // `remote` is under its lock; the flags are atomics.
+    // @unchecked: `local`, `running` and `closedLocally` are touched only by the loop thread
+    // (`index`); `remote` and `remoteClosed` are under `remote`'s lock; the flags are atomics.
     let index: Int
     private var local: [UnownedJob] = []
     private var running: [UnownedJob] = []
     private let remote = Mutex<[UnownedJob]>([])
     private let remotePending = Atomic<Bool>(false)
     private let sleeping = Atomic<Bool>(false)
+    /// Set by ``close()``: on the loop thread (confined) and under `remote`'s lock.
+    private var closedLocally = false
+    private var remoteClosed = false
 
     init(index: Int) {
         self.index = index
@@ -76,16 +79,47 @@ final class LoopRunQueue: @unchecked Sendable {
     @inline(__always)
     var isLoopThread: Bool { WorkerThread.current == index }
 
-    /// Queues `job`. Returns true when the caller must wake the loop.
+    /// What ``enqueue(_:)`` did with a job.
+    enum Enqueued {
+        /// Queued; the loop will run it without help.
+        case queued
+        /// Queued; the caller must wake the loop.
+        case wake
+        /// The loop has ended (``close()``): the caller must run the job elsewhere. Only a loop
+        /// that ends (a QUIC engine, #0191) returns this; the socket loops never end.
+        case closed
+    }
+
+    /// Queues `job`.
     @inline(__always)
-    func enqueue(_ job: UnownedJob) -> Bool {
+    func enqueue(_ job: UnownedJob) -> Enqueued {
         if isLoopThread {
+            if closedLocally { return .closed }
             local.append(job)
-            return false
+            return .queued
         }
-        remote.withLock { $0.append(job) }
+        let accepted = remote.withLock { state -> Bool in
+            if remoteClosed { return false }
+            state.append(job)
+            return true
+        }
+        guard accepted else { return .closed }
         remotePending.store(true, ordering: .sequentiallyConsistent)
-        return sleeping.exchange(false, ordering: .sequentiallyConsistent)
+        return sleeping.exchange(false, ordering: .sequentiallyConsistent) ? .wake : .queued
+    }
+
+    /// Loop thread, when the loop ends for good: refuses every later job and returns the ones
+    /// still queued, for the caller to run elsewhere.
+    func close() -> [UnownedJob] {
+        closedLocally = true
+        var jobs = local
+        local.removeAll()
+        remote.withLock { remote in
+            remoteClosed = true
+            jobs.append(contentsOf: remote)
+            remote.removeAll()
+        }
+        return jobs
     }
 
     /// Loop thread, before it waits for events: whether it may block. False when jobs are
@@ -129,10 +163,38 @@ private let loops: [BSDEventLoop] = {
     #if !canImport(Darwin)
     signal(SIGPIPE, SIG_IGN)
     #endif
-    let count = max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity))
-    return (0..<count).map { BSDEventLoop(index: $0) }
+    return (0..<WorkerIndices.loopCount).map { BSDEventLoop(index: $0) }
 }()
 private let nextLoopIndex = Atomic<Int>(0)
+
+/// Who owns which ``WorkerThread`` index: the socket loops take `0..<loopCount`; QUIC engine
+/// threads (#0191), which come and go with their listeners, borrow one of the rest while they
+/// run, so per-worker caches (static files, proxy pools, HTTP/3 limits) work on them too.
+/// Taken and returned only when an engine starts and ends, never per connection.
+enum WorkerIndices {
+    /// The number of socket loops: one per core, at most ``WorkerThread/capacity``.
+    static let loopCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity))
+
+    private static let borrowed = Mutex<[Bool]>(Array(repeating: false, count: WorkerThread.capacity))
+
+    /// A free index above the loops', or `nil` when all are taken (the caller then runs
+    /// without one: correct, but every hand-off to its thread takes the remote path).
+    static func borrow() -> Int? {
+        borrowed.withLock { taken in
+            for index in loopCount..<WorkerThread.capacity where !taken[index] {
+                taken[index] = true
+                return index
+            }
+            return nil
+        }
+    }
+
+    /// Returns an index from ``borrow()``. Call it on the borrowing thread as it ends: the
+    /// lock orders that thread's last use of per-worker state before the next owner's first.
+    static func giveBack(_ index: Int) {
+        borrowed.withLock { $0[index] = false }
+    }
+}
 
 extension BSDEventLoop {
     /// The owner of a new socket: the calling loop when called on a loop thread (an outbound
@@ -260,7 +322,7 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     // MARK: TaskExecutor
 
     func enqueue(_ job: consuming ExecutorJob) {
-        guard runQueue.enqueue(UnownedJob(job)) else { return }
+        guard runQueue.enqueue(UnownedJob(job)) == .wake else { return }
         var trigger = kevent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER), flags: 0,
                              fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
         while kevent(kq, &trigger, 1, nil, 0, nil) < 0 && errno == EINTR {}
@@ -448,7 +510,7 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     // MARK: TaskExecutor
 
     func enqueue(_ job: consuming ExecutorJob) {
-        guard runQueue.enqueue(UnownedJob(job)) else { return }
+        guard runQueue.enqueue(UnownedJob(job)) == .wake else { return }
         var one: UInt64 = 1
         _ = write(wakeFD, &one, 8)
     }
