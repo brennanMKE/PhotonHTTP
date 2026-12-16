@@ -116,6 +116,17 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// engines share a lock or an atomic to forward. A full ring drops the datagram (QUIC's
     /// loss recovery sends it again).
     let forwarded: InboundRings<ForwardedDatagram>
+    #if !os(Linux)
+    /// macOS (#0214): this engine's kqueue (its wake pipe, the listener socket on shard 0, and
+    /// its connections' connected sockets), and whether each connection gets a connected socket.
+    let kq: Int32
+    let connectedSockets: Bool
+    /// Engine-confined: the connected sockets, by descriptor and by path.
+    var sockets: [Int32: QUICPathSocket] = [:]
+    var pathSockets: [QUICPathKey: QUICPathSocket] = [:]
+    let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
+    static let kqEventCapacity: Int32 = 256
+    #endif
 
     /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
     struct Commands {
@@ -167,36 +178,54 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
 
     init(configuration: QUICConfiguration, host: String, port: UInt16, identityStore: TLSIdentityStore,
          acceptQueue: BoundedAsyncQueue<NGTCP2QUICConnection>, pendingConnectionLimit: Int, closeApplicationError: UInt64,
-         shard: UInt8 = 0, engineCount: Int = 1, reusePort: Bool = false) throws {
+         shard: UInt8 = 0, engineCount: Int = 1, reusePort: Bool = false, listens: Bool = true,
+         connectedSockets: Bool = false) throws {
         guard Self.initialized else {
             throw TransportError.failed(code: -1)
         }
         guard let address = BSDSocket.address(host: host, port: port) else {
             throw TransportError.failed(code: EINVAL)
         }
-        let fd = Self.datagramSocket(family: Int32(address.ss_family))
-        guard fd >= 0 else { throw TransportError(errno: errno) }
+        // macOS (#0214): only shard 0 binds the port unconnected (Darwin gives every datagram to
+        // the newest such socket); the other engines receive on their connections' sockets.
+        let fd = listens ? Self.datagramSocket(family: Int32(address.ss_family)) : -1
         func fail(_ code: Int32) -> TransportError {
             Self.closeDescriptor(fd)
             return TransportError(errno: code)
         }
-        _ = BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
-        if reusePort && BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 { throw fail(errno) }
-        if Int32(address.ss_family) == AF_INET6 { _ = BSDSocket.setOption(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 0) }
-        if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
-        var bindAddress = address
-        let bound = withUnsafePointer(to: &bindAddress) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: address)) }
+        var boundPort = port
+        if listens {
+            guard fd >= 0 else { throw TransportError(errno: errno) }
+            _ = BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+            if reusePort && BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 { throw fail(errno) }
+            if Int32(address.ss_family) == AF_INET6 { _ = BSDSocket.setOption(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 0) }
+            if BSDSocket.setNonBlocking(fd) != 0 { throw fail(errno) }
+            var bindAddress = address
+            let bound = withUnsafePointer(to: &bindAddress) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, BSDSocket.length(of: address)) }
+            }
+            if bound != 0 { throw fail(errno) }
+            _ = photon_udp_enable_pktinfo(fd, Int32(address.ss_family))
+            guard let local = BSDSocket.localAddress(fd) else { throw fail(errno) }
+            boundPort = local.port
         }
-        if bound != 0 { throw fail(errno) }
-        _ = photon_udp_enable_pktinfo(fd, Int32(address.ss_family))
-        guard let local = BSDSocket.localAddress(fd) else { throw fail(errno) }
         guard let wake = Self.wakeDescriptors() else { throw fail(errno) }
+        #if !os(Linux)
+        let kq = kqueue()
+        guard kq >= 0 else {
+            Self.closeDescriptor(wake.read)
+            Self.closeDescriptor(wake.write)
+            throw fail(errno)
+        }
+        _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
+        self.kq = kq
+        self.connectedSockets = connectedSockets
+        #endif
 
         self.fd = fd
         self.wakeFD = wake.read
         self.wakeWriteFD = wake.write
-        self.port = local.port
+        self.port = boundPort
         self.configuration = configuration
         self.identityStore = identityStore
         var wire: [UInt8] = []
@@ -207,7 +236,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         self.alpnWire = wire
         self.acceptQueue = acceptQueue
         self.pendingConnectionLimit = max(1, pendingConnectionLimit)
-        self.forwarded = InboundRings(producers: max(1, engineCount), ringCapacity: 64)
+        // macOS spreads new connections from shard 0's socket through these rings (#0214).
+        self.forwarded = InboundRings(producers: max(1, engineCount), ringCapacity: listens || engineCount == 1 ? 64 : 256)
         self.closeApplicationError = closeApplicationError
         self.maxHandshaking = max(64, pendingConnectionLimit * 4)
         // No index (all taken): the run queue's owner check never matches, so every call takes
@@ -218,6 +248,10 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         ngtcp2_path_storage_zero(pathStorage)
         needFlush.reserveCapacity(64)
         deferred.reserveCapacity(16)
+        #if !os(Linux)
+        watch(wakeFD)
+        if fd >= 0 { watch(fd) }
+        #endif
     }
 
     func start() {
@@ -242,6 +276,10 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         receiveBuffer.deallocate()
         sendBuffer.deallocate()
         pathStorage.deallocate()
+        #if !os(Linux)
+        Self.closeDescriptor(kq)
+        kqEvents.deallocate()
+        #endif
     }
 
     /// True on the engine thread (outside it, engine-confined state must not be touched).
@@ -374,6 +412,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                 // Milliseconds, rounded up so a wake is never early.
                 timeout = wait.map { Int32(min(($0 + 999_999) / 1_000_000, 1 << 30)) } ?? -1
             }
+            #if os(Linux)
             fds[0].revents = 0
             fds[1].revents = 0
             let ready = poll(&fds, 2, timeout)
@@ -381,6 +420,12 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             if ready < 0 && errno != EINTR { break }
             if fds[1].revents != 0 { drainWake() }
             if fds[0].revents != 0 { receiveDatagrams() }
+            #else
+            // kqueue (#0214): the wake pipe, the listener and the connections' own sockets.
+            let ready = waitForEvents(timeout: timeout)
+            if block { runQueue.didWake() }
+            if ready < 0 && errno != EINTR { break }
+            #endif
             handleExpiries(&due)
             timers.fireDue()   // resumed tasks run at the top of the next pass
         }
@@ -414,7 +459,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         }
     }
 
-    private func drainWake() {
+    func drainWake() {
         var value: UInt64 = 0
         #if canImport(Glibc)
         _ = Glibc.read(wakeFD, &value, 8)
@@ -486,7 +531,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         due.removeAll(keepingCapacity: true)
     }
 
-    private func receiveDatagrams() {
+    func receiveDatagrams() {
         var remote = sockaddr_storage()
         var local = sockaddr_storage()
         for _ in 0..<64 {
@@ -503,19 +548,27 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         }
     }
 
-    private func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
+    func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
                           local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false) {
         let bytes = packet.baseAddress!.assumingMemoryBound(to: UInt8.self)
         var versionCID = ngtcp2_version_cid()
         let decoded = ngtcp2_pkt_decode_version_cid(&versionCID, bytes, packet.count, Int(QUICConnectionID.serverLength))
         guard decoded == 0, let dcid = versionCID.dcid else { return }   // unsupported version or garbage
         let key = QUICConnectionID(dcid, count: versionCID.dcidlen)
-        if !forwarded, routes[key] == nil, shards.count > 1, bytes[0] & 0x80 == 0,
-           versionCID.dcidlen == QUICConnectionID.serverLength, Int(dcid[0]) < shards.count, dcid[0] != shard {
+        if !forwarded, routes[key] == nil, shards.count > 1, versionCID.dcidlen > 0 {
+            #if os(Linux)
             // A short-header packet for a connection another engine issued the ID for.
-            forward(packet, to: shards[Int(dcid[0])], remote: remote, remoteLength: remoteLength,
-                    local: local, localLength: localLength)
-            return
+            let owner = bytes[0] & 0x80 == 0 && versionCID.dcidlen == QUICConnectionID.serverLength
+                && Int(dcid[0]) < shards.count ? Int(dcid[0]) : Int(shard)
+            #else
+            // macOS (#0214): Initials too, by client address (NGTCP2QUICEngine+Darwin.swift).
+            let owner = owner(of: bytes, versionCID: versionCID, remote: remote)
+            #endif
+            if owner != Int(shard) {
+                forward(packet, to: shards[owner], remote: remote, remoteLength: remoteLength,
+                        local: local, localLength: localLength)
+                return
+            }
         }
         withUnsafeMutablePointer(to: &remote) { remotePointer in
             withUnsafeMutablePointer(to: &local) { localPointer in
@@ -668,6 +721,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         let connection = NGTCP2QUICConnection(engine: self, remote: remote, local: local)
         guard connection.open(context: context, header: &header, path: &path) else { return }
         connections[ObjectIdentifier(connection)] = connection
+        #if !os(Linux)
+        if connectedSockets { attachSocket(connection) }
+        #endif
         handshaking += 1
         connection.countsAsHandshaking = true
         connection.addInitialRoutes(original: QUICConnectionID(header.dcid))
@@ -714,11 +770,23 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         connection.handshakeEnded()
         expiries.remove(connection)
         for id in connection.routeIDs where routes[id] === connection { routes.removeValue(forKey: id) }
+        #if !os(Linux)
+        detachSocket(connection)
+        #endif
     }
 
     /// Sends one datagram on `path` (the addresses ngtcp2 chose). A full socket buffer drops it;
     /// QUIC's loss recovery sends it again.
-    func send(_ count: Int, path: ngtcp2_path) {
+    func send(_ count: Int, path: ngtcp2_path, for connection: NGTCP2QUICConnection) {
+        #if !os(Linux)
+        // On the connection's own socket while the path is still its peer (#0214).
+        if connection.socket >= 0, connection.sendsOnSocket(path) {
+            _ = Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT)
+            return
+        }
+        // Another path (migration), or no socket of its own: the listener's socket.
+        let fd = self.fd >= 0 ? self.fd : (shards.first?.fd ?? -1)
+        #endif
         _ = photon_udp_send(fd, sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count,
                             path.remote.addr, socklen_t(path.remote.addrlen),
                             path.local.addr, socklen_t(path.local.addrlen))

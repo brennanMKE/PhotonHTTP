@@ -56,6 +56,9 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
     /// streams with some (each holds its own `pendingCredit`), and the connection-level total.
     var creditStreams: [NGTCP2QUICStreamTransport] = []
     var pendingConnectionCredit: UInt64 = 0
+    /// macOS (#0214): the connected UDP socket of the connection's path (shared with the other
+    /// connections a client runs from the same address), or -1.
+    var socket: Int32 = -1
 
     init(engine: NGTCP2QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
         self.engine = engine
@@ -309,7 +312,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
                 if candidate != nil { skipped.insert(candidate!.id); if skipped.count < streams.count { continue } }
                 break
             }
-            engine.send(Int(written), path: path.pointee.path)
+            engine.send(Int(written), path: path.pointee.path, for: self)
             packets += 1
         }
         ngtcp2_conn_update_pkt_tx_time(conn, now)
@@ -342,7 +345,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             let written = photon_conn_write_connection_close(
                 conn, &path.pointee.path, &info, engine.sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
                 Int(ngtcp2_conn_get_max_tx_udp_payload_size(conn)), &ccerr, photon_quic_now())
-            if written > 0 { engine.send(Int(written), path: path.pointee.path) }
+            if written > 0 { engine.send(Int(written), path: path.pointee.path, for: self) }
         }
         terminate(TransportError.connectionReset)
     }

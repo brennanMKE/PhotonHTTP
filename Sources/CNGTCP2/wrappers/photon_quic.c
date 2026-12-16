@@ -431,4 +431,97 @@ ssize_t photon_udp_send(int fd, const uint8_t *buffer, size_t length,
     }
     return sendmsg(fd, &msg, MSG_DONTWAIT);
 }
+// MARK: Connected UDP sockets (macOS, #0214)
+
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+int photon_sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b);
+
+/// `address` as an AF_INET address when it is IPv4-mapped IPv6, else unchanged.
+static socklen_t photon_unmap(const struct sockaddr *address, socklen_t length, struct sockaddr_storage *out) {
+    if (address->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)address;
+        if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) {
+            struct sockaddr_in *v4 = (struct sockaddr_in *)out;
+            memset(v4, 0, sizeof *v4);
+            v4->sin_len = sizeof *v4;
+            v4->sin_family = AF_INET;
+            v4->sin_port = a->sin6_port;
+            memcpy(&v4->sin_addr, &a->sin6_addr.s6_addr[12], 4);
+            return sizeof *v4;
+        }
+    }
+    memcpy(out, address, length);
+    return length;
+}
+
+int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_length,
+                                const struct sockaddr *remote, socklen_t remote_length) {
+    struct sockaddr_storage l, r;
+    socklen_t ll = photon_unmap(local, local_length, &l);
+    socklen_t rl = photon_unmap(remote, remote_length, &r);
+    if (l.ss_family != r.ss_family) { errno = EAFNOSUPPORT; return -1; }
+    if (l.ss_family == AF_INET) ((struct sockaddr_in *)&l)->sin_len = sizeof(struct sockaddr_in);
+    if (l.ss_family == AF_INET6) ((struct sockaddr_in6 *)&l)->sin6_len = sizeof(struct sockaddr_in6);
+    int fd = socket(l.ss_family, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int on = 1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || ioctl(fd, FIONBIO, &on) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) != 0 ||
+        bind(fd, (struct sockaddr *)&l, ll) != 0 || connect(fd, (struct sockaddr *)&r, rl) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+ssize_t photon_udp_recv_connected(int fd, uint8_t *buffer, size_t length, const struct sockaddr_storage *peer,
+                                  struct sockaddr_storage *from, socklen_t *from_length) {
+    struct sockaddr_storage source;
+    socklen_t source_length = sizeof source;
+    ssize_t n = recvfrom(fd, buffer, length, MSG_DONTWAIT, (struct sockaddr *)&source, &source_length);
+    if (n < 0) return n;
+    struct sockaddr_storage unmapped_peer;
+    photon_unmap((const struct sockaddr *)peer, sizeof *peer, &unmapped_peer);
+    if (source_length == 0 || photon_sockaddr_equal((const struct sockaddr *)&source, (const struct sockaddr *)&unmapped_peer)) {
+        *from_length = 0;   // from the peer
+        return n;
+    }
+    // Queued between bind() and connect(), when the socket briefly matched every sender.
+    if (peer->ss_family == AF_INET6 && source.ss_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)&source;
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)from;
+        memset(v6, 0, sizeof *v6);
+        v6->sin6_len = sizeof *v6;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = v4->sin_port;
+        v6->sin6_addr.s6_addr[10] = 0xff;
+        v6->sin6_addr.s6_addr[11] = 0xff;
+        memcpy(&v6->sin6_addr.s6_addr[12], &v4->sin_addr, 4);
+        *from_length = sizeof *v6;
+    } else {
+        memcpy(from, &source, source_length);
+        *from_length = source_length;
+    }
+    return n;
+}
+#endif
+
+int photon_sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b) {
+    if (a->sa_family != b->sa_family) return 0;
+    if (a->sa_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)a, *y = (const struct sockaddr_in *)b;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a, *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_port == y->sin6_port && memcmp(&x->sin6_addr, &y->sin6_addr, sizeof x->sin6_addr) == 0;
+    }
+    return 0;
+}
 #endif

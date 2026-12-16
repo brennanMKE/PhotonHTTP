@@ -1,0 +1,265 @@
+// macOS ngtcp2 engines sharing one UDP port (#0214), with the NGTCP2 trait.
+#if HTTP3 && canImport(CNGTCP2) && NGTCP2 && !os(Linux)
+import CNGTCP2
+import Darwin
+
+/// ## Sharing the port on macOS (#0214)
+///
+/// Darwin's `SO_REUSEPORT` does not spread datagrams over unconnected sockets: the newest one
+/// gets them all. So only shard 0 binds the port unconnected, and each client address (path)
+/// gets its own UDP socket on the engine that owns its connections, bound to the same local
+/// address and port and connected to the client. The kernel delivers a datagram to the most
+/// specific matching socket, so after a path's first datagram its traffic arrives on its own
+/// socket, on its engine, and leaves through it with a plain `send`: no address or
+/// `IP_PKTINFO` per datagram, nothing shared between engines.
+///
+/// A path's socket is shared by every connection the client runs from that address (a client
+/// may multiplex connections on one UDP socket, or reuse its port after abandoning a
+/// connection): the kernel allows only one socket per 4-tuple. So every connection of a path
+/// lives on one engine: a datagram that starts a connection (Initial or 0-RTT, whose
+/// destination ID the client chose) goes to the engine its client address hashes to
+/// (``owner(of:remote:)``); any other goes to the engine whose shard its server-issued ID
+/// names.
+///
+/// Shard 0's socket sees only what no connected socket matches: a path's first Initial(s), and
+/// packets from an address a connection migrated to. It forwards each to its owner through that
+/// engine's single-producer ring: once or twice per path, not per request.
+///
+/// A socket that cannot be opened (descriptors ran out, or the 4-tuple is still held by a
+/// socket the kernel has not released) leaves the connection on shard 0's socket: its datagrams
+/// are then forwarded one by one, which is slower but correct.
+extension NGTCP2QUICEngine {
+    /// Adds `fd` to the engine's kqueue, at once (a change left for a later `kevent` could
+    /// apply to a descriptor number another thread reused after the socket closed).
+    @discardableResult
+    func watch(_ fd: Int32) -> Bool {
+        var change = kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD), fflags: 0,
+                            data: 0, udata: nil)
+        return kevent(kq, &change, 1, nil, 0, nil) == 0
+    }
+
+    /// Waits up to `timeout` ms (-1: forever) for the engine's descriptors and handles what is
+    /// ready: the wake pipe, the listener socket and the paths' sockets.
+    func waitForEvents(timeout: Int32) -> Int32 {
+        var spec = timespec(tv_sec: Int(timeout / 1000), tv_nsec: Int(timeout % 1000) * 1_000_000)
+        let count = timeout < 0 ? kevent(kq, nil, 0, kqEvents, Self.kqEventCapacity, nil) : kevent(kq, nil, 0, kqEvents, Self.kqEventCapacity, &spec)
+        guard count > 0 else { return count }
+        for index in 0..<Int(count) {
+            let ready = Int32(kqEvents[index].ident)
+            if ready == wakeFD {
+                drainWake()
+            } else if ready == fd {
+                receiveDatagrams()
+            } else if let socket = sockets[ready] {
+                receive(on: socket)
+            }
+        }
+        return count
+    }
+
+    /// Reads the datagrams waiting on a path's socket; each is routed by its connection ID.
+    ///
+    /// A datagram may come from another client: between the socket's `bind` and `connect` it
+    /// was the newest socket on the port, so the kernel gave it every sender's datagrams. Those
+    /// keep their real source address (and may be forwarded to another engine).
+    private func receive(on socket: QUICPathSocket) {
+        var peer = socket.remote
+        var local = socket.local
+        let peerLength = Self.length(of: peer)
+        let localLength = Self.length(of: local)
+        for _ in 0..<64 {
+            let (count, source) = Self.receivePathDatagram(socket.fd, into: receiveBuffer, peer: peer)
+            if count < 0 {
+                if errno == EINTR { continue }
+                return   // EAGAIN: drained (or an ICMP error, reported once)
+            }
+            let packet = UnsafeRawBufferPointer(rebasing: receiveBuffer[0..<count])
+            if var (other, otherLength) = source {
+                // Never treated as this path's: routed (or forwarded) by its own address and ID.
+                dispatch(packet, remote: &other, remoteLength: otherLength, local: &local, localLength: localLength)
+            } else {
+                dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength)
+            }
+            // Its last connection ended while handling it: the socket is closed.
+            if socket.users == 0 { return }
+        }
+    }
+
+    /// One datagram from a path socket: its length (-1 and `errno` on failure), and its real
+    /// source when that is not `peer` (one queued between the socket's `bind` and `connect`).
+    static func receivePathDatagram(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer,
+                                    peer: sockaddr_storage) -> (count: Int, source: (sockaddr_storage, socklen_t)?) {
+        var peer = peer
+        var other = sockaddr_storage()
+        var otherLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let count = photon_udp_recv_connected(fd, buffer.baseAddress!.assumingMemoryBound(to: UInt8.self), buffer.count,
+                                              &peer, &other, &otherLength)
+        return (count, count >= 0 && otherLength > 0 ? (other, otherLength) : nil)
+    }
+
+    /// The engine that owns a datagram that no route of the receiving engine matched: for a
+    /// packet that may start a connection, the one its client address hashes to; otherwise
+    /// the shard its server-issued destination ID names.
+    func owner(of bytes: UnsafePointer<UInt8>, versionCID: ngtcp2_version_cid, remote: sockaddr_storage) -> Int {
+        let count = shards.count
+        if bytes[0] & 0x80 == 0 || !Self.startsConnection(bytes[0], version: versionCID.version) {
+            if versionCID.dcidlen == QUICConnectionID.serverLength, let dcid = versionCID.dcid, Int(dcid[0]) < count {
+                return Int(dcid[0])
+            }
+        }
+        return Int(QUICPathKey.hash(remote) % UInt64(count))
+    }
+
+    /// Whether a long-header packet is an Initial or 0-RTT packet (its destination ID is the
+    /// client's choice until the server answers).
+    private static func startsConnection(_ first: UInt8, version: UInt32) -> Bool {
+        let type = (first & 0x30) >> 4
+        // QUIC v2 (RFC 9369) renumbers the types: Initial 1, 0-RTT 2; v1: Initial 0, 0-RTT 1.
+        return version == 0x6b33_43cf ? (type == 1 || type == 2) : (type == 0 || type == 1)
+    }
+
+    /// Gives `connection` its path's connected socket, opening it if no other connection of
+    /// the path has one. Engine thread.
+    func attachSocket(_ connection: NGTCP2QUICConnection) {
+        let key = QUICPathKey(remote: connection.remote, local: connection.local)
+        if let shared = pathSockets[key] {
+            shared.users += 1
+            connection.socket = shared.fd
+            return
+        }
+        var remote = connection.remote
+        var local = connection.local
+        let fd = withUnsafePointer(to: &local) { localPointer in
+            withUnsafePointer(to: &remote) { remotePointer in
+                localPointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { l in
+                    remotePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { r in
+                        photon_udp_connected_socket(l, Self.length(of: connection.local), r, Self.length(of: connection.remote))
+                    }
+                }
+            }
+        }
+        guard fd >= 0 else { return }   // stays on the listener's socket
+        guard watch(fd) else { return Self.closeDescriptor(fd) }
+        let socket = QUICPathSocket(fd: fd, key: key, remote: connection.remote, local: connection.local)
+        sockets[fd] = socket
+        pathSockets[key] = socket
+        connection.socket = fd
+    }
+
+    /// Releases `connection`'s share of its path's socket, closing it after the last one
+    /// (closing removes it from the kqueue). Engine thread.
+    func detachSocket(_ connection: NGTCP2QUICConnection) {
+        let fd = connection.socket
+        guard fd >= 0 else { return }
+        connection.socket = -1
+        guard let socket = sockets[fd] else { return }
+        socket.users -= 1
+        guard socket.users == 0 else { return }
+        sockets.removeValue(forKey: fd)
+        if pathSockets[socket.key] === socket { pathSockets.removeValue(forKey: socket.key) }
+        var change = kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_DELETE), fflags: 0,
+                            data: 0, udata: nil)
+        _ = kevent(kq, &change, 1, nil, 0, nil)
+        Self.closeDescriptor(fd)
+    }
+
+    static func length(of address: sockaddr_storage) -> socklen_t {
+        switch Int32(address.ss_family) {
+        case AF_INET: socklen_t(MemoryLayout<sockaddr_in>.size)
+        case AF_INET6: socklen_t(MemoryLayout<sockaddr_in6>.size)
+        default: socklen_t(MemoryLayout<sockaddr_storage>.size)
+        }
+    }
+}
+
+/// A path's connected UDP socket on macOS (#0214), shared by the path's connections.
+/// Engine-confined.
+final class QUICPathSocket {
+    let fd: Int32
+    let key: QUICPathKey
+    let remote: sockaddr_storage
+    let local: sockaddr_storage
+    var users = 1
+
+    init(fd: Int32, key: QUICPathKey, remote: sockaddr_storage, local: sockaddr_storage) {
+        self.fd = fd
+        self.key = key
+        self.remote = remote
+        self.local = local
+    }
+}
+
+/// A path (client address and port, local address and port) as a dictionary key.
+struct QUICPathKey: Hashable {
+    var remoteAddress: (UInt64, UInt64) = (0, 0)
+    var localAddress: (UInt64, UInt64) = (0, 0)
+    var ports: UInt32 = 0
+    var family: UInt8 = 0
+
+    init(remote: sockaddr_storage, local: sockaddr_storage) {
+        let r = Self.parts(remote)
+        let l = Self.parts(local)
+        remoteAddress = r.address
+        localAddress = l.address
+        ports = UInt32(r.port) << 16 | UInt32(l.port)
+        family = remote.ss_family
+    }
+
+    /// FNV-1a over the client's address and port: spreads paths over engines.
+    static func hash(_ remote: sockaddr_storage) -> UInt64 {
+        let p = parts(remote)
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for word in [p.address.0, p.address.1, UInt64(p.port)] {
+            var value = word
+            for _ in 0..<8 {
+                h = (h ^ (value & 0xff)) &* 0x0000_0100_0000_01b3
+                value >>= 8
+            }
+        }
+        return h
+    }
+
+    private static func parts(_ address: sockaddr_storage) -> (address: (UInt64, UInt64), port: UInt16) {
+        var copy = address
+        return withUnsafeBytes(of: &copy) { raw in
+            switch Int32(address.ss_family) {
+            case AF_INET:
+                // sockaddr_in: len, family, port (2), addr (4)
+                return ((UInt64(raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)), 0),
+                        raw.loadUnaligned(fromByteOffset: 2, as: UInt16.self))
+            case AF_INET6:
+                // sockaddr_in6: len, family, port (2), flowinfo (4), addr (16)
+                return ((raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self), raw.loadUnaligned(fromByteOffset: 16, as: UInt64.self)),
+                        raw.loadUnaligned(fromByteOffset: 2, as: UInt16.self))
+            default:
+                return ((0, 0), 0)
+            }
+        }
+    }
+
+    static func == (a: QUICPathKey, b: QUICPathKey) -> Bool {
+        a.remoteAddress == b.remoteAddress && a.localAddress == b.localAddress && a.ports == b.ports && a.family == b.family
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(remoteAddress.0)
+        hasher.combine(remoteAddress.1)
+        hasher.combine(localAddress.0)
+        hasher.combine(localAddress.1)
+        hasher.combine(ports)
+    }
+}
+
+extension NGTCP2QUICConnection {
+    /// Whether a packet on `path` goes to the client its path socket is connected to.
+    func sendsOnSocket(_ path: ngtcp2_path) -> Bool {
+        guard let address = path.remote.addr else { return false }
+        var peer = remote
+        return withUnsafePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                photon_sockaddr_equal(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr.self), $0) != 0
+            }
+        }
+    }
+}
+#endif
