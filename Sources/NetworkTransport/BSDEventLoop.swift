@@ -43,10 +43,12 @@ class KQueueTarget: @unchecked Sendable {
 /// backends.
 ///
 /// A job enqueued **on the loop's own thread** (a continuation resumed by a readiness event,
-/// a task the connection itself starts) goes on a thread-confined list: no lock, no atomic, no
-/// wake-up. Only a job enqueued from **another thread** (a connection task the acceptor starts,
-/// a timer, shutdown) takes the remote list's lock and may wake the loop. So the request path
-/// of a connection that runs on its loop touches nothing another loop touches.
+/// a task the connection itself starts, a connection task its loop's acceptor starts, a
+/// timer of the loop's own wheel) goes on a thread-confined list: no lock, no atomic, no
+/// wake-up. Only a job enqueued from **another thread** (an accept task starting, a shutdown
+/// signal, a task resumed from outside the loop) takes the remote list's lock and may wake the
+/// loop. Since #0206 a new connection starts on the loop that accepted it, so nothing per
+/// request or per connection takes that lock: it is a plain per-loop `Mutex`.
 ///
 /// Waking uses a store/load pair on two flags (`sleeping`, `remotePending`): the loop sets
 /// `sleeping` and then checks `remotePending` before it blocks; an enqueuer sets
@@ -60,7 +62,7 @@ final class LoopRunQueue: @unchecked Sendable {
     let index: Int
     private var local: [UnownedJob] = []
     private var running: [UnownedJob] = []
-    private let remote = SharedMutex<[UnownedJob]>([])
+    private let remote = Mutex<[UnownedJob]>([])
     private let remotePending = Atomic<Bool>(false)
     private let sleeping = Atomic<Bool>(false)
     /// Set by ``close()``: on the loop thread (confined) and under `remote`'s lock.
@@ -195,11 +197,17 @@ enum WorkerIndices {
 }
 
 extension BSDEventLoop {
-    /// The next loop, round-robin (a new socket's owner).
+    /// The owner of a new socket: the calling loop when called on a loop thread (an outbound
+    /// connection a connection task opens stays on its loop, so its events resume that task
+    /// without a cross-thread enqueue), otherwise the next loop, round-robin.
     static func next() -> BSDEventLoop {
+        if let worker = WorkerThread.current, worker < loops.count { return loops[worker] }
         let index = nextLoopIndex.add(1, ordering: .relaxed).oldValue
         return loops[index % loops.count]
     }
+
+    /// Every loop, by index (a per-loop listener has one acceptor on each, #0206).
+    static var all: [BSDEventLoop] { loops }
 
     /// The number of loops.
     static var count: Int { loops.count }
@@ -369,7 +377,7 @@ private enum Epoll {
 /// events, instead of being handed to a libdispatch worker. Each request then stays on one
 /// thread from `epoll_wait` to `write`: no worker wake-up (a futex and a context switch per
 /// request) and no cross-core cache misses. There is one loop per core, like nginx's workers.
-/// Jobs enqueued from other threads (the acceptor, timers, shutdown) wake the loop with the
+/// Jobs enqueued from other threads (an accept task starting, shutdown) wake the loop with the
 /// eventfd.
 final class BSDEventLoop: TaskExecutor, Sendable {
     let epfd: Int32

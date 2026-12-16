@@ -1,0 +1,135 @@
+import Foundation
+import HTTPCore
+import HTTPServer
+import HTTPTestSupport
+import NetworkTransport
+import Synchronization
+import Testing
+
+/// #0206: a server over a ``BSDSocketListener`` accepts on every event loop, and each
+/// connection's task runs on the loop that accepted it.
+@Suite struct LoopAcceptTests {
+    /// Answers each connection with the worker thread its task runs on, before and after a
+    /// read, then closes.
+    struct WorkerProtocol: ConnectionProtocol {
+        static var alpnTokens: [String] { ["worker"] }
+        static func matchesCleartextPreface(_ bytes: borrowing ByteBuffer) -> SniffResult { .match }
+
+        func run<T: ByteStreamTransport, H: HTTPHandler>(_ t: T, handler: H, context: ConnectionContext) async {
+            let before = WorkerThread.current ?? -1
+            var buffer = ByteBuffer(capacity: 64)
+            _ = try? await t.receive(into: &buffer, maxLength: 64)
+            let after = WorkerThread.current ?? -1
+            try? await t.send(ByteBuffer(bytes: Array("\(before) \(after)\n".utf8)), endOfStream: true)
+            await t.close(.normal)
+        }
+    }
+
+    /// Connects, sends a byte, and returns the server's answer (or `nil` if the server closed
+    /// without one).
+    static func ask(port: UInt16) async throws -> String? {
+        let client = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+        var buffer = ByteBuffer(capacity: 64)
+        do {
+            try await client.send(ByteBuffer(bytes: [0x21]), endOfStream: false)
+            while try await client.receive(into: &buffer, maxLength: 64) > 0 {}
+        } catch {
+            await client.close(.normal)
+            throw error
+        }
+        await client.close(.normal)
+        let text = buffer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }
+        return text.isEmpty ? nil : text
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func connectionsRunOnTheLoopThatAcceptedThem() async throws {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let listener = try BSDSocketListener()
+        let server = Server(listeners: [ServerListener.byteStream(listener, name: "w")],
+                            protocols: [WorkerProtocol()], handler: NoContentHandler())
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            let port = try #require(try await server.waitUntilRunning().first?.port)
+            var workers = Set<Int>()
+            for _ in 0..<(4 * cores) {
+                let answer = try #require(try await Self.ask(port: port))
+                let parts = answer.split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Int($0) }
+                #expect(parts.count == 2 && parts[0] >= 0 && parts[0] == parts[1], "answer: \(answer)")
+                workers.insert(parts[0])
+            }
+            #expect(workers.allSatisfy { $0 < cores })
+            if cores >= 4 { #expect(workers.count >= 2, "workers: \(workers.sorted())") }
+            #expect(server.acceptedConnectionCount == 4 * cores)
+            // Taken by the per-loop acceptors, not by `connections`.
+            let acceptors = try listener.loopAcceptors()
+            #expect(acceptors.count == min(cores, WorkerThread.capacity))
+            #expect(acceptors.reduce(0) { $0 + $1.acceptedConnectionCount } == 4 * cores)
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+
+    /// The connection limit holds across the loops' accept tasks: with `.refuse` and a limit
+    /// of 2, a third connection is closed unanswered while two are open, and one is served
+    /// again after a slot frees.
+    @Test(.timeLimit(.minutes(1)))
+    func connectionLimitHoldsAcrossLoops() async throws {
+        let probe = Probe()
+        let server = Server(configuration: ServerConfiguration(maxConnections: 2, connectionLimitPolicy: .refuse),
+                            listeners: [ServerListener.byteStream(try BSDSocketListener(), name: "e")],
+                            protocols: [TestEchoProtocol(probe: probe)], handler: NoContentHandler())
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            let port = try #require(try await server.waitUntilRunning().first?.port)
+            let first = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            let second = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            try await eventually { server.openConnectionCount == 2 }
+            let third = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            try await eventually { server.refusedConnectionCount == 1 }
+            var buffer = ByteBuffer(capacity: 16)
+            #expect((try? await third.receive(into: &buffer, maxLength: 16)) ?? 0 == 0)
+            #expect(server.openConnectionCount == 2)
+            #expect(server.peakConnectionCount == 2)
+
+            await first.close(.normal)
+            try await eventually { server.openConnectionCount == 1 }
+            let fourth = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            try await fourth.send(ByteBuffer(bytes: [0x34]), endOfStream: false)
+            buffer.clear()
+            #expect(try await fourth.receive(into: &buffer, maxLength: 16) == 1)
+            #expect(server.acceptedConnectionCount == 3)
+
+            for client in [second, third, fourth] { await client.close(.normal) }
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+
+    /// `.backpressure` across the loops: many clients at once through a limit of 3 are all
+    /// served, none refused, and every slot comes back.
+    @Test(.timeLimit(.minutes(1)))
+    func backpressureServesEveryClientAcrossLoops() async throws {
+        let server = Server(configuration: ServerConfiguration(maxConnections: 3, connectionLimitPolicy: .backpressure,
+                                                               drainTimeout: .seconds(5)),
+                            listeners: [ServerListener.byteStream(try BSDSocketListener(), name: "w")],
+                            protocols: [WorkerProtocol()], handler: NoContentHandler())
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            let port = try #require(try await server.waitUntilRunning().first?.port)
+            let answered = try await withThrowingTaskGroup(of: Bool.self) { clients in
+                for _ in 0..<48 {
+                    clients.addTask { try await Self.ask(port: port) != nil }
+                }
+                return try await clients.reduce(0) { $0 + ($1 ? 1 : 0) }
+            }
+            #expect(answered == 48)
+            try await eventually { server.openConnectionCount == 0 }
+            #expect(server.acceptedConnectionCount == 48)
+            #expect(server.refusedConnectionCount == 0)
+            #expect(server.peakConnectionCount <= 3)
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+}

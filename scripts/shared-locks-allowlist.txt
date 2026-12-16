@@ -102,15 +102,19 @@ Sources/HTTPCore/Shards.swift|ShardIndex.nextFallback  off request path: taken o
 # --- HTTPServer
 Sources/HTTPServer/ProtocolRegistry.swift|PrefixedTransport.prefix  per connection: built per sniffed connection.
 Sources/HTTPServer/Server.swift|GenerationInstall.outcome  startup-reload-shutdown: settled only when a restart installs a generation.
+Sources/HTTPServer/Server.swift|ListenerGeneration.admitting  startup-reload-shutdown: stored once when the server drains; admissions only load it (#0206).
 Sources/HTTPServer/Server.swift|ListenerGeneration.retiring  startup-reload-shutdown: stored once at retire; closes only load it.
 Sources/HTTPServer/Server.swift|Server.state  startup-reload-shutdown: lifecycle, restart, retirement and statistics; accept and serve use generation.spec.
 Sources/HTTPServer/ServerListener.swift|ServerListener.Storage.made  startup-reload-shutdown: resolved only at bind and rebind.
 
 # --- NetworkTransport
+Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.pendingReleases  per loop: taken only when a socket is closed on a thread other than its loop; connections and, since #0206, outbound sockets opened on a loop are closed on their own loop (thread-local list).
+Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.releasesPending  as BSDEventLoop.pendingReleases.
 Sources/NetworkTransport/BSDEventLoop.swift|KQueueTarget.epollRegistered  per connection: one flag per socket, set at first arm, cleared at unregister.
 Sources/NetworkTransport/BSDEventLoop.swift|WorkerIndices.borrowed  startup-reload-shutdown: taken only when a QUIC engine starts and ends.
-Sources/NetworkTransport/BSDSocketCore.swift|SocketCore.state  per connection: one per socket; its tasks and its owning loop's eventFired.
-Sources/NetworkTransport/BSDSocketListener.swift|BSDSocketListener.state  per loop: one per listener, taken per accept only by its single accept loop, plus start, close and statistics.
+Sources/NetworkTransport/BSDSocketCore.swift|SocketCore.state  per connection: one per socket; its tasks and its owning loop's eventFired. On macOS a listener's per-loop acceptor core is also taken by the previous loop when it passes the accept turn (armRead, once per accepted connection, one neighbouring loop; #0206).
+Sources/NetworkTransport/BSDSocketListener.swift|BSDSocketListener.state  startup-reload-shutdown: one per listener; start, close, restart, statistics, and per accept only for a single `connections` consumer. The server's per-loop acceptors (#0206) take it only once the listener closed (pending connections).
+Sources/NetworkTransport/BSDSocketListener.swift|BSDLoopAcceptor.accepted  per loop: written only by its loop's accept task; read by statistics.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICConnection.swift|NGTCP2QUICConnection.shared  per connection: its own engine callbacks and its task.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.started  startup-reload-shutdown: stored at start, read in deinit.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.

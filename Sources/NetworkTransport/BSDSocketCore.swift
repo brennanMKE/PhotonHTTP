@@ -139,10 +139,12 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
 
     // MARK: Waits
 
-    func wait(_ direction: Direction) async -> WaitOutcome {
+    /// With `arming` false the wait arms nothing: it parks until someone else arms this core
+    /// (``armRead()``, a listener passing its accept turn on, #0206) and the event fires.
+    func wait(_ direction: Direction, arming: Bool = true) async -> WaitOutcome {
         await withTaskCancellationHandler {
             await withUnsafeContinuation { (continuation: UnsafeContinuation<WaitOutcome, Never>) in
-                enum Arm { case arm(Int32), ready, stop }
+                enum Arm { case arm(Int32), ready, stop, parked }
                 let arm: Arm = state.withLock { state in
                     if Task.isCancelled || state.closing { return .stop }
                     switch direction {
@@ -150,11 +152,13 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
                         precondition(state.readWaiter == nil, "SocketCore: concurrent read waits")
                         if state.pendingRead { state.pendingRead = false; return .ready }
                         state.readWaiter = continuation
+                        guard arming else { return .parked }
                         state.everArmedRead = true
                     case .write:
                         precondition(state.writeWaiter == nil, "SocketCore: concurrent write waits")
                         if state.pendingWrite { state.pendingWrite = false; return .ready }
                         state.writeWaiter = continuation
+                        guard arming else { return .parked }
                         state.everArmedWrite = true
                     }
                     state.users += 1
@@ -168,6 +172,8 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
                 case .ready:
                     continuation.resume(returning: .ready)
                     return
+                case .parked:
+                    return
                 case .arm(let fd):
                     armFD = fd
                 }
@@ -180,6 +186,24 @@ final class SocketCore: KQueueTarget, @unchecked Sendable {
         } onCancel: {
             cancelWait(direction)
         }
+    }
+
+    /// Arms a one-shot read wait from any thread, for a task that waits (or will wait) with
+    /// `arming: false` (#0206: the kqueue listener hands its accept turn to the next loop's
+    /// acceptor this way). Does nothing once closing. Arm it only when no read wait is armed.
+    func armRead() {
+        let fd = state.withLock { state -> Int32? in
+            guard !state.closing else { return nil }
+            state.users += 1
+            state.everArmedRead = true
+            return state.fd
+        }
+        guard let fd else { return }
+        if loop.arm(fd: fd, filter: EventFilter.read, target: self) != 0 {
+            // Could not arm: wake the waiter at once; its accept reports the error.
+            eventFired(filter: EventFilter.read)
+        }
+        release()
     }
 
     private func take(_ direction: Direction) -> UnsafeContinuation<WaitOutcome, Never>? {
