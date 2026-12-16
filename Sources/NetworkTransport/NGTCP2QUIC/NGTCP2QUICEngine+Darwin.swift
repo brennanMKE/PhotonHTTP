@@ -399,6 +399,8 @@ struct QUICPathRouter {
     private var inWindow: [Int]
     /// ``heldUntil`` as the current window's burst began.
     private var heldAtBurst: [UInt64]
+    /// The last window ended in a burst that goes on in this one (same ``heldAtBurst``).
+    private var burstGoesOn = false
     /// New paths per window, an exponential average over about 8 windows, in 1/256ths.
     private var rate: UInt64 = 0
     /// The fewest new paths an engine gets within ``burstWindow`` before the next one gets them:
@@ -456,8 +458,11 @@ struct QUICPathRouter {
         if elapsed >= Self.burstWindow {
             // Close the window (and any empty ones since) into the average.
             let windows = min(elapsed / Self.burstWindow, 64)
+            let previousRate = rate
             rate = (rate * 7 + UInt64(windowCount) << 8) / 8
             for _ in 1..<max(windows, 1) { rate = rate * 7 / 8 }
+            // A burst that filled the window it began in goes on in the next one.
+            burstGoesOn = elapsed < 2 * Self.burstWindow && windowCount >= max(Self.burstLimit, Int(previousRate >> 7))
             windowStart = now
             windowCount = 0
             for engine in 0..<engineCount { inWindow[engine] = 0 }
@@ -466,8 +471,9 @@ struct QUICPathRouter {
         let room = max(steady, min((windowCount + Self.burstEngines) / Self.burstEngines, Self.burstPerEngine))
         // In a burst, engines its own handshakes made busy keep taking their share (#0222):
         // only an engine held when the burst began is skipped.
-        if windowCount == steady { heldAtBurst = heldUntil }
-        let engine = choose(now: now, room: room, held: windowCount >= steady ? heldAtBurst : heldUntil)
+        if windowCount == steady && !burstGoesOn { heldAtBurst = heldUntil }
+        let inBurst = windowCount >= steady || burstGoesOn
+        let engine = choose(now: now, room: room, held: inBurst ? heldAtBurst : heldUntil)
         windowCount += 1
         inWindow[engine] += 1
         assignments[path] = (engine, now, connectionID)
