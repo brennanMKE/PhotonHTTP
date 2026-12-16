@@ -328,6 +328,11 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
                 }
                 if dataLength >= 0 {
                     candidate.didWrite(Int(dataLength), finIncluded: fin && Int(dataLength) == vec.len)
+                } else if written > 0 && ngtcp2_conn_get_max_data_left(conn) > 0 {
+                    // A packet of its own without the stream's data (#0228): PATH_CHALLENGE or
+                    // PATH_RESPONSE (a client that migrated or rebound), or a PMTUD probe. The
+                    // stream still has credit: it goes in the next packet, not after the next
+                    // flush (which only an expiry might bring, up to a path validation's 3 s).
                 } else {
                     skipped.insert(candidate.id)   // connection-level flow control: try others
                 }
