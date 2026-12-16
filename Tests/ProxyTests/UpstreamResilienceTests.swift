@@ -368,40 +368,51 @@ struct ProxyHandler: HTTPHandler {
             return okResponse
         }
         let proxy = ReverseProxy(mounts: [mount([target(1), target(2), target(3)]) { $0.retries = 1 }], client: client)
-        #expect(try await send(proxy, "/a").status == .ok)
+        // One thread, rotation from the first upstream (#0207: each thread rotates on its own).
+        let status = try await ProxyTestThread.run { () async throws -> HTTPStatus in
+            proxy.mounts[0].balancer.rotate(to: 0)
+            return try await send(proxy, "/a").status
+        }
+        #expect(status == .ok)
         #expect(client.ports == [1, 2])
     }
 
     @Test func roundRobinSpreadsRequests() async throws {
         let client = ScriptedClient { _ in okResponse }
         let proxy = ReverseProxy(mounts: [mount([target(1), target(2), target(3)])], client: client)
-        for _ in 0..<6 { _ = try await send(proxy, "/a") }
+        try await ProxyTestThread.run {
+            proxy.mounts[0].balancer.rotate(to: 0)
+            for _ in 0..<6 { _ = try await send(proxy, "/a") }
+        }
         #expect(client.ports == [1, 2, 3, 1, 2, 3])
     }
 
     @Test(.timeLimit(.minutes(1))) func stalePooledConnectionIsRetriedForGetOnly() async throws {
-        // Answers one request per connection without `connection: close`, then closes.
-        let upstream = try await ScriptedUpstream { conn, _, _ in
-            await ScriptedUpstream.send(conn, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-        }
-        let client = UpstreamHTTP1Client()
-        let target = upstream.target
-        func request(_ method: HTTPMethod) -> UpstreamRequest {
-            UpstreamRequest(method: method, target: "/", host: "x", headers: HTTPFields())
-        }
-        #expect(try await collect(client.send(request(.get), body: .empty, to: target).body) == "ok")
-        #expect(client.idleCount(for: target.address) == 1)
-        try await Task.sleep(for: .milliseconds(100)) // the upstream closes the pooled connection
-        #expect(try await collect(client.send(request(.get), body: .empty, to: target).body) == "ok")
-        #expect(client.connectionsOpened == 2)
+        // One thread: pooled connections are reused per thread (#0207).
+        try await ProxyTestThread.run {
+            // Answers one request per connection without `connection: close`, then closes.
+            let upstream = try await ScriptedUpstream { conn, _, _ in
+                await ScriptedUpstream.send(conn, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            }
+            let client = UpstreamHTTP1Client()
+            let target = upstream.target
+            func request(_ method: HTTPMethod) -> UpstreamRequest {
+                UpstreamRequest(method: method, target: "/", host: "x", headers: HTTPFields())
+            }
+            #expect(try await collect(client.send(request(.get), body: .empty, to: target).body) == "ok")
+            #expect(client.idleCount(for: target.address) == 1)
+            try await Task.sleep(for: .milliseconds(100)) // the upstream closes the pooled connection
+            #expect(try await collect(client.send(request(.get), body: .empty, to: target).body) == "ok")
+            #expect(client.connectionsOpened == 2)
 
-        // #0120: the liveness check before reuse sees that the upstream closed the pooled
-        // connection, so a POST (never retried) goes out on a fresh one instead of failing.
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(try await collect(client.send(request(.post), body: .empty, to: target).body) == "ok")
-        #expect(client.connectionsOpened == 3)
-        await client.shutdown()
-        await upstream.stop()
+            // #0120: the liveness check before reuse sees that the upstream closed the pooled
+            // connection, so a POST (never retried) goes out on a fresh one instead of failing.
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(try await collect(client.send(request(.post), body: .empty, to: target).body) == "ok")
+            #expect(client.connectionsOpened == 3)
+            await client.shutdown()
+            await upstream.stop()
+        }
     }
 }
 
@@ -411,6 +422,7 @@ struct ProxyHandler: HTTPHandler {
     @Test func passiveHealthMarksDownForTheCooldown() {
         let balancer = UpstreamBalancer(count: 2, policy: UpstreamHealthPolicy(maxFailures: 2, cooldown: .seconds(10)))
         let now = ContinuousClock.now
+        balancer.rotate(to: 0)
         #expect(balancer.order(now: now) == [0, 1])
         #expect(balancer.order(now: now) == [1, 0])
         balancer.recordFailure(0, now: now)
@@ -445,7 +457,13 @@ struct ProxyHandler: HTTPHandler {
             $0.retries = 1
             $0.health = UpstreamHealthPolicy(maxFailures: 2, cooldown: .seconds(60))
         }], client: client)
-        for _ in 0..<6 { #expect(try await send(proxy, "/a").status == .ok) }
+        let statuses = try await ProxyTestThread.run { () async throws -> [HTTPStatus] in
+            proxy.mounts[0].balancer.rotate(to: 0)
+            var statuses: [HTTPStatus] = []
+            for _ in 0..<6 { statuses.append(try await send(proxy, "/a").status) }
+            return statuses
+        }
+        #expect(statuses == Array(repeating: .ok, count: 6))
         // 1 fails on the 1st and 3rd requests, then is skipped.
         #expect(client.ports == [1, 2, 2, 1, 2, 2, 2, 2])
     }

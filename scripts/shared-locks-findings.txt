@@ -34,15 +34,5 @@ Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.comm
 # --- Timers off the event loops
 Sources/HTTPCore/LoopTimer.swift|TimerShard.mutex  min(cores, 64) shards picked by task hash, not by connection: every off-loop sleep (add, cancel, expiry) of HTTP/1, HTTP/2, HTTP/3 and sniff timeouts on macOS Network.framework TLS and QUIC takes a lock other connections share. Striping (rule 4) is not a fix.
 
-# --- HTTP/3
-Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.state  per server, 64 shards: taken at every HTTP/3 connection open and close; on macOS (Network.framework, no worker thread) the shard is a hash, shared by connections from every pool thread.
-Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.live  every connection open reads all 64 shards' live counters (liveConnections, when maxIdleConnections is set: default 1000), which every open and close writes.
-Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.lastSweep  one per tracker: every connection open try-locks it while more than maxIdleConnections are live.
-
 # --- Components
-Sources/ConfigFile/ReloadableHandler.swift|ReloadableHandler.state  one per server: every HTTP/2 and HTTP/3 connection start calls extendedConnectProtocols(in: handler), which reads `current` under this lock. Read the connection shard's generation instead, or cache the flag per generation.
-Sources/Auth/FailureLimiter.swift|FailureLimiter.buckets  one Mutex over the whole table, shared by every connection: retryAfter takes it on every request to a protected path that carries Authorization, recordFailure on each failure.
-Sources/Compression/ContentCodec.swift|EncoderPool.idle  one pool per coding per middleware: off a worker thread (all macOS Network.framework TLS h1/h2, HTTP/3, transport: nw) every compressed response takes it twice.
-Sources/Proxy/UpstreamBalancer.swift|UpstreamBalancer.sharedNext  one per mount: wrappingAdd per proxied request off a worker thread (macOS NW transports) when the mount has more than one upstream.
-Sources/Proxy/UpstreamHTTP1Client.swift|UpstreamHTTP1Client.opened  one per config generation: add(1) per upstream connect, which is per proxied request when the upstream does not keep connections alive. Statistics only: count per pool row or per loop.
-Sources/Proxy/UpstreamPool.swift|UpstreamPools.Row.state  the shared row (rows[WorkerThread.capacity]) is taken at checkout and checkin of every proxied request when the mount sets maxConnections (all platforms), or off a worker thread (macOS NW transports).
+Sources/Proxy/UpstreamPool.swift|UpstreamPools.Capped.state  one per proxy client: taken at checkout and checkin of every proxied request whose mount sets pool.maxConnections (opt-in; uncapped pools are per thread since #0207). Owner decision (#0207): the cap promises the upstream a server-wide connection limit with a FIFO queue, which needs one count every thread sees; per-thread budgets would strand capacity. Kept until the owner decides.
