@@ -136,7 +136,36 @@ sws-bench load --url http://127.0.0.1:PORT/ [--path PATH] [--connections N] [--d
   retried once on a new connection (counted as a stale retry, not an error).
 - Reports requests/s, body MiB/s, latency p50/p90/p99/max/mean, status counts, and errors by kind.
 
-Known limits of the client:
+## `sws-bench h3load`
+
+An HTTP/3 load client on the vendored ngtcp2 over OpenSSL 3.5 (#0218). It exists only in a
+build with `--traits default,NGTCP2` (macOS; sws-bench is not built on Linux); other builds
+print an error.
+
+```
+sws-bench h3load [-c N] [-t THREADS] [-p STREAMS] [-z S | -n N] [--new-connection]
+                 [--tls-groups LIST] [--json] https://127.0.0.1:PORT/PATH
+```
+
+- `--new-connection`: every request on a fresh QUIC connection from a fresh UDP port (full TLS
+  1.3 handshake, one GET, CONNECTION_CLOSE). oha 1.17 can't do this over h3: it reuses QUIC
+  connections even with `--disable-keepalive`. Latency then includes the handshake.
+- Otherwise `-c` connections each keep `-p` requests in flight (streams in parallel).
+- `-t` worker threads (default min(c, 4)), each with its own sockets, ngtcp2 connections and
+  `poll` loop; nothing is shared until the stats are merged. Loopback only (numeric
+  127.0.0.0/8 or `::1`); the certificate is not verified. OpenSSL's default key exchange
+  (X25519MLKEM768 first, as browsers send) unless `--tls-groups`.
+- `-z` counts what completes within the duration (requests in flight at the end are reported,
+  not counted); `-n` waits for every request (up to `--grace`), and unfinished ones are errors.
+- `--json` uses oha's keys (`summary.requestsPerSec`, `latencyPercentiles` in seconds,
+  `statusCodeDistribution`, `errorDistribution`) plus `client` (connections opened,
+  handshakes, `cpuMicrosPerRequest` from `getrusage`).
+- `scripts/bench-servers.sh` uses it with `PROTO=h3 H3CLIENT=sws-bench SWSBENCH=…`, adding the
+  `newconn` mode (and running `close` as a new connection per request); with `CONTENTION=1` the
+  cases are p1 and newconn at c=16 and c=64. Every run's `client_us_req` column is the
+  client's CPU per request, for oha too.
+
+Known limits of the `load` client:
 
 - Network.framework connection setup is expensive, so in close mode `sws-bench` saturates long
   before oha does (see the Caddy rows in `M0-baseline.md`); use oha's number for close-mode

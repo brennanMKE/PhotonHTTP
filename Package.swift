@@ -149,7 +149,7 @@ targets += [
         swiftSettings: modernSwiftSettings),
     .testTarget(
         name: "SWSBenchTests",
-        dependencies: ["SWSBench"],
+        dependencies: ["SWSBench", "HTTPCore", "HTTP3", "NetworkTransport", "HTTPTestSupport"],
         swiftSettings: modernSwiftSettings),
 ]
 #endif
