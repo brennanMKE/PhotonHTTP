@@ -190,6 +190,8 @@ public final class UnixSocketListener: Sendable {
     /// Throws ``TransportError/closed`` before ``listen()`` or after ``close()``. Do not use
     /// ``connections`` as well.
     public func loopAcceptors() throws -> [UnixLoopAcceptor] {
+        // #0211: one accept loop on the global pool with the SharedKqueueLoops trait.
+        guard WorkerIndices.loopsRunConnections else { throw TransportError.failed(code: ENOTSUP) }
         let (acceptors, created) = try state.withLock { state throws(TransportError) -> ([UnixLoopAcceptor], Bool) in
             if let acceptors = state.acceptors { return (acceptors, false) }
             guard let first = state.core, !state.closed else { throw .closed }

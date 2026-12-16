@@ -245,8 +245,17 @@ private enum LoopPicker {
 /// run, so per-worker caches (static files, proxy pools, HTTP/3 limits) work on them too.
 /// Taken and returned only when an engine starts and ends, never per connection.
 enum WorkerIndices {
-    /// The number of socket loops: one per core, at most ``WorkerThread/capacity``.
+    /// The number of socket loops: one per core, at most ``WorkerThread/capacity``. Two on
+    /// macOS with the `SharedKqueueLoops` trait (#0211), which only resume continuations there.
+    #if canImport(Darwin) && SharedKqueueLoops
+    static let loopCount = 2
+    /// Whether connection tasks run on the loops (false with the `SharedKqueueLoops` trait).
+    static let loopsRunConnections = false
+    #else
     static let loopCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity))
+    /// Whether connection tasks run on the loops (false with the `SharedKqueueLoops` trait).
+    static let loopsRunConnections = true
+    #endif
 
     private static let borrowed = Mutex<[Bool]>(Array(repeating: false, count: WorkerThread.capacity))
 
@@ -312,6 +321,8 @@ extension BSDEventLoop {
 final class BSDEventLoop: TaskExecutor, Sendable {
     let kq: Int32
     private let runQueue: LoopRunQueue
+    /// How busy this loop has been lately (#0211): thread-confined to the loop.
+    private let load = LoopLoad()
 
     /// The `EVFILT_USER` identifier that wakes the loop (its `udata` is nil).
     private static let wakeIdent: UInt = 1
@@ -327,6 +338,7 @@ final class BSDEventLoop: TaskExecutor, Sendable {
         let thread = Thread { [self] in   // the loops live as long as the process
             var events = [Darwin.kevent](repeating: Darwin.kevent(), count: 128)
             let runQueue = self.runQueue
+            let load = self.load
             let executor = self.asUnownedTaskExecutor()
             let timers = LoopTimers()   // this loop's timeouts (#0187)
             WorkerThread.register(index)
@@ -336,10 +348,14 @@ final class BSDEventLoop: TaskExecutor, Sendable {
                 // otherwise just collect ready events.
                 let block = runQueue.prepareToBlock()
                 let timeout = block ? timers.timeout() : 0
+                let blockedAt = block ? Libc.uptimeNanoseconds() : 0
                 let count = events.withUnsafeMutableBufferPointer { buffer in
                     waitForEvents(kq, buffer.baseAddress, Int32(buffer.count), timeout: timeout)
                 }
-                if block { runQueue.didWake() }
+                if block {
+                    runQueue.didWake()
+                    load.idled(from: blockedAt, to: Libc.uptimeNanoseconds())
+                }
                 if count < 0 {
                     if errno == EINTR { continue }
                     fatalError("kevent() failed: errno \(errno)")
@@ -392,6 +408,16 @@ final class BSDEventLoop: TaskExecutor, Sendable {
     /// Called just before `fd` is closed. kqueue drops a closed descriptor's events itself.
     func unregister(fd: Int32, target: KQueueTarget) {}
 
+    /// Loop thread only: whether this loop has room to take the next connection itself
+    /// (#0211). A loop's acceptor keeps the accept turn while its loop was busy (not blocked
+    /// in `kevent`) less than ``LoopLoad/keepThreshold`` of the recent window, and passes it on
+    /// otherwise. So connections pack onto as few loops as the load needs: on macOS every
+    /// block and wake-up of a lightly loaded loop costs several microseconds of CPU, and a
+    /// connection spread over twelve mostly idle loops paid it on almost every event.
+    func hasRoomForConnection() -> Bool {
+        load.busyFraction(now: Libc.uptimeNanoseconds()) < LoopLoad.keepThreshold
+    }
+
     // MARK: TaskExecutor
 
     func enqueue(_ job: consuming ExecutorJob) {
@@ -399,6 +425,56 @@ final class BSDEventLoop: TaskExecutor, Sendable {
         var trigger = kevent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER), flags: 0,
                              fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
         while kevent(kq, &trigger, 1, nil, 0, nil) < 0 && errno == EINTR {}
+    }
+}
+
+/// The share of recent wall time a kqueue loop spent not blocked in `kevent` (#0211).
+/// Thread-confined to its loop: written by the loop when a blocking wait returns, read by
+/// that loop's acceptor (a task on the same thread), so it needs no lock or atomic.
+///
+/// Measured over windows of ``window`` ns. Within a window, once ``minimum`` ns have passed,
+/// the current window's share counts too (the higher of the two), so a loop that a burst of
+/// connections has just made busy passes the turn on within ``minimum`` instead of at the
+/// end of the window. Tuned on an M4 Pro (`issues/0211.md`): without the early reading, all
+/// 16 connections of a burst landed on one loop (HTTP/2 with 8 streams each: 182k req/s,
+/// against 369k spread over every loop and 272k before #0192); a 500 µs reading gives about
+/// 300k, and a shorter one spreads light bursts (64 single-stream connections) too widely.
+final class LoopLoad: @unchecked Sendable {
+    // @unchecked: touched only by the loop thread.
+    /// The length of a measuring window.
+    static let window: UInt64 = 1_000_000
+    /// How much of a window must pass before its own share counts.
+    static let minimum: UInt64 = 500_000
+    /// Busy share below which a loop keeps taking new connections.
+    static let keepThreshold = 0.75
+
+    private var windowStart: UInt64
+    /// Time blocked in the current window.
+    private var idle: UInt64 = 0
+    /// The busy share of the last complete window.
+    private var busy = 0.0
+
+    init(now: UInt64 = Libc.uptimeNanoseconds()) {
+        windowStart = now
+    }
+
+    /// The loop was blocked from `start` to `end`.
+    @inline(__always)
+    func idled(from start: UInt64, to end: UInt64) {
+        idle &+= end &- max(start, windowStart)
+    }
+
+    /// The loop's recent busy share, between 0 and 1. Starts a new window when the current
+    /// one is complete.
+    func busyFraction(now: UInt64) -> Double {
+        let elapsed = now &- windowStart
+        guard elapsed >= Self.minimum else { return busy }
+        let current = idle >= elapsed ? 0 : Double(elapsed - idle) / Double(elapsed)
+        guard elapsed >= Self.window else { return max(busy, current) }
+        busy = current
+        windowStart = now
+        idle = 0
+        return busy
     }
 }
 

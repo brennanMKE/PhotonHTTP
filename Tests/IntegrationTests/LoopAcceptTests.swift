@@ -6,6 +6,8 @@ import NetworkTransport
 import Synchronization
 import Testing
 
+// Per-loop accepting is off on macOS with the SharedKqueueLoops trait (#0211).
+#if !(canImport(Darwin) && SharedKqueueLoops)
 /// #0206: a server over a ``BSDSocketListener`` accepts on every event loop, and each
 /// connection's task runs on the loop that accepted it.
 @Suite struct LoopAcceptTests {
@@ -59,7 +61,11 @@ import Testing
                 workers.insert(parts[0])
             }
             #expect(workers.allSatisfy { $0 < cores })
+            #if !canImport(Darwin)
+            // Linux spreads by the kernel's SO_REUSEPORT hash. macOS packs connections onto a
+            // loop until it is busy (#0211), so one client at a time may all land on one.
             if cores >= 4 { #expect(workers.count >= 2, "workers: \(workers.sorted())") }
+            #endif
             #expect(server.acceptedConnectionCount == 4 * cores)
             // Taken by the per-loop acceptors, not by `connections`.
             let acceptors = try listener.loopAcceptors()
@@ -69,6 +75,49 @@ import Testing
             try await group.waitForAll()
         }
     }
+
+    #if canImport(Darwin)
+    /// Like ``WorkerProtocol``, but each connection first keeps its loop busy for 3 ms.
+    struct BusyWorkerProtocol: ConnectionProtocol {
+        static var alpnTokens: [String] { ["busy"] }
+        static func matchesCleartextPreface(_ bytes: borrowing ByteBuffer) -> SniffResult { .match }
+
+        func run<T: ByteStreamTransport, H: HTTPHandler>(_ t: T, handler: H, context: ConnectionContext) async {
+            let worker = WorkerThread.current ?? -1
+            var buffer = ByteBuffer(capacity: 64)
+            _ = try? await t.receive(into: &buffer, maxLength: 64)
+            let clock = ContinuousClock()
+            let end = clock.now.advanced(by: .milliseconds(3))
+            while clock.now < end {}   // the loop is busy, never blocked in kevent
+            try? await t.send(ByteBuffer(bytes: Array("\(worker) \(worker)\n".utf8)), endOfStream: true)
+            await t.close(.normal)
+        }
+    }
+
+    /// #0211: on macOS a loop keeps the accept turn only while it has room. Connections that
+    /// keep their loop busy push the next connections to other loops, even one client at a
+    /// time (an idle loop would take them all).
+    @Test(.timeLimit(.minutes(1)))
+    func busyLoopPassesTheAcceptTurnOn() async throws {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        guard cores >= 2 else { return }
+        let server = Server(listeners: [ServerListener.byteStream(try BSDSocketListener(), name: "b")],
+                            protocols: [BusyWorkerProtocol()], handler: NoContentHandler())
+        try await withThrowingTaskGroup { group in
+            group.addTask { try await server.run() }
+            let port = try #require(try await server.waitUntilRunning().first?.port)
+            var workers = Set<Int>()
+            for _ in 0..<8 {
+                let answer = try #require(try await Self.ask(port: port))
+                workers.insert(Int(answer.split(separator: " ")[0]) ?? -1)
+            }
+            #expect(workers.count >= 2, "workers: \(workers.sorted())")
+            #expect(!workers.contains(-1))
+            await server.shutdown()
+            try await group.waitForAll()
+        }
+    }
+    #endif
 
     /// The connection limit holds across the loops' accept tasks: with `.refuse` and a limit
     /// of 2, a third connection is closed unanswered while two are open, and one is served
@@ -222,3 +271,4 @@ import Testing
         #expect(listener.isClosed)
     }
 }
+#endif
