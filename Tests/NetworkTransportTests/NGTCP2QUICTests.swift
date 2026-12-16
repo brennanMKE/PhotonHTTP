@@ -167,6 +167,43 @@ import Testing
         }
     }
 
+    /// #0222: a flush that wrote everything does not leave a pacing timer behind. ngtcp2 sets
+    /// one after every batch of packets (under 100 µs ahead on loopback), and waking for it cost
+    /// about 3 engine passes per short connection (a timer pass and an empty flush each). Short
+    /// echo connections one at a time on one engine: under one timer per connection.
+    @Test(.timeLimit(.minutes(1)))
+    func shortConnectionsWakeNoPacingTimers() async throws {
+        let (identity, _) = try quicTestIdentity()
+        var quic = testQUICConfiguration()
+        quic.engineThreads = 1
+        let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
+        let port = try await listener.start()
+        let clients = 8
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for try await server in listener.connections {
+                    let peer = try await acceptStream(server)
+                    try await peer.send(try await receiveAll(peer), endOfStream: true)
+                }
+            }
+            for index in 0..<clients {
+                let client = try await connectQUIC(port: port)
+                let stream = try await client.openBidirectionalStream()
+                let message = ByteBuffer(bytes: "client \(index)".utf8)
+                try await stream.send(message, endOfStream: true)
+                #expect(try await receiveAll(stream) == message)
+                await client.close(applicationError: 0x100)
+            }
+            let engine = try #require(listener.engines.withLock { $0.first })
+            let handled = await withCheckedContinuation { continuation in
+                engine.perform { continuation.resume(returning: engine.expiriesHandled) }
+            }
+            #expect(handled < clients, "\(handled) timers for \(clients) connections")
+            await listener.close()
+            group.cancelAll()
+        }
+    }
+
     /// Connects `clients` one at a time to a listener of `engines` engines; each echoes one
     /// stream, then, with `busyUntilDone`, keeps its engine busy until the last client is done
     /// (at most 20 s). Returns how many connections each engine accepted.

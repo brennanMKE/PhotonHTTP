@@ -157,7 +157,7 @@ extension NGTCP2QUICEngine {
         guard shard == 0, router != nil else { return (0, true) }
         // Shard 0's own load counts like the other engines' reports.
         let now = Libc.uptimeNanoseconds()
-        if !hasRoomForPath() { router!.engineIsBusy(0, now: now) }
+        if !hasRoomForPath(now: now) { router!.engineIsBusy(0, now: now) }
         // The destination ID tells a new connection from a reused client port apart from a
         // later packet of a connection that already has an engine (#0221).
         var connectionID: UInt64 = UInt64(versionCID.dcidlen) << 56
@@ -171,16 +171,20 @@ extension NGTCP2QUICEngine {
     }
 
     /// Whether this engine has room for another client path: less than
-    /// ``LoopLoad/keepThreshold`` of its recent time busy (#0217).
-    func hasRoomForPath() -> Bool {
-        load.busyFraction(now: Libc.uptimeNanoseconds()) < LoopLoad.keepThreshold
+    /// ``LoopLoad/keepThreshold`` of its recent time busy (#0217); with
+    /// ``QUICConfiguration/packShortConnections``, of its time over the last few milliseconds
+    /// (#0222).
+    func hasRoomForPath(now: UInt64) -> Bool {
+        let share = configuration.packShortConnections ? load.averageBusyFraction(now: now) : load.busyFraction(now: now)
+        return share < LoopLoad.keepThreshold
     }
 
     /// A connection on a path shard 0 routed here was accepted (#0217): if this engine is busy,
-    /// shard 0 holds it (gives new paths to other engines for a while). Pushed onto this engine's ring in shard 0 without a wake-up:
-    /// it matters only when shard 0 routes the next new path, and that datagram wakes it.
+    /// shard 0 holds it (gives new paths to other engines for a while). Pushed onto this
+    /// engine's ring in shard 0 without a wake-up: it matters only when shard 0 routes the next
+    /// new path, and that datagram wakes it.
     func reportLoadAfterAccepting() {
-        guard shard != 0, configuration.packEngines, shards.count > 1, !hasRoomForPath() else { return }
+        guard shard != 0, configuration.packEngines, shards.count > 1, !hasRoomForPath(now: Libc.uptimeNanoseconds()) else { return }
         let target = shards[0]
         guard Int(shard) < target.forwarded.producers else { return }
         _ = target.forwarded.ring(for: Int(shard)).push(ForwardedDatagram(busyFrom: shard))
@@ -372,6 +376,9 @@ extension NGTCP2QUICEngine {
 /// rate (an average over about 8 windows), whichever is higher. A load generator opens all its
 /// connections within a fraction of a millisecond and keeps them, and a burst arrives faster
 /// than any busy share can show; spread by the limit, 16 such connections get 4 engines. A
+/// bigger burst grows each engine's share over ``burstEngines`` engines up to
+/// ``burstPerEngine`` before it spreads further, and only engines held when it began are
+/// skipped (its own handshakes make the engines busy): 64 get 4 engines, not all 12 (#0222). A
 /// steady stream of new paths at the same rate (short connections) is not a burst: those go by
 /// busy share only (#0221).
 ///
@@ -386,18 +393,24 @@ struct QUICPathRouter {
     private var pruneAt = Self.minimumPrune
     /// Until when each engine takes no new paths (busy, or full for the current burst window).
     private var heldUntil: [UInt64]
-    /// The current burst window: when it started, new paths in it, and those the last chosen
-    /// engine got in it.
+    /// The current burst window: when it started, new paths in it, and each engine's.
     private var windowStart: UInt64 = 0
     private var windowCount = 0
-    private var engineCountInWindow = 0
-    private var lastChosen = -1
+    private var inWindow: [Int]
+    /// ``heldUntil`` as the current window's burst began.
+    private var heldAtBurst: [UInt64]
     /// New paths per window, an exponential average over about 8 windows, in 1/256ths.
     private var rate: UInt64 = 0
     /// The fewest new paths an engine gets within ``burstWindow`` before the next one gets them:
     /// with 4, a burst of 16 long-lived connections gets 4 engines (#0217: 110k req/s with oha;
     /// 8 gave it 2 engines, 90k).
     static let burstLimit = 4
+    /// A bigger burst takes ``burstEngines`` engines, each up to ``burstPerEngine`` paths of it,
+    /// before it spreads further (#0222): 64 connections opened at once get 4 engines (sws-bench
+    /// h3load keep-alive: 132k req/s at 29–36 µs per request, against 128k at 46 µs over all 12
+    /// engines at 4 each). A bigger burst still reaches every engine (16 each).
+    static let burstEngines = 4
+    static let burstPerEngine = 16
     static let burstWindow: UInt64 = 1_000_000
     /// How long an engine that reported busy takes no new paths: two of its busy-share windows
     /// (``LoopLoad/window``). Still busy after, it reports again on the next path it gets.
@@ -411,22 +424,27 @@ struct QUICPathRouter {
         precondition(engineCount > 0)
         self.engineCount = engineCount
         heldUntil = Array(repeating: 0, count: engineCount)
+        inWindow = Array(repeating: 0, count: engineCount)
+        heldAtBurst = heldUntil
     }
 
     /// Paths remembered (tests).
     var count: Int { assignments.count }
 
-    /// The engine a new path would get at `now` (tests).
-    func nextEngine(now: UInt64) -> Int { choose(now: now) }
-
     /// The engine that owns a packet that may start a connection on `path`: the one chosen
     /// earlier for the same connection (`connectionID`, from its destination ID, or a
-    /// server-issued ID naming that engine, `serverShard`), or the lowest engine not held
-    /// (remembered). A new connection from a client port that an ended connection used is
-    /// placed like any new path (#0221): under connection churn most client ports come back
-    /// within ``lifetime``, and sending each to its old engine spread them over every engine
-    /// whatever the load. A connection that shares a path with a live one never gets here: its
-    /// packets reach the engine holding the path's socket, which keeps it.
+    /// server-issued ID naming that engine, `serverShard`), or the lowest engine not held that
+    /// has room for another path in this window (remembered). A new connection from a client
+    /// port that an ended connection used is placed like any new path (#0221): under connection
+    /// churn most client ports come back within ``lifetime``, and sending each to its old engine
+    /// spread them over every engine whatever the load. A connection that shares a path with a
+    /// live one never gets here: its packets reach the engine holding the path's socket, which
+    /// keeps it.
+    ///
+    /// An engine's room in a window is ``burstLimit`` paths, or twice the recent rate if that
+    /// is higher (a steady stream of short connections is not a burst, #0221), or in a bigger
+    /// burst its share of the window over ``burstEngines`` engines, up to ``burstPerEngine``
+    /// (#0222).
     mutating func owner(of path: QUICPathKey, connectionID: UInt64 = 0, serverShard: Int = -1, now: UInt64) -> Int {
         if let known = assignments[path], now &- known.at < Self.lifetime,
            known.connectionID == connectionID || known.engine == serverShard {
@@ -442,21 +460,16 @@ struct QUICPathRouter {
             for _ in 1..<max(windows, 1) { rate = rate * 7 / 8 }
             windowStart = now
             windowCount = 0
-            engineCountInWindow = 0
+            for engine in 0..<engineCount { inWindow[engine] = 0 }
         }
-        var engine = choose(now: now)
-        if engine != lastChosen {
-            lastChosen = engine
-            engineCountInWindow = 0
-        } else if engineCountInWindow >= max(Self.burstLimit, Int(rate >> 7)) {
-            // A burst: this engine is full until the window ends.
-            heldUntil[engine] = max(heldUntil[engine], windowStart &+ Self.burstWindow)
-            engine = choose(now: now)
-            lastChosen = engine
-            engineCountInWindow = 0
-        }
+        let steady = max(Self.burstLimit, Int(rate >> 7))
+        let room = max(steady, min((windowCount + Self.burstEngines) / Self.burstEngines, Self.burstPerEngine))
+        // In a burst, engines its own handshakes made busy keep taking their share (#0222):
+        // only an engine held when the burst began is skipped.
+        if windowCount == steady { heldAtBurst = heldUntil }
+        let engine = choose(now: now, room: room, held: windowCount >= steady ? heldAtBurst : heldUntil)
         windowCount += 1
-        engineCountInWindow += 1
+        inWindow[engine] += 1
         assignments[path] = (engine, now, connectionID)
         return engine
     }
@@ -467,14 +480,22 @@ struct QUICPathRouter {
         heldUntil[engine] = max(heldUntil[engine], now &+ Self.busyHold)
     }
 
-    /// The lowest engine not held at `now`, or, when every engine is held, the one free soonest.
-    private func choose(now: UInt64) -> Int {
+    /// The engine a new path would get at `now` (tests).
+    func nextEngine(now: UInt64) -> Int { choose(now: now, room: Self.burstLimit, held: heldUntil) }
+
+    /// The lowest engine not held with fewer than `room` paths in this window; else the lowest
+    /// not held; when every engine is held, the one free soonest.
+    private func choose(now: UInt64, room: Int, held heldUntil: [UInt64]) -> Int {
+        var open = -1
         var soonest = 0
         for engine in 0..<engineCount {
-            if heldUntil[engine] <= now { return engine }
+            if heldUntil[engine] <= now {
+                if inWindow[engine] < room { return engine }
+                if open < 0 { open = engine }
+            }
             if heldUntil[engine] < heldUntil[soonest] { soonest = engine }
         }
-        return soonest
+        return open >= 0 ? open : soonest
     }
 
     private mutating func prune(now: UInt64) {

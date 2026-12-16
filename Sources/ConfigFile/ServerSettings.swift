@@ -234,6 +234,11 @@ public struct ServerSettings: Sendable, Equatable {
         /// connected socket after its last connection ended and connects it to the next new
         /// path (default true). False closes each one. Linux ignores it.
         public var reusePathSockets: Bool = true
+        /// `"packShortConnections"` (#0222): on macOS an ngtcp2 engine takes new clients while
+        /// its busy share over the last few milliseconds (not the last one) is below 75%, so
+        /// short connections pack onto fewer engines: less CPU per new connection, a lower
+        /// new-connection rate under a closed-loop load (default false). Linux ignores it.
+        public var packShortConnections: Bool = false
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 

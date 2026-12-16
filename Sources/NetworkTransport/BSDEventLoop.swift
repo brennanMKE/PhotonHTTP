@@ -458,9 +458,14 @@ final class LoopLoad: @unchecked Sendable {
     private var idle: UInt64 = 0
     /// The busy share of the last complete window.
     private var busy = 0.0
+    /// Over about how long ``averageBusyFraction(now:)`` averages the window shares (0: no
+    /// average), and the average (#0222).
+    let averageTime: UInt64
+    private var average = 0.0
 
-    init(now: UInt64 = Libc.uptimeNanoseconds()) {
+    init(now: UInt64 = Libc.uptimeNanoseconds(), averageTime: UInt64 = 0) {
         windowStart = now
+        self.averageTime = averageTime
     }
 
     /// The loop was blocked from `start` to `end`.
@@ -477,9 +482,21 @@ final class LoopLoad: @unchecked Sendable {
         let current = idle >= elapsed ? 0 : Double(elapsed - idle) / Double(elapsed)
         guard elapsed >= Self.window else { return max(busy, current) }
         busy = current
+        if averageTime > 0 {
+            let weight = min(1, Double(elapsed) / Double(averageTime))
+            average += weight * (current - average)
+        }
         windowStart = now
         idle = 0
         return busy
+    }
+
+    /// The busy share averaged over about ``averageTime`` (#0222): each complete window weighs
+    /// by its length, so a short burst of work (a QUIC handshake is a few hundred µs) moves it
+    /// only a little. Completes the current window when it is due, like ``busyFraction(now:)``.
+    func averageBusyFraction(now: UInt64) -> Double {
+        _ = busyFraction(now: now)
+        return average
     }
 }
 

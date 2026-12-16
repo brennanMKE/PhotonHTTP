@@ -55,6 +55,30 @@ import Testing
         }
     }
 
+    /// A bigger burst (64 long-lived connections opened at once) takes ``QUICPathRouter/burstEngines``
+    /// engines, each its share of the burst up to ``QUICPathRouter/burstPerEngine``, instead of
+    /// ``QUICPathRouter/burstLimit`` on every engine (#0222); a burst bigger still reaches more
+    /// engines, and every engine once it is big enough.
+    @Test func aBigBurstTakesFewEngines() {
+        let engines = 12
+        func spread(_ paths: Int, from base: UInt16) -> [Int: Int] {
+            var router = QUICPathRouter(engineCount: engines)
+            var counts: [Int: Int] = [:]
+            for index in 0..<paths {
+                counts[router.owner(of: Self.path(base + UInt16(index)), now: 10 * Self.ms + UInt64(index) * 1_000), default: 0] += 1
+            }
+            return counts
+        }
+        let sixteen = spread(16, from: 1000)
+        #expect(sixteen == [0: 4, 1: 4, 2: 4, 3: 4])
+        let sixtyFour = spread(64, from: 2000)
+        #expect(sixtyFour.keys.sorted() == [0, 1, 2, 3], "\(sixtyFour)")
+        #expect(sixtyFour.values.allSatisfy { $0 == QUICPathRouter.burstPerEngine }, "\(sixtyFour)")
+        let twoHundred = spread(200, from: 3000)
+        #expect(twoHundred.count == engines, "\(twoHundred)")
+        #expect(twoHundred.values.allSatisfy { $0 >= QUICPathRouter.burstPerEngine }, "\(twoHundred)")
+    }
+
     /// A steady stream of new paths (short connections) is not a burst once the recent rate
     /// shows it: twice the rate, not ``QUICPathRouter/burstLimit``, fills an engine (#0221).
     @Test func aSteadyStreamOfNewPathsIsNotABurst() {
