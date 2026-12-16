@@ -285,6 +285,11 @@ final class H3ConnectionRecord: Sendable {
     let bodyChannels = Atomic<Int>(0)
     let dynamicInserts = Atomic<Int>(0)
     let dynamicSections = Atomic<Int>(0)
+    /// Sleeps of the connection's per-stream deadline checker (#0188): one per wake, however
+    /// many streams are open.
+    let deadlineSleeps = Atomic<Int>(0)
+    /// Tasks the deadline checker started for streams whose deadline passed.
+    let timeoutTasks = Atomic<Int>(0)
 
     init(evict: ShutdownSignal, shard: Int) {
         self.evict = evict
@@ -309,6 +314,8 @@ final class H3ConnectionRecord: Sendable {
     func handlerEnded() { handlers.subtract(1, ordering: .relaxed) }
     func bodyChannelCreated() { bodyChannels.add(1, ordering: .relaxed) }
     func bodyChannelReleased() { bodyChannels.subtract(1, ordering: .relaxed) }
+    func deadlineSleepStarted() { deadlineSleeps.add(1, ordering: .relaxed) }
+    func timeoutTaskStarted() { timeoutTasks.add(1, ordering: .relaxed) }
 }
 
 /// Per-``HTTP3`` connection accounting: the idle-connection limit
@@ -382,6 +389,10 @@ public final class H3ConnectionTracker: Sendable {
     public var qpackDynamicSections: Int {
         sum({ $0.dynamicSections.load(ordering: .relaxed) }, ended: { $0.endedDynamicSections })
     }
+    /// Timer sleeps of the live connections' per-stream deadline checkers (#0188).
+    var deadlineSleeps: Int { sum { $0.deadlineSleeps.load(ordering: .relaxed) } }
+    /// Tasks the live connections' deadline checkers started for timed-out streams (#0188).
+    var timeoutTasks: Int { sum { $0.timeoutTasks.load(ordering: .relaxed) } }
     /// Connections with no open request stream.
     public var idleConnections: Int {
         sum { $0.idleSince.load(ordering: .relaxed) != 0 && !$0.evicted.load(ordering: .relaxed) ? 1 : 0 }
