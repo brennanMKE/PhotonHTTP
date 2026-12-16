@@ -110,24 +110,27 @@ struct UpstreamPoolTests {
     }
 
     @Test func idleConnectionsExpire() async throws {
-        let upstream = try await TinyUpstream()
-        let client = UpstreamHTTP1Client()
-        let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: upstream.port))
-        let pool = UpstreamPoolPolicy(idleTimeout: .milliseconds(50))
-        #expect(try await collect(client.send(get(), body: .empty, to: target, options: options(pool)).body) == "hello")
-        #expect(client.idleCount(for: target.address) == 1)
-        try await Task.sleep(for: .milliseconds(120))
-        // Checkout skips (and closes) the expired connection.
-        #expect(try await collect(client.send(get(), body: .empty, to: target, options: options(pool)).body) == "hello")
-        #expect(client.connectionsOpened == 2)
-        #expect(client.openCount(for: target.address) == 1)
-        // The periodic sweep closes it without traffic.
-        try await Task.sleep(for: .milliseconds(120))
-        await client.evictIdleConnections(all: false)
-        #expect(client.idleCount(for: target.address) == 0)
-        #expect(client.openCount(for: target.address) == 0)
-        await client.shutdown()
-        await upstream.stop()
+        // One thread: pooled connections are reused per thread (#0207).
+        try await ProxyTestThread.run {
+            let upstream = try await TinyUpstream()
+            let client = UpstreamHTTP1Client()
+            let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: upstream.port))
+            let pool = UpstreamPoolPolicy(idleTimeout: .milliseconds(50))
+            #expect(try await collect(client.send(get(), body: .empty, to: target, options: options(pool)).body) == "hello")
+            #expect(client.idleCount(for: target.address) == 1)
+            try await Task.sleep(for: .milliseconds(120))
+            // Checkout skips (and closes) the expired connection.
+            #expect(try await collect(client.send(get(), body: .empty, to: target, options: options(pool)).body) == "hello")
+            #expect(client.connectionsOpened == 2)
+            #expect(client.openCount(for: target.address) == 1)
+            // The periodic sweep closes it without traffic.
+            try await Task.sleep(for: .milliseconds(120))
+            await client.evictIdleConnections(all: false)
+            #expect(client.idleCount(for: target.address) == 0)
+            #expect(client.openCount(for: target.address) == 0)
+            await client.shutdown()
+            await upstream.stop()
+        }
     }
 
     @Test func sweepClosesConnectionsTheUpstreamClosed() async throws {
@@ -213,7 +216,7 @@ final class ProxyTestWorker: TaskExecutor, @unchecked Sendable {
     }
 }
 
-/// #0194: per-worker upstream pools and lock-free balancing.
+/// #0194, #0207: per-thread upstream pools and lock-free balancing.
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct UpstreamWorkerPoolTests {
     @Test func workerThreadPoolsAndReusesItsOwnConnections() async throws {
@@ -231,13 +234,16 @@ struct UpstreamWorkerPoolTests {
         }
         #expect(bodies == ["hello", "hello", "hello"])
         #expect(client.connectionsOpened == 1)
-        // Pooled in the worker's row, not the shared one.
+        // Pooled in the worker's row; nothing in the capped table.
         #expect(client.idleCount(for: target.address) == 1)
-        #expect(client.pools.sharedIdleCount(target.address) == 0)
-        // A request off the worker opens its own connection (rows are not shared).
-        #expect(try await collect(client.send(get(), body: .empty, to: target, options: options(UpstreamPoolPolicy())).body) == "hello")
+        #expect(client.pools.cappedIdleCount(target.address) == 0)
+        // A request on another thread opens its own connection (rows are not shared).
+        let other = try await ProxyTestThread.run {
+            try await collect(client.send(get(), body: .empty, to: target, options: options(UpstreamPoolPolicy())).body)
+        }
+        #expect(other == "hello")
         #expect(client.connectionsOpened == 2)
-        #expect(client.pools.sharedIdleCount(target.address) == 1)
+        #expect(client.pools.cappedIdleCount(target.address) == 0)
         #expect(client.idleCount(for: target.address) == 2)
         // The sweep (off the worker) reaches every row.
         await client.evictIdleConnections(all: true)
@@ -245,7 +251,7 @@ struct UpstreamWorkerPoolTests {
         await upstream.stop()
     }
 
-    @Test func cappedPolicyOnAWorkerUsesTheSharedPool() async throws {
+    @Test func cappedPolicyOnAWorkerUsesTheCappedTable() async throws {
         let upstream = try await TinyUpstream()
         let client = UpstreamHTTP1Client()
         let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: upstream.port))
@@ -257,13 +263,13 @@ struct UpstreamWorkerPoolTests {
             }
         }
         #expect(client.connectionsOpened == 1)
-        #expect(client.pools.sharedIdleCount(target.address) == 1)
+        #expect(client.pools.cappedIdleCount(target.address) == 1)
         #expect(client.openCount(for: target.address) == 1)
         await client.shutdown()
         await upstream.stop()
     }
 
-    @Test func workerThreadRotatesWithoutTheSharedPosition() async {
+    @Test func everyThreadRotatesOnItsOwn() async {
         let balancer = UpstreamBalancer(count: 3, policy: UpstreamHealthPolicy(maxFailures: 1, cooldown: .seconds(10)))
         let orders = await withTaskExecutorPreference(ProxyTestWorker.shared) { () -> [[Int]] in
             (0..<4).map { _ in balancer.order() }
@@ -271,13 +277,54 @@ struct UpstreamWorkerPoolTests {
         // The worker's rotation starts at its own index; each call moves it by one.
         let start = ProxyTestWorker.index % 3
         #expect(orders.map(\.first) == (0..<4).map { (start + $0) % 3 })
-        // The shared position did not move.
-        #expect(balancer.order().first == 0)
+        // Another thread has a rotation of its own, starting at its own index.
+        let (index, firsts) = await ProxyTestThread.run { () -> (Int, [Int?]) in
+            (ThreadIndex.current!, (0..<3).map { _ in balancer.order().first })
+        }
+        #expect(firsts == (0..<3).map { (index + $0) % 3 })
+        // The worker's position did not move.
+        let next = await withTaskExecutorPreference(ProxyTestWorker.shared) { balancer.order().first }
+        #expect(next == (start + 4) % 3)
         balancer.recordFailure(1)
         #expect(!balancer.isUp(1))
         let skipped = await withTaskExecutorPreference(ProxyTestWorker.shared) { balancer.order() }
         #expect(!skipped.contains(1))
         balancer.recordSuccess(1)
         #expect(balancer.isUp(1))
+    }
+}
+
+/// Runs a closure on a dedicated thread (not a worker) that keeps running its jobs: like one
+/// of Network.framework's queue threads, it has a ``ThreadIndex`` of its own.
+final class ProxyTestThread: TaskExecutor, @unchecked Sendable {
+    static let shared = ProxyTestThread()
+
+    private let condition = NSCondition()
+    private var jobs: [UnownedJob] = []
+
+    private init() {
+        Thread { [self] in
+            let executor = asUnownedTaskExecutor()
+            while true {
+                condition.lock()
+                while jobs.isEmpty { condition.wait() }
+                let batch = jobs
+                jobs.removeAll()
+                condition.unlock()
+                for job in batch { job.runSynchronously(on: executor) }
+            }
+        }.start()
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        condition.lock()
+        jobs.append(job)
+        condition.signal()
+        condition.unlock()
+    }
+
+    static func run<R: Sendable>(_ body: @Sendable () async throws -> R) async rethrows -> R {
+        try await withTaskExecutorPreference(shared) { try await body() }
     }
 }

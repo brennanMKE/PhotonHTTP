@@ -69,7 +69,9 @@ public final class UpstreamHTTP1Client: UpstreamClient {
 
     public let configuration: Configuration
     let pools = UpstreamPools()
-    private let opened = Atomic<Int>(0)
+    /// Connections opened, counted per shard and summed when read (#0207): a connect adds to
+    /// its own thread's shard only.
+    private let opened = PerShard<Int> { 0 }
     /// Test seam: runs before every connect (loopback cannot black-hole a SYN on macOS, so
     /// tests delay here to exercise the connect timeout).
     let beforeConnect: (@Sendable () async throws -> Void)?
@@ -85,7 +87,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
     }
 
     /// Number of connections this client has opened (for tests and metrics).
-    public var connectionsOpened: Int { opened.load(ordering: .relaxed) }
+    public var connectionsOpened: Int { opened.reduce(0) { $0 += $1 } }
 
     /// Number of idle pooled connections for `address`.
     public func idleCount(for address: UpstreamAddress) -> Int { pools.idleCount(address) }
@@ -159,11 +161,11 @@ public final class UpstreamHTTP1Client: UpstreamClient {
             switch address {
             case .tcp(let host, let port):
                 let t = try await BSDSocketTransport.connect(host: host, port: port)
-                opened.add(1, ordering: .relaxed)
+                opened.withCurrent { $0 += 1 }
                 return UpstreamConnection(transport: t)
             case .unix(let path):
                 let t = try await BSDSocketTransport.connect(unixPath: path)
-                opened.add(1, ordering: .relaxed)
+                opened.withCurrent { $0 += 1 }
                 return UpstreamConnection(transport: t)
             }
         } catch let e as UpstreamError {

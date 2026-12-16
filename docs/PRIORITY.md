@@ -55,6 +55,6 @@ touches, and how often?* If the answer is "something, per request or per connect
   don't share; §6 concurrency tools).
 - `docs/ROADMAP.md` §7 and §8 (M20): where the principles map to code, and the milestone
   that removes the existing shared locks.
-- `issues/Issues.md` (Milestones): M20 blocks all other work. Its issues are #0173 and #0187–#0195, #0205 and #0208.
+- `issues/Issues.md` (Milestones): M20 blocks all other work. Its issues are #0173, #0187–#0195, #0205, #0206, #0207 and #0208.
 - `docs/BLOCKING-WORK.md`: how to run blocking calls without stalling an event loop (#0205).
 - `AGENTS.md` (Code rules): the hard rules agents follow.

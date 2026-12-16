@@ -141,8 +141,12 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
         switch cachedLookup(request) {
         case .hit(let file):
             return respond(to: request, with: file)
+        case .notFound:
+            return nil
         case .cold(let hash, let now, let stale):
             outcome = await runBlocking(on: core.pool) { [self] in resolveCold(request, hash: hash, now: now, stale: stale) }
+            // Back on the requesting thread: its own front table remembers the 404 (#0207).
+            if case .notFound = outcome { rememberNotFound(request, hash: hash, now: now) }
         case .uncached:
             outcome = await runBlocking(on: core.pool) { [self] in resolveUncached(request) }
         }
@@ -200,6 +204,8 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
     /// What the cache has for a request, without touching the file system.
     enum Cached {
         case hit(CachedFile)
+        /// This thread found no file for this path less than an interval ago (#0207).
+        case notFound
         /// Not cached, or due for revalidation (`stale`, which this caller then does).
         case cold(hash: UInt64, now: UInt64, stale: CachedFile?)
         /// Caching is off.
@@ -218,17 +224,36 @@ public struct StaticFiles: HTTPHandler, HTTPMiddleware {
             if request.withSpan(of: request.path, { file.hasKey($0) }) { return .hit(file) }
         case .stale(let file):
             if request.withSpan(of: request.path, { file.hasKey($0) }) { stale = file }
+        case .notFound(let key):
+            if request.withSpan(of: request.path, { Self.equal($0, key) }) { return .notFound }
         case .miss:
             break
         }
         return .cold(hash: hash, now: now, stale: stale)
     }
 
+    /// Records a `404` for the request's path in the calling thread's front table (#0207).
+    func rememberNotFound(_ request: HTTPRequest, hash: UInt64, now: UInt64) {
+        guard let cache = core.cache else { return }
+        request.withSpan(of: request.path) { cache.rememberNotFound(hash, key: $0, now: now) }
+    }
+
+    @inline(__always)
+    static func equal(_ bytes: Span<UInt8>, _ key: [UInt8]) -> Bool {
+        guard bytes.count == key.count else { return false }
+        for i in 0..<key.count where bytes[i] != key[i] { return false }
+        return true
+    }
+
     func cachedOrResolved(_ request: HTTPRequest) -> Outcome {
         switch cachedLookup(request) {
-        case .hit(let file): .file(file)
-        case .cold(let hash, let now, let stale): resolveCold(request, hash: hash, now: now, stale: stale)
-        case .uncached: resolveUncached(request)
+        case .hit(let file): return .file(file)
+        case .notFound: return .notFound
+        case .cold(let hash, let now, let stale):
+            let outcome = resolveCold(request, hash: hash, now: now, stale: stale)
+            if case .notFound = outcome { rememberNotFound(request, hash: hash, now: now) }
+            return outcome
+        case .uncached: return resolveUncached(request)
         }
     }
 
