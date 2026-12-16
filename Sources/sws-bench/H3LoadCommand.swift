@@ -23,10 +23,24 @@ enum H3LoadCommand {
                                X25519MLKEM768 first, as current browsers)
           --log-slow           print the client port and timings of each request that took
                                900 ms or more to stderr
+          --rebind-every N     NAT rebinding (#0227): after every N responses on a connection,
+                               move it to a new UDP socket (a new client port) without telling
+                               the server, as a NAT that rebinds does (reuse mode only)
+          --migrate-every N    active migration (#0227): after every N responses, move the
+                               connection to a new client port with path validation
+                               (ngtcp2_conn_initiate_migration; reuse mode only)
+          --drop-percent P     drop P% of the datagrams the client sends and receives (#0227),
+                               e.g. 1 or 0.5: loss without root or netem
+          --reorder-percent P  hold back P% of the datagrams the client sends and send them
+                               after the next one of the same flush (#0227)
+          --verify FILE        compare every response body with FILE (#0227): a body that
+                               differs, or a status other than 200, counts as an error
+          --remote             Linux only: allow a server address that is not loopback (a
+                               tailnet host)
           --json               print JSON (oha's summary/latencyPercentiles/statusCodeDistribution/
                                errorDistribution keys, plus "client": CPU per request)
 
-        Loopback only (numeric 127.0.0.0/8 or ::1). The server's certificate is not verified.
+        Loopback only (numeric 127.0.0.0/8 or ::1; any numeric address with --remote on Linux). The server's certificate is not verified.
         Needs a build with the ngtcp2 client: swift build --traits default,NGTCP2 (macOS).
         """
 
@@ -35,7 +49,8 @@ enum H3LoadCommand {
 
     static func run(_ argv: [String]) throws -> Int32 {
         let expanded = argv.map { shortOptions[$0] ?? $0 }
-        var args = try Arguments(expanded, valueOptions: ["connections", "threads", "parallel", "duration", "requests", "grace", "url", "tls-groups"])
+        var args = try Arguments(expanded, valueOptions: ["connections", "threads", "parallel", "duration", "requests", "grace", "url", "tls-groups",
+                                                         "rebind-every", "migrate-every", "drop-percent", "reorder-percent", "verify"])
         if args.flag("help") == true { print(usage); return 0 }
         var options = H3LoadOptions()
         if let value = try args.int("connections") { options.connections = max(1, value) }
@@ -48,6 +63,30 @@ enum H3LoadCommand {
         options.resume = args.flag("resume") ?? false
         options.tlsGroups = args.string("tls-groups")
         options.logSlow = args.flag("log-slow") ?? false
+        if let value = try args.int("rebind-every") { options.rebindEvery = max(0, value) }
+        if let value = try args.int("migrate-every") { options.migrateEvery = max(0, value) }
+        if let text = args.string("drop-percent") {
+            guard let value = Double(text), value >= 0, value < 100 else {
+                printError("sws-bench h3load: --drop-percent takes a number from 0 to 99")
+                return 2
+            }
+            options.dropPercent = value
+        }
+        if let text = args.string("reorder-percent") {
+            guard let value = Double(text), value >= 0, value <= 100 else {
+                printError("sws-bench h3load: --reorder-percent takes a number from 0 to 100")
+                return 2
+            }
+            options.reorderPercent = value
+        }
+        if let path = args.string("verify") {
+            guard let data = FileManager.default.contents(atPath: path) else {
+                printError("sws-bench h3load: cannot read --verify file \(path)")
+                return 2
+            }
+            options.expectedBody = [UInt8](data)
+        }
+        options.allowRemote = args.flag("remote") ?? false
         let json = args.flag("json") ?? false
         let urlText = args.string("url") ?? args.positional.first
         try args.checkAllConsumed()
@@ -89,7 +128,12 @@ enum H3LoadCommand {
         let errors = r.errorDistribution.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: " ")
         lines.append("  errors       \(r.errorDistribution.values.reduce(0, +))\(errors.isEmpty ? "" : "  (\(errors))")")
         lines.append("  connections  \(c.connectionsOpened) opened, \(c.handshakes) handshakes (\(c.resumed) resumed), \(c.inFlightAtEnd) requests in flight at the end")
-        lines.append("  datagrams    \(c.datagramsSent) sent, \(c.datagramsReceived) received")
+        lines.append("  datagrams    \(c.datagramsSent) sent, \(c.datagramsReceived) received"
+            + (c.datagramsDropped > 0 || c.datagramsReordered > 0 ? ", \(c.datagramsDropped) dropped, \(c.datagramsReordered) reordered" : ""))
+        if c.rebinds > 0 || c.migrationsBlocked > 0 {
+            lines.append("  rebinds      \(c.rebinds) (connection moved to a new client port)"
+                + (c.migrationsBlocked > 0 ? ", \(c.migrationsBlocked) migrations put off (no spare connection ID)" : ""))
+        }
         lines.append("  client CPU   \(String(format: "%.2f", c.cpuUserSeconds)) s user + \(String(format: "%.2f", c.cpuSystemSeconds)) s sys, "
             + "\(String(format: "%.1f", c.cpuMicrosPerRequest)) µs per request")
         return lines.joined(separator: "\n")
