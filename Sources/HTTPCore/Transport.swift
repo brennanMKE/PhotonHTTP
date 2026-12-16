@@ -91,6 +91,16 @@ public protocol MultiplexedTransport: Sendable {
     /// Closes the whole connection with an application error code (for HTTP/3, an
     /// `H3_*` code; `H3_NO_ERROR` is `0x100`).
     func close(applicationError: UInt64) async
+
+    /// The executor the connection's task tree should prefer, or `nil` for the global executor
+    /// (the default). The server starts each connection's task with this preference, so a
+    /// transport whose I/O thread can run the connection's tasks (the ngtcp2 QUIC engine on
+    /// Linux, #0191) serves every stream of the connection on that one thread.
+    var preferredTaskExecutor: (any TaskExecutor)? { get }
+}
+
+extension MultiplexedTransport {
+    public var preferredTaskExecutor: (any TaskExecutor)? { nil }
 }
 
 /// A stream that can be abandoned with an application error code: QUIC RESET_STREAM and

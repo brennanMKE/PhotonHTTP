@@ -6,7 +6,7 @@ Relevant issues: #0173, #0187, #0192, #0205.
 
 ## Rules
 
-1. Never block on an event loop thread. Run blocking code through `runBlocking`.
+1. Never block on an event loop thread. Run blocking code through `runBlocking`. On Linux the ngtcp2 QUIC engine thread is an event loop too (#0191): HTTP/3 handlers run on it, and a handler that blocks stalls every QUIC connection of that engine, its packets, acknowledgements and timers included.
 2. Never use `withTaskExecutorPreference` to offload blocking work. See [Why not the scoped form](#why-not-the-scoped-form).
 3. Build the `blocking { }` handler API on `runBlocking`. Do not expose the scoped form to handlers.
 4. Do not use `DispatchQueue` for this. `AGENTS.md` rules it out.

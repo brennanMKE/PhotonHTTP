@@ -19,6 +19,13 @@ import Synchronization
 /// The peer's RESET_STREAM makes `receive` throw ``TransportError/connectionReset`` (the code is
 /// ``peerResetCode``); its STOP_SENDING makes `send` throw the same (code in
 /// ``peerStopSendingCode``). Both also end ``waitForPeerAbort()``.
+///
+/// ## Threads (#0191)
+///
+/// The connection's tasks normally run on its engine's thread (``QUICEngine``), so these calls
+/// reach ngtcp2 directly and only mark the connection for the engine's end-of-pass flush. From
+/// any other thread they queue the same work with ``QUICEngine/perform(_:)``. The `state` lock
+/// is this stream's own: only the stream's task and its engine take it.
 public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, ResettableStream, PeerAbortObserving,
     @unchecked Sendable {
     // @unchecked: all mutable state is in `state`; `chunks` memory is freed on the engine thread.
@@ -64,6 +71,9 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
         var resetSent = false
     }
     let state = Mutex(State())
+    /// Credit taken by the reader and not yet granted (engine-confined; see
+    /// ``QUICConnection/queueCredit(_:for:)``).
+    var pendingCredit: UInt64 = 0
 
     init(connection: QUICConnection, id: Int64) {
         self.connection = connection
@@ -130,14 +140,11 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
         }
     }
 
-    /// The reader took `count` bytes: let the peer send that many more.
+    /// The reader took `count` bytes: let the peer send that many more (batched per engine
+    /// pass).
     private func grantCredit(_ count: Int) {
-        let id = id
-        connection.engine.perform { [connection] in
-            guard let conn = connection.conn else { return }
-            _ = ngtcp2_conn_extend_max_stream_offset(conn, id, UInt64(count))
-            ngtcp2_conn_extend_max_offset(conn, UInt64(count))
-        }
+        if connection.engine.isEngineThread { return connection.queueCredit(count, for: self) }
+        connection.engine.perform { [self] in connection.queueCredit(count, for: self) }
     }
 
     // MARK: Send
@@ -155,7 +162,7 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
             if endOfStream { state.finQueued = true }
             return state.queuedEnd
         }
-        connection.engine.wake()
+        connection.requestFlush()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let resumeNow = state.withLock { state -> Bool in
                 if Self.sendDone(state, target: target, fin: endOfStream) { return true }
@@ -178,7 +185,6 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
     // MARK: Close, reset, STOP_SENDING
 
     public func close(_ reason: CloseReason) async {
-        let id = id
         let (alreadyClosed, needFin, needStopReading) = state.withLock { state -> (Bool, Bool, Bool) in
             if state.closedLocally { return (true, false, false) }
             state.closedLocally = true
@@ -187,37 +193,55 @@ public final class QUICStreamTransport: ByteStreamTransport, StreamIdentified, R
             return (false, needFin, !state.receivedFin && state.peerResetCode == nil && state.failure == nil)
         }
         if alreadyClosed { return }
-        let isUnidirectionalLocal = streamID & 0x3 == 0x3   // server-initiated unidirectional: no receive side
-        connection.engine.perform { [connection] in
-            guard let conn = connection.conn else { return }
-            if reason.isAbortive {
-                _ = ngtcp2_conn_shutdown_stream(conn, 0, id, 0x10c)   // H3_REQUEST_CANCELLED
-            } else if needStopReading && !isUnidirectionalLocal && id & 0x2 == 0 {
-                _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, 0x100)   // H3_NO_ERROR
-            }
+        let abortive = reason.isAbortive
+        if connection.engine.isEngineThread {
+            return closeNow(abortive: abortive, needStopReading: needStopReading, needFin: needFin)
         }
-        if needFin && !reason.isAbortive { connection.engine.wake() }
+        connection.engine.perform { [self] in closeNow(abortive: abortive, needStopReading: needStopReading, needFin: needFin) }
+    }
+
+    /// Engine thread.
+    private func closeNow(abortive: Bool, needStopReading: Bool, needFin: Bool) {
+        guard let conn = connection.conn else { return }
+        let isUnidirectionalLocal = streamID & 0x3 == 0x3   // server-initiated unidirectional: no receive side
+        if abortive {
+            _ = ngtcp2_conn_shutdown_stream(conn, 0, id, 0x10c)   // H3_REQUEST_CANCELLED
+        } else if needStopReading && !isUnidirectionalLocal && id & 0x2 == 0 {
+            _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, 0x100)   // H3_NO_ERROR
+        }
+        if abortive || needStopReading || needFin { connection.markNeedsFlush() }
     }
 
     public func reset(applicationError: UInt64) async {
-        let id = id
         let first = state.withLock { state -> Bool in
             if state.resetSent { return false }
             state.resetSent = true
             return true
         }
         guard first else { return }
-        connection.engine.perform { [self, connection] in
-            if let conn = connection.conn { _ = ngtcp2_conn_shutdown_stream_write(conn, 0, id, applicationError) }
-            writeEnded()
+        if connection.engine.isEngineThread { return resetNow(applicationError) }
+        connection.engine.perform { [self] in resetNow(applicationError) }
+    }
+
+    /// Engine thread.
+    private func resetNow(_ applicationError: UInt64) {
+        if let conn = connection.conn {
+            _ = ngtcp2_conn_shutdown_stream_write(conn, 0, id, applicationError)
+            connection.markNeedsFlush()
         }
+        writeEnded()
     }
 
     public func stopSending(applicationError: UInt64) async {
-        let id = id
-        connection.engine.perform { [connection] in
-            if let conn = connection.conn { _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, applicationError) }
-        }
+        if connection.engine.isEngineThread { return stopSendingNow(applicationError) }
+        connection.engine.perform { [self] in stopSendingNow(applicationError) }
+    }
+
+    /// Engine thread.
+    private func stopSendingNow(_ applicationError: UInt64) {
+        guard let conn = connection.conn else { return }
+        _ = ngtcp2_conn_shutdown_stream_read(conn, 0, id, applicationError)
+        connection.markNeedsFlush()
     }
 
     public func waitForPeerAbort() async {
