@@ -275,6 +275,16 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"immediateAcks\": 1}}") }
     }
 
+    /// #0217: `packEngines` (on by default) can turn the macOS ngtcp2 engines' packing off.
+    @Test func http3PackEnginesKey() throws {
+        let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).packEngines)
+        let file = try parse("{\(tls), \"http3\": {\"packEngines\": false}}")
+        #expect(file.warnings.isEmpty, "\(file.warnings)")
+        #expect(file.settings.http3?.packEngines == false)
+        #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packEngines\": 1}}") }
+    }
+
     /// #0106/#0124: the QPACK dynamic table is off unless `http3` sets a capacity.
     @Test func http3QPACKDynamicTableKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#

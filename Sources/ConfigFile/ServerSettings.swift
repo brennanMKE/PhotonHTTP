@@ -226,6 +226,10 @@ public struct ServerSettings: Sendable, Equatable {
         /// packet it sends, which rides in the response (default true). False restores ngtcp2's
         /// delayed acknowledgements. Network.framework ignores it.
         public var immediateAcknowledgements: Bool = true
+        /// `"packEngines"` (#0217): on macOS the ngtcp2 engines take new clients only as the
+        /// load needs, so a lightly loaded server runs on few engines (default true). False
+        /// spreads clients over every engine by address. Linux ignores it.
+        public var packEngines: Bool = true
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 

@@ -37,11 +37,12 @@ import Testing
     /// #0214: macOS engines share the port through per-client connected sockets. Many short
     /// connections opened at once (as a load generator's burst does) all complete, on every
     /// engine: none is stuck behind a datagram the kernel queued on another client's socket
-    /// between its bind and connect, and each engine accepts some of them.
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 4])
-    func shortConnectionBurstsAllCompleteAcrossEngines(engines: Int) async throws {
+    /// between its bind and connect. Spread by address (packing off), each engine accepts some
+    /// of them; packed (#0217), they land on as many engines as the burst's pace asks for.
+    @Test(.timeLimit(.minutes(1)), arguments: [(1, true), (4, false), (4, true)])
+    func shortConnectionBurstsAllCompleteAcrossEngines(engines: Int, pack: Bool) async throws {
         let (identity, _) = try quicTestIdentity()
-        let quic = { var quic = testQUICConfiguration(); quic.engineThreads = engines; return quic }()
+        let quic = { var quic = testQUICConfiguration(); quic.engineThreads = engines; quic.packEngines = pack; return quic }()
         let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
         let port = try await listener.start()
         let acceptors = try listener.loopAcceptors()
@@ -92,7 +93,87 @@ import Testing
             return counts
         }
         #expect(counts.reduce(0, +) == rounds * burst)
-        if engines > 1 { #expect(counts.filter { $0 > 0 }.count > 1, "connections spread over engines: \(counts)") }
+        if engines > 1 && !pack { #expect(counts.filter { $0 > 0 }.count > 1, "connections spread over engines: \(counts)") }
+    }
+
+    /// #0217: clients that connect one after another, on a server with room, all land on one
+    /// engine; with ``QUICConfiguration/packEngines`` off they spread by address (#0214).
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func sequentialClientsPackOntoOneEngine(pack: Bool) async throws {
+        let counts = try await Self.acceptCounts(engines: 4, pack: pack, clients: 8)
+        #expect(counts.reduce(0, +) == 8)
+        if pack {
+            #expect(counts.filter { $0 > 0 }.count == 1, "packed: \(counts)")
+        } else {
+            #expect(counts.filter { $0 > 0 }.count > 1, "spread: \(counts)")
+        }
+    }
+
+    /// #0217: an engine that is busy passes new clients on. After its echo, each connection
+    /// keeps its engine busy for 30 ms (CPU-bound work in 1 ms slices, as a heavy handler
+    /// would), so clients that connect one at a time still land on more than one engine.
+    @Test(.timeLimit(.minutes(1)))
+    func aBusyEngineSpillsNewClientsToTheNext() async throws {
+        let counts = try await Self.acceptCounts(engines: 4, pack: true, clients: 8, busyMilliseconds: 30)
+        #expect(counts.reduce(0, +) == 8)
+        #expect(counts.filter { $0 > 0 }.count > 1, "spilled: \(counts)")
+    }
+
+    /// Connects `clients` one at a time to a listener of `engines` engines; each echoes one
+    /// stream, then keeps its engine busy for `busyMilliseconds`. Returns how many connections
+    /// each engine accepted.
+    static func acceptCounts(engines: Int, pack: Bool, clients: Int, busyMilliseconds: Int = 0) async throws -> [Int] {
+        let (identity, _) = try quicTestIdentity()
+        var quic = testQUICConfiguration()
+        quic.engineThreads = engines
+        quic.packEngines = pack
+        let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
+        let port = try await listener.start()
+        let acceptors = try listener.loopAcceptors()
+        let clientQUIC = testQUICConfiguration()
+        return try await withThrowingTaskGroup(of: Int.self) { group in
+            for acceptor in acceptors {
+                group.addTask(executorPreference: acceptor.executor) {
+                    var taken = 0
+                    try await withThrowingTaskGroup(of: Void.self) { connections in
+                        while try await acceptor.waitForConnection() {
+                            while let server = try await acceptor.accept() {
+                                taken += 1
+                                connections.addTask(executorPreference: acceptor.executor) {
+                                    let peer = try await acceptStream(server)
+                                    let request = try await receiveAll(peer)
+                                    try await peer.send(request, endOfStream: true)
+                                    // CPU-bound on the engine thread, yielding every 1 ms.
+                                    for _ in 0..<busyMilliseconds {
+                                        let until = Libc.uptimeNanoseconds() + 1_000_000
+                                        while Libc.uptimeNanoseconds() < until {}
+                                        await Task.yield()
+                                    }
+                                }
+                            }
+                        }
+                        try await connections.waitForAll()
+                    }
+                    return taken
+                }
+            }
+            group.addTask {
+                for index in 0..<clients {
+                    let client = try await connectQUIC(port: port, quic: clientQUIC)
+                    let stream = try await client.openBidirectionalStream()
+                    let message = ByteBuffer(bytes: "client \(index)".utf8)
+                    try await stream.send(message, endOfStream: true)
+                    #expect(try await receiveAll(stream) == message)
+                    await client.close(applicationError: 0x100)
+                    try await Task.sleep(for: .milliseconds(2))   // past the burst window
+                }
+                await listener.close()
+                return -1
+            }
+            var counts: [Int] = []
+            for try await count in group where count >= 0 { counts.append(count) }
+            return counts
+        }
     }
 
     /// #0214: a path socket is bound to the port before it is connected, and in between it is

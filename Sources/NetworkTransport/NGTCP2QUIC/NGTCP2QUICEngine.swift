@@ -126,6 +126,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     var pathSockets: [QUICPathKey: QUICPathSocket] = [:]
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
+    /// How busy this engine has been lately (#0217): written and read on the engine thread.
+    let load = LoopLoad()
+    /// Shard 0 with several engines and packing on (#0217): the engine of each new client
+    /// path. Engine-confined.
+    var router: QUICPathRouter?
     #endif
 
     /// Work queued from other threads (``perform(_:)``, ``stopListening()``).
@@ -223,6 +228,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
         self.kq = kq
         self.connectedSockets = connectedSockets
+        if listens && engineCount > 1 && configuration.packEngines { router = QUICPathRouter(engineCount: engineCount) }
         #endif
 
         self.fd = fd
@@ -380,11 +386,16 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             }
             // Datagrams other engines forwarded (#0186, #0209).
             forwarded.popAll { datagram in
+                #if !os(Linux)
+                // #0217: an engine that took a routed path while busy; shard 0 moves its cursor on.
+                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source)) ?? () }
+                #endif
                 var remote = datagram.remote
                 var local = datagram.local
                 datagram.bytes.withUnsafeBytes { packet in
+                    // `.route`: another engine asks shard 0 to choose the path's engine (#0217).
                     dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
-                             localLength: datagram.localLength, forwarded: true)
+                             localLength: datagram.localLength, forwarded: datagram.kind == .datagram)
                 }
             }
             runDeferred()
@@ -435,8 +446,14 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             if fds[0].revents != 0 { receiveDatagrams() }
             #else
             // kqueue (#0214): the wake pipe, the listener and the connections' own sockets.
+            // A blocking wait is timed (#0217): the engine's busy share decides whether it takes
+            // more client paths.
+            let blockedAt = block ? Libc.uptimeNanoseconds() : 0
             let ready = waitForEvents(timeout: timeout)
-            if block { runQueue.didWake() }
+            if block {
+                runQueue.didWake()
+                load.idled(from: blockedAt, to: Libc.uptimeNanoseconds())
+            }
             if ready < 0 && errno != EINTR { break }
             #endif
             handleExpiries(&due)
@@ -573,12 +590,15 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // A short-header packet for a connection another engine issued the ID for.
             let owner = bytes[0] & 0x80 == 0 && versionCID.dcidlen == QUICConnectionID.serverLength
                 && Int(dcid[0]) < shards.count ? Int(dcid[0]) : Int(shard)
+            let kind = ForwardedDatagram.Kind.datagram
             #else
-            // macOS (#0214): Initials too, by client address (NGTCP2QUICEngine+Darwin.swift).
-            let owner = owner(of: bytes, versionCID: versionCID, remote: remote)
+            // macOS (#0214, #0217): Initials too, to the engine shard 0 chooses for the path
+            // (NGTCP2QUICEngine+Darwin.swift).
+            let (owner, toRoute) = owner(of: bytes, versionCID: versionCID, remote: remote, local: local)
+            let kind: ForwardedDatagram.Kind = toRoute ? .route : .datagram
             #endif
             if owner != Int(shard) {
-                forward(packet, to: shards[owner], remote: remote, remoteLength: remoteLength,
+                forward(packet, to: shards[owner], kind: kind, remote: remote, remoteLength: remoteLength,
                         local: local, localLength: localLength)
                 return
             }
@@ -605,10 +625,10 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// the target (#0209). Rare (address changes only), so the copy's allocation is not on the
     /// common path. If the target has ended, the datagram is never read (its connections are
     /// gone anyway).
-    private func forward(_ packet: UnsafeRawBufferPointer, to target: NGTCP2QUICEngine, remote: sockaddr_storage,
-                         remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
-        let datagram = ForwardedDatagram(bytes: [UInt8](packet), remote: remote, remoteLength: remoteLength,
-                                         local: local, localLength: localLength)
+    private func forward(_ packet: UnsafeRawBufferPointer, to target: NGTCP2QUICEngine, kind: ForwardedDatagram.Kind,
+                         remote: sockaddr_storage, remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
+        let datagram = ForwardedDatagram(kind: kind, source: shard, bytes: [UInt8](packet), remote: remote,
+                                         remoteLength: remoteLength, local: local, localLength: localLength)
         guard Int(shard) < target.forwarded.producers else { return }
         guard target.forwarded.ring(for: Int(shard)).push(datagram) == nil else { return }   // full: dropped
         if target.runQueue.wakeNeeded() { target.wake() }
@@ -741,6 +761,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         connection.countsAsHandshaking = true
         connection.addInitialRoutes(original: QUICConnectionID(header.dcid))
         connection.receive(bytes, count: count, path: &path)
+        #if !os(Linux)
+        reportLoadAfterAccepting()
+        #endif
     }
 
     /// The QUIC TLS context for the store's current identity (made on first use).
@@ -886,14 +909,45 @@ struct QUICExpiryQueue {
     }
 }
 
-/// A datagram copied to the engine that owns its connection (#0186).
+/// A datagram copied to the engine that owns its connection (#0186), or a note from one engine
+/// to shard 0 (#0217), on the source engine's own ring in the target.
 struct ForwardedDatagram: @unchecked Sendable {
     // @unchecked: sockaddr_storage is a plain C value.
+    enum Kind: Equatable {
+        /// For the target's connections (or to accept): not routed again.
+        case datagram
+        /// macOS: for shard 0 to route, a datagram that may start a connection on a path the
+        /// source engine does not know (#0217).
+        case route
+        /// macOS: the source engine accepted a connection while busy; shard 0 gives new paths
+        /// to the next engine (#0217). No bytes.
+        case busy
+    }
+    let kind: Kind
+    /// The engine that sent it.
+    let source: UInt8
     let bytes: [UInt8]
     let remote: sockaddr_storage
     let remoteLength: socklen_t
     let local: sockaddr_storage
     let localLength: socklen_t
+
+    init(kind: Kind = .datagram, source: UInt8 = 0, bytes: [UInt8], remote: sockaddr_storage, remoteLength: socklen_t,
+         local: sockaddr_storage, localLength: socklen_t) {
+        self.kind = kind
+        self.source = source
+        self.bytes = bytes
+        self.remote = remote
+        self.remoteLength = remoteLength
+        self.local = local
+        self.localLength = localLength
+    }
+
+    /// The note that engine `source` is busy.
+    init(busyFrom source: UInt8) {
+        self.init(kind: .busy, source: source, bytes: [], remote: sockaddr_storage(), remoteLength: 0,
+                  local: sockaddr_storage(), localLength: 0)
+    }
 }
 
 /// A QUIC connection ID as a fixed-size, allocation-free dictionary key.
