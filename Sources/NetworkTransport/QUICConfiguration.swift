@@ -55,7 +55,8 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// Engine threads per listener for the ngtcp2 transport (Linux), each with its own UDP
     /// socket on the port (`SO_REUSEPORT`) and its own connections (#0186). 0, the default
     /// (#0212), means one per core: as many as the event loops. At most 255. Network.framework
-    /// (macOS) ignores it, and macOS's ngtcp2 transport runs one engine.
+    /// (macOS) ignores it. macOS's ngtcp2 transport shares the port through per-client connected
+    /// sockets (#0214) and packs clients onto few engines (``packEngines``, #0217).
     public var engineThreads: Int
     /// ngtcp2 (#0213): acknowledge every ack-eliciting packet in the next packet the
     /// connection sends, so the acknowledgement rides in the response that the same engine pass
@@ -63,6 +64,13 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// or after `smoothed RTT / 8`, which on its own usually costs an ACK-only packet per
     /// request. Network.framework ignores it.
     public var immediateAcknowledgements: Bool
+    /// ngtcp2 on macOS (#0217): give new client paths to as few engines as the load needs. The
+    /// engine that takes new paths keeps them while it is less than 75% busy, then passes the
+    /// turn to the next engine, so a lightly loaded server runs on one or two engines and does
+    /// not pay every engine's sleep and wake-up per request. Default true. False spreads paths
+    /// over every engine by a hash of the client address (#0214). Linux ignores it (the
+    /// kernel's `SO_REUSEPORT` hash places datagrams there).
+    public var packEngines: Bool
 
     public init(
         alpn: [String] = ["h3"],
@@ -77,7 +85,8 @@ public struct QUICConfiguration: Sendable, Hashable {
         pendingStreamLimit: Int? = nil,
         rejectedStreamErrorCode: UInt64 = 0x10b,
         engineThreads: Int = 0,
-        immediateAcknowledgements: Bool = true
+        immediateAcknowledgements: Bool = true,
+        packEngines: Bool = true
     ) {
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")
@@ -94,6 +103,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         self.idleTimeoutMilliseconds = idleTimeoutMilliseconds
         self.engineThreads = engineThreads
         self.immediateAcknowledgements = immediateAcknowledgements
+        self.packEngines = packEngines
         self.sendChunkSize = sendChunkSize
         self.pendingStreamLimit = pendingStreamLimit
         self.rejectedStreamErrorCode = rejectedStreamErrorCode

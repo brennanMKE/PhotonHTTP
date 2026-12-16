@@ -491,7 +491,8 @@ enum ServerMain {
             @Sendable func endpoint(_ bind: ServerListener.BindContext) -> (port: UInt16, quic: QUICConfiguration) {
                 (http3.port ?? bind.boundAddresses[tlsIndex].port,
                  QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads,
-                                   immediateAcknowledgements: http3.immediateAcknowledgements))
+                                   immediateAcknowledgements: http3.immediateAcknowledgements,
+                                   packEngines: http3.packEngines))
             }
             let quicListener: ServerListener
             switch http3.engine {

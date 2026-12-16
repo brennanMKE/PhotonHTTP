@@ -340,7 +340,8 @@ struct Parser {
     }
 
     /// `"http3": {"enabled": true, "port": 8443, "altSvcMaxAge": 86400, "qpackMaxTableCapacity": 0,
-    /// "qpackBlockedStreams": 0, "engineThreads": 0, "engine": "network", "immediateAcks": true}`;
+    /// "qpackBlockedStreams": 0, "engineThreads": 0, "engine": "network", "immediateAcks": true,
+    /// "packEngines": true}`;
     /// `true` alone is HTTP/3 on the TLS port; `false`, `null` or `"enabled": false` turns it off.
     mutating func http3(_ value: Any, _ key: String) throws(ConfigFileError) -> ServerSettings.HTTP3Settings? {
         if value is NSNull { return nil }
@@ -370,6 +371,9 @@ struct Parser {
             case "immediateAcks":
                 // #0213: ngtcp2 acknowledges each packet in its next packet (false: ngtcp2's default).
                 settings.immediateAcknowledgements = try bool(element, path)
+            case "packEngines":
+                // #0217: macOS ngtcp2 engines take new clients as the load needs (false: by address hash).
+                settings.packEngines = try bool(element, path)
             case "engine":
                 // #0186: "network" (Network.framework) or "ngtcp2"; ServerMain checks the build has it.
                 guard let name = element as? String, let engine = ServerSettings.HTTP3Settings.QUICEngineKind(rawValue: name) else {
