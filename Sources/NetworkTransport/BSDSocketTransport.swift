@@ -65,8 +65,13 @@ public final class BSDSocketTransport: ByteStreamTransport {
 
     /// The event loop that owns this socket (epoll on Linux #0173, kqueue on Apple platforms
     /// #0192): the server runs the connection's task on that loop's thread, so a readiness
-    /// event resumes it without a thread hop.
+    /// event resumes it without a thread hop. `nil` on macOS with the `SharedKqueueLoops` trait
+    /// (#0211): connection tasks then run on the global pool, as before #0192.
+    #if canImport(Darwin) && SharedKqueueLoops
+    public var preferredTaskExecutor: (any TaskExecutor)? { nil }
+    #else
     public var preferredTaskExecutor: (any TaskExecutor)? { core.loop }
+    #endif
 
     // MARK: Client
 

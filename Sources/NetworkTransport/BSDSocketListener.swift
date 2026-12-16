@@ -51,8 +51,14 @@ import Synchronization
 ///   gets them all), so there is one socket, with a descriptor per loop (`dup`). Armed in every
 ///   kqueue it would wake every loop for each connection, and all but one would find nothing.
 ///   Instead the loops take turns: the socket is armed in one loop's kqueue at a time; that
-///   loop accepts one connection and arms the next loop's descriptor (one `kevent` call, and
-///   that acceptor's own lock), round-robin.
+///   loop accepts one connection and arms a descriptor again (one `kevent` call, and that
+///   acceptor's own lock): its own while its loop has room (busy less than 75% of the recent
+///   window, ``BSDEventLoop/hasRoomForConnection()``), else the next loop's (#0211). So
+///   connections pack onto as few loops as the load needs: on macOS a lightly loaded loop
+///   blocks and wakes in `kevent` for nearly every event, which cost several microseconds
+///   of CPU per request when connections were spread round-robin over every core's loop.
+///   With the `SharedKqueueLoops` trait there are no loop acceptors (one accept task on the
+///   global pool, as before #0206).
 public final class BSDSocketListener: Sendable {
     public struct Configuration: Sendable, Hashable {
         /// Numeric address to bind (`127.0.0.1`, `::1`, or `0.0.0.0` for all interfaces).
@@ -222,6 +228,9 @@ public final class BSDSocketListener: Sendable {
     /// the same acceptors. Throws ``TransportError/closed`` before ``start()`` or after
     /// ``close()``. Do not use ``connections`` as well.
     public func loopAcceptors() throws -> [BSDLoopAcceptor] {
+        // #0211: with the SharedKqueueLoops trait the server falls back to one accept loop on
+        // the global pool, as before #0206.
+        guard WorkerIndices.loopsRunConnections else { throw TransportError.failed(code: ENOTSUP) }
         let (acceptors, created) = try state.withLock { state throws(TransportError) -> ([BSDLoopAcceptor], Bool) in
             if let acceptors = state.acceptors { return (acceptors, false) }
             guard let first = state.core, !state.closed, let fd = first.acquire() else { throw .closed }
@@ -515,8 +524,9 @@ public final class BSDLoopAcceptor: LoopAcceptor, @unchecked Sendable {
             core.release()
             if fd >= 0 {
                 #if canImport(Darwin)
+                // Keep the turn while this loop has room, else pass it on (#0211).
                 holdsTurn = false
-                nextCore.armRead()
+                if loop.hasRoomForConnection() { core.armRead() } else { nextCore.armRead() }
                 #endif
                 accepted.store(accepted.load(ordering: .relaxed) + 1, ordering: .relaxed)
                 return listener.makeTransport(fd, peer: peer, localAddress: localAddress, loop: loop)

@@ -9,6 +9,8 @@ import NetworkTransport
 import Synchronization
 import Testing
 
+// Needs connection tasks on the loops: not on macOS with the SharedKqueueLoops trait (#0211).
+#if !(canImport(Darwin) && SharedKqueueLoops)
 /// #0205, docs/BLOCKING-WORK.md "Required tests": `runBlocking` (and the handler API
 /// `blocking`) runs its work on a ``BlockingPool`` thread and resumes the caller on its own
 /// event loop. Threads are told apart by thread-specific data (``WorkerThread``,
@@ -384,3 +386,4 @@ import Testing
         await listener.close()
     }
 }
+#endif

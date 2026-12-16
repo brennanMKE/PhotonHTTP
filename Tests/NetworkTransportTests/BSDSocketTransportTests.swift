@@ -220,6 +220,8 @@ import Testing
         await listener.close()
     }
 
+    // Connection tasks run on the loops, except on macOS with the SharedKqueueLoops trait (#0211).
+    #if !(canImport(Darwin) && SharedKqueueLoops)
     /// #0192: there is one loop per core (not a fixed pair), so connections spread over
     /// several worker threads, and each connection's task runs on the loop that owns it.
     @Test(.timeLimit(.minutes(1)))
@@ -292,6 +294,7 @@ import Testing
         await client.close(.normal)
         await listener.close()
     }
+    #endif
 }
 
 #if os(Linux)

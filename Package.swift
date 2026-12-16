@@ -164,6 +164,7 @@ let package = Package(
         .trait(name: "OpenSSL", description: "TLS on Linux over the system OpenSSL (libssl-dev); off for static musl builds."),
         .trait(name: "NGTCP2", description: "macOS: also offer HTTP/3 on ngtcp2 over OpenSSL 3.5 (Homebrew openssl@3), chosen with \"http3\": {\"engine\": \"ngtcp2\"} (#0186). Off by default; enables HTTP3.",
                enabledTraits: ["HTTP3"]),
+        .trait(name: "SharedKqueueLoops", description: "macOS: the BSD socket transport's pre-#0192 threading (#0211): two shared kqueue threads that only resume continuations, and connection tasks on the global pool, accepted by one task per listener. Off by default; an escape hatch if the per-core loops regress a workload."),
         .default(enabledTraits: ["HTTP2", "HTTP3", "OpenSSL"]),
     ],
     dependencies: [],
