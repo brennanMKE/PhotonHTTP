@@ -14,7 +14,7 @@ final class UpstreamBalancer: @unchecked Sendable {
     // @unchecked: `health` is only accessed through its atomics; `rotation[i * stride]` only
     // by the thread holding ThreadIndex `i`.
 
-    /// Words per upstream and per worker row (128 bytes: one row per cache line pair).
+    /// Words per upstream and per thread row (128 bytes: one row per cache line pair).
     static let stride = 16
     /// `health` word offsets.
     private static let failures = 0, downUntil = 1, activeDown = 2
