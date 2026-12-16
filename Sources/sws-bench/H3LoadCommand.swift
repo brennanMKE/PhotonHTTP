@@ -18,6 +18,8 @@ enum H3LoadCommand {
           --grace S            time for in-flight requests with -n (default 5)
           --tls-groups LIST    TLS key-exchange groups, e.g. X25519 (default OpenSSL's:
                                X25519MLKEM768 first, as current browsers)
+          --log-slow           print the client port and timings of each request that took
+                               900 ms or more to stderr
           --json               print JSON (oha's summary/latencyPercentiles/statusCodeDistribution/
                                errorDistribution keys, plus "client": CPU per request)
 
@@ -41,6 +43,7 @@ enum H3LoadCommand {
         if let value = try args.seconds("grace") { options.grace = value }
         options.newConnection = args.flag("new-connection") ?? false
         options.tlsGroups = args.string("tls-groups")
+        options.logSlow = args.flag("log-slow") ?? false
         let json = args.flag("json") ?? false
         let urlText = args.string("url") ?? args.positional.first
         try args.checkAllConsumed()
