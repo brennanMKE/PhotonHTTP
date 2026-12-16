@@ -44,6 +44,10 @@ typedef struct photon_quic_conn photon_quic_conn;
 /// Once per process (ngtcp2_crypto_ossl_init). Returns 0 on success.
 int photon_quic_global_init(void);
 
+/// Compares PhotonHTTP's HKDF (#0220) with ngtcp2's own over random inputs, SHA-256 and SHA-384:
+/// the number of mismatches, or -1 if the fast path is unavailable. Tests only.
+int photon_quic_hkdf_selftest(void);
+
 /// Monotonic nanoseconds, ngtcp2's clock.
 ngtcp2_tstamp photon_quic_now(void);
 
