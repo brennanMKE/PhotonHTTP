@@ -237,8 +237,9 @@ public struct ServerSettings: Sendable, Equatable {
         /// `"packShortConnections"` (#0222): on macOS an ngtcp2 engine takes new clients while
         /// its busy share over the last few milliseconds (not the last one) is below 75%, so
         /// short connections pack onto fewer engines: less CPU per new connection, a lower
-        /// new-connection rate under a closed-loop load (default false). Linux ignores it.
-        public var packShortConnections: Bool = false
+        /// new-connection rate under a closed-loop load (default true since #0225; false
+        /// for the highest new-connection rate). Linux ignores it.
+        public var packShortConnections: Bool = true
         /// `"burstEngines"` (#0223): on macOS a burst of new ngtcp2 clients fills this many
         /// engines before it spreads further (default 3 since #0224, 4 before). Fewer: less CPU
         /// per request, a lower keep-alive request rate once the engines are saturated. Linux

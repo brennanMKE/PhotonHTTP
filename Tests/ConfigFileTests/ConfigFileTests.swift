@@ -296,13 +296,13 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"reusePathSockets\": 1}}") }
     }
 
-    /// #0222: `packShortConnections` is off unless set.
+    /// #0222, #0225: `packShortConnections` is on unless set off.
     @Test func http3PackShortConnectionsKey() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
-        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).packShortConnections == false)
-        let file = try parse("{\(tls), \"http3\": {\"packShortConnections\": true}}")
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).packShortConnections == true)
+        let file = try parse("{\(tls), \"http3\": {\"packShortConnections\": false}}")
         #expect(file.warnings.isEmpty, "\(file.warnings)")
-        #expect(file.settings.http3?.packShortConnections == true)
+        #expect(file.settings.http3?.packShortConnections == false)
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packShortConnections\": \"yes\"}}") }
     }
 
