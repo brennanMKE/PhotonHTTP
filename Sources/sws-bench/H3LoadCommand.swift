@@ -75,7 +75,7 @@ enum H3LoadCommand {
             + "connections \(c.connections), threads \(c.threads), \(String(format: "%.2f", r.summary.total)) s")
         lines.append("  requests     \(c.requests)  (\(String(format: "%.0f", r.summary.requestsPerSec)) req/s)")
         if let l = r.latencyPercentiles {
-            lines.append("  latency ms   p50 \(ms(l.p50))  p90 \(ms(l.p90))  p99 \(ms(l.p99))  p99.9 \(ms(l.p999))  max \(ms(l.max))")
+            lines.append("  latency ms   p50 \(ms(l.p50))  p90 \(ms(l.p90))  p99 \(ms(l.p99))  p99.9 \(ms(l.p999))  max \(ms(l.max))  ≥900 ms \(l.slow)")
         }
         let statuses = r.statusCodeDistribution.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: " ")
         lines.append("  statuses     \(statuses.isEmpty ? "none" : statuses)")

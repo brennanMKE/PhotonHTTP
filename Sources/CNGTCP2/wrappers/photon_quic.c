@@ -565,9 +565,19 @@ int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_le
     int fd = socket(l.ss_family, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
     int on = 1;
+    // Bound and connected in one call (#0219): between a separate bind() and connect() the
+    // socket is the newest unconnected one on the port, and Darwin queues every other new
+    // client's datagrams on it. connectx() binds and connects under the socket's lock, which
+    // leaves that window a few instructions wide instead of a system call (or a preemption).
+    sa_endpoints_t endpoints;
+    memset(&endpoints, 0, sizeof endpoints);
+    endpoints.sae_srcaddr = (struct sockaddr *)&l;
+    endpoints.sae_srcaddrlen = ll;
+    endpoints.sae_dstaddr = (struct sockaddr *)&r;
+    endpoints.sae_dstaddrlen = rl;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || ioctl(fd, FIONBIO, &on) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) != 0 ||
-        bind(fd, (struct sockaddr *)&l, ll) != 0 || connect(fd, (struct sockaddr *)&r, rl) != 0) {
+        connectx(fd, &endpoints, SAE_ASSOCID_ANY, 0, NULL, 0, NULL, NULL) != 0) {
         int saved = errno;
         close(fd);
         errno = saved;

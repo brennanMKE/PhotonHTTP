@@ -71,9 +71,12 @@ struct H3LoadResult: Codable, Sendable {
         var p999: Double
         var max: Double
         var mean: Double
+        /// Requests that took 900 ms or more: a lost first-flight datagram waits out the
+        /// Initial PTO, about 1 s (#0219).
+        var slow: Int
 
         enum CodingKeys: String, CodingKey {
-            case p50, p90, p99, p999 = "p99.9", max, mean
+            case p50, p90, p99, p999 = "p99.9", max, mean, slow
         }
     }
 
@@ -117,7 +120,8 @@ enum H3LoadClient {
             let sorted = stats.latencies.sorted()
             return H3LoadResult.Percentiles(
                 p50: summary.median / 1e9, p90: summary.p90 / 1e9, p99: summary.p99 / 1e9,
-                p999: Stats.percentile(sorted: sorted, 99.9) / 1e9, max: summary.max / 1e9, mean: summary.mean / 1e9)
+                p999: Stats.percentile(sorted: sorted, 99.9) / 1e9, max: summary.max / 1e9, mean: summary.mean / 1e9,
+                slow: sorted.count - (sorted.firstIndex { $0 >= 900e6 } ?? sorted.count))
         }
         var statuses: [String: Int] = [:]
         for (status, count) in stats.statusCounts { statuses[String(status)] = count }

@@ -114,6 +114,67 @@ struct H3LoadClientTests {
         }
     }
 
+    /// #0219: on macOS, about 1% of new connections waited out the client's Initial
+    /// retransmission (1 s): closing a path's connected socket dropped other new clients'
+    /// datagrams, and a ClientHello's two Initials could arrive out of order. Many short
+    /// connections, each from a new client port (ports the kernel hands out again soon), must
+    /// all finish well under that.
+    @Test(.timeLimit(.minutes(2)), arguments: [1, 4])
+    func newConnectionsNeverWaitForARetransmission(engines: Int) async throws {
+        try await Self.withServer(engines: engines) { port in
+            var options = H3LoadOptions()
+            options.port = port
+            options.connections = 32
+            options.threads = 2
+            options.newConnection = true
+            options.requests = 2_000
+            options.duration = 60
+            options.grace = 20
+            let result = try await Self.load(options)
+            #expect(result.errorDistribution.isEmpty, "\(result.errorDistribution)")
+            #expect(result.client.requests == 2_000)
+            #expect(result.latencyPercentiles?.slow == 0, "\(String(describing: result.latencyPercentiles))")
+            #expect((result.latencyPercentiles?.max ?? 1) < 0.9)
+        }
+    }
+
+    /// Photon's ngtcp2 listener with `engines` engines serving "Hello, World!" while `body` runs.
+    static func withServer(engines: Int, _ body: (UInt16) async throws -> Void) async throws {
+        let material = try TestIdentity.load()
+        let identity = try TLSIdentity(pkcs12: material.pkcs12, password: TestIdentity.password)
+        let quic = QUICConfiguration(alpn: HTTP3.alpnTokens, idleTimeoutMilliseconds: 10_000, engineThreads: engines)
+        let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic),
+                                              identity: identity)
+        let port = try await listener.start()
+        let shutdown = ShutdownSignal()
+        let http3 = HTTP3()
+        let handler = HelloHandler()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await withDiscardingTaskGroup { connections in
+                    do {
+                        for try await connection in listener.connections {
+                            connections.addTask(executorPreference: connection.preferredTaskExecutor) {
+                                await http3.run(connection, handler: handler,
+                                                context: ConnectionContext(info: connection.info, shutdown: shutdown))
+                            }
+                        }
+                    } catch {}
+                }
+            }
+            do {
+                try await body(port)
+            } catch {
+                shutdown.trigger()
+                await listener.close()
+                throw error
+            }
+            shutdown.trigger()
+            await listener.close()
+            try await group.waitForAll()
+        }
+    }
+
     @Test func refusesANonLoopbackAddress() {
         #expect(H3LoadClient.loopbackAddress("192.168.1.1", port: 443) == nil)
         #expect(H3LoadClient.loopbackAddress("localhost", port: 443) == nil)

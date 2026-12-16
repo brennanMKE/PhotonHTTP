@@ -92,8 +92,11 @@ extension NGTCP2QUICEngine {
         for _ in 0..<64 {
             let (count, source) = Self.receivePathDatagram(socket.fd, into: receiveBuffer, peer: peer)
             if count < 0 {
-                if errno == EINTR { continue }
-                return   // EAGAIN: drained (or an ICMP error, reported once)
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }   // drained
+                // EINTR, or an ICMP error for an earlier send (ECONNREFUSED: the client's port
+                // was closed), reported once instead of a datagram: the datagrams queued behind
+                // it are still there (#0219).
+                continue
             }
             let packet = UnsafeRawBufferPointer(rebasing: receiveBuffer[0..<count])
             if var (other, otherLength) = source {
@@ -102,8 +105,7 @@ extension NGTCP2QUICEngine {
             } else {
                 dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength)
             }
-            // Its last connection ended while handling it: the socket is closed.
-            if socket.users == 0 { return }
+            if socket.isClosed { return }
         }
     }
 
@@ -170,6 +172,12 @@ extension NGTCP2QUICEngine {
     func attachSocket(_ connection: NGTCP2QUICConnection) {
         let key = QUICPathKey(remote: connection.remote, local: connection.local)
         if let shared = pathSockets[key] {
+            // Another connection of the path, or a new one on a client port that a connection
+            // which just ended used: the socket may hold an ICMP error from sends to the old
+            // client socket, which would cost the next send (#0219). Cleared here.
+            var error: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            _ = getsockopt(shared.fd, SOL_SOCKET, SO_ERROR, &error, &length)
             shared.users += 1
             connection.socket = shared.fd
             return
@@ -193,21 +201,53 @@ extension NGTCP2QUICEngine {
         connection.socket = fd
     }
 
-    /// Releases `connection`'s share of its path's socket, closing it after the last one
-    /// (closing removes it from the kqueue). Engine thread.
+    /// Releases `connection`'s share of its path's socket. After the last one the socket is
+    /// closed at the end of the engine's pass (``closeEndedSockets(reading:)``), not here.
+    /// Engine thread.
     func detachSocket(_ connection: NGTCP2QUICConnection) {
         let fd = connection.socket
         guard fd >= 0 else { return }
         connection.socket = -1
         guard let socket = sockets[fd] else { return }
         socket.users -= 1
-        guard socket.users == 0 else { return }
-        sockets.removeValue(forKey: fd)
-        if pathSockets[socket.key] === socket { pathSockets.removeValue(forKey: socket.key) }
-        var change = kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_DELETE), fflags: 0,
-                            data: 0, udata: nil)
-        _ = kevent(kq, &change, 1, nil, 0, nil)
-        Self.closeDescriptor(fd)
+        guard socket.users == 0, !socket.isClosing else { return }
+        socket.isClosing = true
+        closingSockets.append(socket)
+    }
+
+    /// Closes the path sockets whose last connection ended (#0219). Engine thread, between
+    /// passes (never inside an ngtcp2 call).
+    ///
+    /// - Datagrams still queued are read first and routed like any other: another client's
+    ///   first Initial (queued between the socket's `bind` and `connect`), or a new connection
+    ///   from the same client port, which then takes the socket over instead.
+    /// - The socket is disconnected before it is closed. Darwin's `close` of a connected UDP
+    ///   socket disconnects it on the way, and while it does, a datagram from a client the
+    ///   kernel has no connected socket for (any new client's first Initial) can match the dying
+    ///   socket and be dropped ("dropped due to no socket"): about 5% of closes cost one under
+    ///   connection churn, each a 1 s handshake stall. Disconnected while still open, the socket
+    ///   receives such a datagram instead; it is read before the close.
+    func closeEndedSockets(reading: Bool = true) {
+        while !closingSockets.isEmpty {
+            let closing = closingSockets
+            closingSockets.removeAll(keepingCapacity: true)
+            for socket in closing where !socket.isClosed {
+                socket.isClosing = false
+                if reading && socket.users == 0 { receive(on: socket) }
+                guard socket.users == 0 else { continue }   // a new connection of the path took it
+                sockets.removeValue(forKey: socket.fd)
+                if pathSockets[socket.key] === socket { pathSockets.removeValue(forKey: socket.key) }
+                if reading {
+                    var unspecified = sockaddr()
+                    unspecified.sa_len = UInt8(MemoryLayout<sockaddr>.size)
+                    unspecified.sa_family = sa_family_t(AF_UNSPEC)
+                    _ = Darwin.connect(socket.fd, &unspecified, socklen_t(MemoryLayout<sockaddr>.size))
+                    receive(on: socket)
+                }
+                socket.isClosed = true
+                Self.closeDescriptor(socket.fd)   // also removes it from the kqueue
+            }
+        }
     }
 
     static func length(of address: sockaddr_storage) -> socklen_t {
@@ -307,6 +347,9 @@ final class QUICPathSocket {
     let remote: sockaddr_storage
     let local: sockaddr_storage
     var users = 1
+    /// Its last connection ended; waiting in ``NGTCP2QUICEngine/closingSockets`` (#0219).
+    var isClosing = false
+    var isClosed = false
 
     init(fd: Int32, key: QUICPathKey, remote: sockaddr_storage, local: sockaddr_storage) {
         self.fd = fd

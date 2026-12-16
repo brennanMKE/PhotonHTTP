@@ -124,6 +124,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// Engine-confined: the connected sockets, by descriptor and by path.
     var sockets: [Int32: QUICPathSocket] = [:]
     var pathSockets: [QUICPathKey: QUICPathSocket] = [:]
+    /// Path sockets whose last connection ended this pass: closed at the end of the pass, after
+    /// what is still queued on them is read (#0219).
+    var closingSockets: [QUICPathSocket] = []
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
     /// How busy this engine has been lately (#0217): written and read on the engine thread.
@@ -425,6 +428,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             }
             flushing.removeAll(keepingCapacity: true)
 
+            #if !os(Linux)
+            closeEndedSockets()   // after the pass's work, so a datagram still queued is read (#0219)
+            #endif
             // Block only when nothing is queued; otherwise only collect what is ready.
             let block = deferred.isEmpty && needFlush.isEmpty && runQueue.prepareToBlock { forwarded.hasItems }
             var timeout: Int32 = 0
@@ -460,6 +466,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             timers.fireDue()   // resumed tasks run at the top of the next pass
         }
         for connection in Array(connections.values) { connection.terminate(nil) }
+        #if !os(Linux)
+        closeEndedSockets(reading: false)
+        #endif
         for (_, context) in tlsContexts { photon_quic_ssl_ctx_free(context) }
         tlsContexts.removeAll()
         shards = []
@@ -817,7 +826,14 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         #if !os(Linux)
         // On the connection's own socket while the path is still its peer (#0214).
         if connection.socket >= 0, connection.sendsOnSocket(path) {
-            _ = Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT)
+            // A connected socket reports an ICMP error (the port was unreachable: a client that
+            // closed the socket this path's earlier connection used) on its next send, and that
+            // send is not made (#0219): send once more.
+            if Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT) < 0 {
+                if errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == EHOSTDOWN || errno == ENETUNREACH {
+                    _ = Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT)
+                }
+            }
             return
         }
         // Another path (migration), or no socket of its own: the listener's socket.
