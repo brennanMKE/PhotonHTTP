@@ -1,0 +1,52 @@
+# Locks and atomics that ARE shared between connections per request or per connection
+# (#0195 audit of exp/m20-no-locks, 2026-12-15). Not allowed: each one is an M20 defect to
+# remove (docs/PRIORITY.md rule 4: remove the sharing, don't make it cheaper).
+#
+# scripts/check-shared-locks.sh prints these as KNOWN SHARED LOCKs and passes (so `swift test`
+# catches new locks while these are worked off); `--strict`, the M20 exit gate, fails while
+# any remain. When one is fixed, delete its line (or move it to the allowlist with its new
+# owner). Format as the allowlist: `path|Type.symbol  what is shared: who takes it, how often`.
+
+# --- Event loops and accept (macOS kqueue and Linux epoll)
+Sources/HTTPCore/SharedMutex.swift|SharedMutex.mutex  per-loop run queue lock (only user LoopRunQueue.remote), taken cross-thread per accepted connection; #0206 deletes it.
+Sources/HTTPCore/SharedMutex.swift|SharedMutex.withLock()  as SharedMutex.mutex (#0206).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue: the acceptor enqueues every new connection's first job onto its loop (Server.swift addTask executorPreference), the ngtcp2 QUIC listener every QUIC connection onto its engine, the proxy every upstream readiness wake (upstream socket on another round-robin loop), and every runBlocking resume. Per connection under churn (#0206 per-loop accept removes the accept hand-off).
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote: stored by every cross-thread enqueuer.
+Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  as LoopRunQueue.remote: exchanged by every cross-thread enqueuer, stored by the loop every round.
+Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic bumped per accepted connection (BSDSocketListener, UnixSocketListener) and per outbound/upstream connect (BSDSocketTransport) from every loop (#0206 for accept; upstream connects should use the caller's loop).
+Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.pendingReleases  taken when another thread unregisters a socket of this loop: upstream sockets live on a round-robin loop, so every proxied upstream close from the client's loop takes the upstream loop's lock (per request under Connection: close).
+Sources/NetworkTransport/BSDEventLoop.swift|BSDEventLoop.releasesPending  as BSDEventLoop.pendingReleases.
+Sources/HTTPServer/Server.swift|ListenerGeneration.state  one per generation: every accepted connection takes it 3 times under the default .backpressure policy (reserveSlot x2, admit), from every listener's accept loop; closes take it at maxConnections. Becomes contended with per-loop accept (#0206).
+Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  one per generation: stored seq_cst by reserveSlot per accepted connection, loaded by every connection close on every thread.
+
+# --- Network.framework listeners (macOS TLS h1/h2, QUIC, transport: nw)
+Sources/NetworkTransport/TCPListener.swift|TCPListener.Core.state  one per listener: ~4 takes per connection (accept x2 on the listener queue, settled from the connection's own NW queue, handshake timer, the acceptor's next()).
+Sources/NetworkTransport/QUICListener.swift|QUICListener.Core.state  one per listener: ~4 takes per QUIC connection from the listener queue, each connection's queue and the acceptor.
+Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed NW listener: ~3 takes per accepted connection by the accept loop and the relay task.
+Sources/NetworkTransport/TLSIdentity.swift|TLSIdentityStore.current  one per TLS configuration, shared by the TCP and QUIC listeners: the challenge block reads it under the lock on every TLS and QUIC handshake (per connection).
+
+# --- TLS and QUIC on Linux
+Sources/NetworkTransport/OpenSSLIdentity.swift|TLSIdentityStore.current  one per TLS configuration: every TLS handshake (TLSSocketTransport.runHandshake) and every new QUIC connection (NGTCP2QUICEngine.currentTLSContext) reads it under the lock, from all loops and engines.
+
+# --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commands  one per engine, but with engineThreads > 1 every other engine of the listener takes it (performIfRunning) for each short-header datagram that SO_REUSEPORT delivered to the wrong engine: per packet of every connection whose client address changed (NAT rebinding, migration). Also cross-thread perform, stopListening and the drain. Fix: a per-source-engine SPSC hand-off ring, or route by connection ID in the kernel (reuseport eBPF), so no engine takes another's lock.
+Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commandsPending  as NGTCP2QUICEngine.commands: stored by every forwarding engine, read once per engine pass.
+# Not a separate key (BoundedAsyncQueue.state, allowlisted per stream): the ngtcp2 listener's
+# single acceptQueue is fed by all its engines, once per completed handshake (per connection),
+# and drained by the server's one acceptor. Per-engine queues need per-engine acceptors (#0206).
+
+# --- Timers off the event loops
+Sources/HTTPCore/LoopTimer.swift|TimerShard.mutex  min(cores, 64) shards picked by task hash, not by connection: every off-loop sleep (add, cancel, expiry) of HTTP/1, HTTP/2, HTTP/3 and sniff timeouts on macOS Network.framework TLS and QUIC takes a lock other connections share. Striping (rule 4) is not a fix.
+
+# --- HTTP/3
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.state  per server, 64 shards: taken at every HTTP/3 connection open and close; on macOS (Network.framework, no worker thread) the shard is a hash, shared by connections from every pool thread.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.Shard.live  every connection open reads all 64 shards' live counters (liveConnections, when maxIdleConnections is set: default 1000), which every open and close writes.
+Sources/HTTP3/H3AbuseLimits.swift|H3ConnectionTracker.lastSweep  one per tracker: every connection open try-locks it while more than maxIdleConnections are live.
+
+# --- Components
+Sources/ConfigFile/ReloadableHandler.swift|ReloadableHandler.state  one per server: every HTTP/2 and HTTP/3 connection start calls extendedConnectProtocols(in: handler), which reads `current` under this lock. Read the connection shard's generation instead, or cache the flag per generation.
+Sources/Auth/FailureLimiter.swift|FailureLimiter.buckets  one Mutex over the whole table, shared by every connection: retryAfter takes it on every request to a protected path that carries Authorization, recordFailure on each failure.
+Sources/Compression/ContentCodec.swift|EncoderPool.idle  one pool per coding per middleware: off a worker thread (all macOS Network.framework TLS h1/h2, HTTP/3, transport: nw) every compressed response takes it twice.
+Sources/Proxy/UpstreamBalancer.swift|UpstreamBalancer.sharedNext  one per mount: wrappingAdd per proxied request off a worker thread (macOS NW transports) when the mount has more than one upstream.
+Sources/Proxy/UpstreamHTTP1Client.swift|UpstreamHTTP1Client.opened  one per config generation: add(1) per upstream connect, which is per proxied request when the upstream does not keep connections alive. Statistics only: count per pool row or per loop.
+Sources/Proxy/UpstreamPool.swift|UpstreamPools.Row.state  the shared row (rows[WorkerThread.capacity]) is taken at checkout and checkin of every proxied request when the mount sets maxConnections (all platforms), or off a worker thread (macOS NW transports).

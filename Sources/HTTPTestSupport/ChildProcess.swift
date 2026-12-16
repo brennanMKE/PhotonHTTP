@@ -176,8 +176,14 @@ public final class ChildProcess: Sendable {
         }
         if let value = shared.state.withLock({ found($0) }) { return value }
         if let status = exitStatus {
-            _ = try? await wait(until: ContinuousClock.now + .seconds(1), { $0.outputClosed })
-            throw Failure.exitedEarly(status: status, stderr: stderr)
+            // The exit can be reported before the last output is read: the termination handler
+            // and the pipe's readability handler run on different Foundation threads. A child
+            // that prints its last line and exits at once (`s_client` printing `closed`) would
+            // otherwise fail here although it printed the line. Read the rest, then look again.
+            _ = try? await wait(until: ContinuousClock.now + .seconds(2), { $0.outputClosed })
+            if let value = shared.state.withLock({ found($0) }) { return value }
+            let output = stdout.suffix(300)
+            throw Failure.exitedEarly(status: status, stderr: stderr.isEmpty ? String(output) : stderr)
         }
         await killAndReap()
         throw Failure.timedOut("no matching output line after \(timeout); stderr: \(stderr)")

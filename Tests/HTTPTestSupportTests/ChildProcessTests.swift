@@ -59,6 +59,19 @@ struct ChildProcessTests {
         }
     }
 
+    /// #0195: a child that prints its last line and exits at once (`openssl s_client` printing
+    /// `closed`) can have its exit reported before that line is read. `waitForLine` returns the
+    /// line rather than failing with "child exited early with 0".
+    @Test func waitForLineFindsTheLastLineOfAChildThatExits() async throws {
+        for _ in 0..<200 {
+            let child = try ChildProcess(executable: Self.shell, arguments: ["-c", "echo closed"],
+                                         mergeStandardError: true)
+            defer { child.kill() }
+            let line = try await child.waitForLine(timeout: .seconds(20)) { $0 == "closed" ? $0 : nil }
+            #expect(line == "closed")
+        }
+    }
+
     @Test func waitForLineFindsALineFromALiveChild() async throws {
         let child = try ChildProcess(executable: Self.shell, arguments: ["-c", "echo listening 7; exec sleep 60"])
         defer { child.kill() }

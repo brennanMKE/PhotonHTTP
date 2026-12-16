@@ -42,7 +42,7 @@ When state truly must be shared, the options from fastest to slowest:
 
 Locks and atomics are cheaper than actor hops, but they still coordinate on every request. The win is to stop coordinating per request at all.
 
-A contended `Mutex` can be far worse than its fast path suggests. On Linux arm64, Swift's `Mutex` spins in `wfe` before it sleeps, and without an armed monitor each `wfe` waits for the 100 µs timer event; the time is on-CPU but invisible to cycle-sampling profiles. One shared cache lock taken per request on four cores was a third of the server's CPU on the Raspberry Pi (#0173). Profile with `perf record -e cpu-clock` there, not cycles. For per-core state, ``WorkerThread`` gives each worker thread an index to shard by; for state every core must touch once per connection, use `SharedMutex` (a glibc adaptive mutex on Linux) rather than `Mutex`.
+A contended `Mutex` can be far worse than its fast path suggests. On Linux arm64, Swift's `Mutex` spins in `wfe` before it sleeps, and without an armed monitor each `wfe` waits for the 100 µs timer event; the time is on-CPU but invisible to cycle-sampling profiles. One shared cache lock taken per request on four cores was a third of the server's CPU on the Raspberry Pi (#0173). Profile with `perf record -e cpu-clock` there, not cycles. For per-core state, ``WorkerThread`` gives each worker thread an index to shard by (``PerShard``, ``ShardIndex``). There is no lock to pick for state every core touches once per connection: remove that state (#0190, M20). `SharedMutex`, an adaptive mutex tried in #0173, made the lock cheaper but kept the sharing, and is not part of the plan.
 
 ## 2. Coordinate per batch, not per item
 
@@ -125,11 +125,24 @@ Speed sometimes needs `UnsafePointer`, `mmap` or `memcmp`, and those rely on inv
 
 Measure before and after each change: `swift run -c release sws-bench` for nanoseconds and allocations per operation, `scripts/bench-servers.sh` for end-to-end throughput and latency against other servers. Record the machine and load average with every result, and keep the numbers in `docs/benchmarks/`.
 
+## The contention gate
+
+Throughput at one concurrency level hides contention: a shared lock costs little at c=16 and a third of the CPU at c=64 (#0173). Every milestone that touches the request path, and every change that adds a lock the allowlist does not already cover, runs the contention cases:
+
+```bash
+CONTENTION=1 PROTO=h1  SERVERS=photon scripts/bench-servers.sh 10 3 > h1.tsv
+CONTENTION=1 PROTO=h2c SERVERS=photon scripts/bench-servers.sh 10 3 > h2c.tsv
+CONTENTION=1 PROTO=h3  SERVERS=photon IDENTITY=... scripts/bench-servers.sh 10 3 > h3.tsv
+```
+
+Each runs a small file at c=16 and c=64, keep-alive (`p1` for h2c and h3) and `Connection: close` (a new connection per request), and records `cpu_us_req` (the server's user + system CPU during the run divided by the requests it answered) and `load1` per row, with the load average before and after in the header. The gate: CPU per request at c=64 is within noise of c=16 for every protocol and mode, and a profile of the c=64 close case (`perf record -e cpu-clock` on Linux, `/usr/bin/sample` on macOS) shows no lock or atomic frames on top. Record the TSVs in `docs/benchmarks/` with the machine and load average. The source-level half of the gate is `scripts/check-shared-locks.sh --strict` (also in `scripts/milestone-check.sh`).
+
 ## Let the tools enforce it
 
 - Swift 6 strict concurrency (already on) flags isolation crossings, which is where hidden hops come from.
 - `-Xfrontend -warn-long-function-bodies=100` and `-warn-long-expression-type-checking=100` surface compile-time hot spots.
 - `-save-optimization-record=yaml` shows what the optimizer couldn't do in a hot function: failed inlining, leftover retain and release, unspecialized generics.
+- `scripts/check-shared-locks.sh` (run by `swift test`) fails on a lock or atomic declaration that `scripts/shared-locks-allowlist.txt` does not list with its owner.
 - Review against the checklist below.
 
 ## Review checklist
@@ -137,7 +150,8 @@ Measure before and after each change: `swift run -c release sws-bench` for nanos
 For any change that touches the request path:
 
 - [ ] What does this cost per request, frame, packet or stream? Was it measured?
-- [ ] Does any shared actor, lock, queue, atomic or thread now sit on the path of every request?
+- [ ] Does any shared actor, lock, queue, atomic or thread now sit on the path of every request, or of every connection (the same thing under `Connection: close`)? Does `scripts/check-shared-locks.sh` pass without a new allowlist entry?
+- [ ] Profiled under contention (c=64): `CONTENTION=1 scripts/bench-servers.sh` for h1, h2c and h3, keep-alive and `Connection: close`; CPU per request does not grow from c=16 to c=64, and the profile shows no lock frames on top.
 - [ ] Does it allocate per request (strings, arrays, closures, `Data`, existentials)?
 - [ ] Is there an `await`, `Task`, or thread hop per item rather than per I/O?
 - [ ] Is coordination (credit, acks, flushes, writes) batched?

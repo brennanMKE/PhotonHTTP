@@ -19,6 +19,11 @@
 #   VAPOR5H3 Vapor 5 built with the UnstableHTTP3 trait (Benchmarks/vapor5-h3), for h3
 #   PHOTON_HTTP3  Photon's "http3" value for h3 (default true), e.g. '{"engine": "ngtcp2"}' on
 #            macOS (a build with the NGTCP2 trait) or '{"engineThreads": 4}' on Linux (#0186)
+#   CONTENTION=1  the milestone contention gate (docs/PERFORMANCE.md, #0195): CASES become
+#            keep-alive and Connection: close at c=16 and c=64 (small file). For h2c and h3
+#            keep-alive is p1 (one stream per connection) and close opens a connection per
+#            request. Read the cpu_us_req column: server CPU per request must not grow from
+#            c=16 to c=64; if it does, something is contended (profile it, docs/PRIORITY.md).
 #   NGINX_SENDFILE  on (default) or off. Over HTTP/2 on Linux, nginx with sendfile on stalls
 #            about 40 ms (a delayed ACK) on every small response, so h2c is run both ways.
 #
@@ -31,6 +36,10 @@
 # Apache have their per-connection keep-alive request limits lifted (otherwise they close every
 # 1000 / 100 requests and the client reconnects); nothing else is tuned. Each case runs
 # `repeats` times with servers interleaved; the median run by req/s is reported.
+#
+# cpu_us_req is the server's CPU time (user + system, its worker processes included) during the
+# run divided by the requests it answered, in microseconds; load1 is the 1-minute load average
+# when the run ended. Both come from the median run.
 set -o pipefail
 DUR="${1:-10}"
 REPS="${2:-3}"
@@ -44,6 +53,12 @@ case $PROTO in
       DEF_CASES="small:p1:16 small:p1:64 page:p1:16 large:p1:16 small:p8:16" ;;
   *) echo "PROTO must be h1, h2c or h3" >&2; exit 2 ;;
 esac
+if [ -n "$CONTENTION" ]; then
+  case $PROTO in
+    h1) DEF_CASES="small:keepalive:16 small:keepalive:64 small:close:16 small:close:64" ;;
+    *) DEF_CASES="small:p1:16 small:p1:64 small:close:16 small:close:64" ;;
+  esac
+fi
 SERVERS="${SERVERS:-$DEF_SERVERS}"
 CASES="${CASES:-$DEF_CASES}"
 OHA="${OHA:-oha}"
@@ -253,18 +268,40 @@ drain() {
   sleep 2
 }
 
-# one run: server case conns mode -> "rps p50 p99 p999 ok errs" (ms)
+# CPU seconds (user + system) used so far by a server and its child processes (nginx and
+# Apache workers). Linux reads /proc (ps rounds to whole seconds there); macOS parses ps's
+# [[DD-]HH:]MM:SS.ss.
+cpu_seconds() {
+  local pids="$1 $(pgrep -P "$1" | tr '\n' ' ')" p
+  if [ "$OS" = Darwin ]; then
+    for p in $pids; do ps -o time= -p "$p" 2>/dev/null; done | awk '
+      { t = $1; d = 0; if (index(t, "-")) { split(t, a, "-"); d = a[1]; t = a[2] }
+        n = split(t, f, ":"); v = 0; for (i = 1; i <= n; i++) v = v * 60 + f[i]; sum += v + d * 86400 }
+      END { printf "%.3f", sum }'
+  else
+    local hz; hz=$(getconf CLK_TCK)
+    for p in $pids; do cat "/proc/$p/stat" 2>/dev/null; done | awk -v hz="$hz" '
+      { sub(/^.*\) /, ""); sum += $12 + $13 } END { printf "%.3f", sum / hz }'
+  fi
+}
+load1() { uptime | sed 's/.*load averages*: //; s/,/ /g' | awk '{print $1}'; }
+
+# one run: server case conns mode -> "rps p50 p99 p999 ok errs cpu_us_req load1" (ms)
 one() {
-  local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1
+  local s=$1 cs=$2 c=$3 mode=$4 extra=() path pv=P_$1 pidv=PID_$1 cpu0 cpu1
   case $cs in small) path=/hello.txt ;; page) path=/index.html ;; large) path=/large.bin ;; esac
-  [ "$mode" = close ] && extra+=(--disable-keepalive)
+  # close: a new connection per request (h2c and h3 too: one request per connection).
+  [ "$mode" = close ] && extra+=("${OHA_PROTO[@]}" --disable-keepalive)
   case $mode in p*) extra+=("${OHA_PROTO[@]}" -p "${mode#p}") ;; esac
+  cpu0=$(cpu_seconds "${!pidv}")
   "$OHA" --no-tui --output-format json -z "${DUR}s" -c "$c" "${extra[@]}" "$SCHEME://127.0.0.1:${!pv}$path" > "$WORK/r.json" 2>/dev/null
-  python3 - "$WORK/r.json" <<'PY'
+  cpu1=$(cpu_seconds "${!pidv}")
+  python3 - "$WORK/r.json" "$cpu0" "$cpu1" "$(load1)" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1])); s = d["summary"]; p = d["latencyPercentiles"]
 ok = d.get("statusCodeDistribution", {}).get("200", 0); errs = sum(d.get("errorDistribution", {}).values())
-print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs}")
+cpu = (float(sys.argv[3]) - float(sys.argv[2])) * 1e6 / ok if ok else 0
+print(f"{s['requestsPerSec']:.0f} {p['p50']*1000:.3f} {p['p99']*1000:.3f} {p.get('p99.9',0)*1000:.3f} {ok} {errs} {cpu:.1f} {sys.argv[4]}")
 PY
   if [ "$mode" = close ]; then drain; else sleep 1; fi
 }
@@ -281,7 +318,7 @@ echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$AP
 echo "# load_before	$(uptime | sed 's/.*load averages*: //')"
 echo "# run	${DUR}s x ${REPS}"
 echo "# proto	$PROTO"
-echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs"
+echo "server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1"
 for cdef in $CASES; do
   IFS=: read -r cs mode c <<< "$cdef"
   for s in $SERVERS; do eval "RUNS_$s=''"; done
@@ -295,8 +332,8 @@ for cdef in $CASES; do
     pidv=PID_$s; rv=RUNS_$s; runs="${!rv}"
     med=$(printf "%s" "$runs" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
     spread=$(printf "%s" "$runs" | awk 'NR==1{mn=$1;mx=$1} {if($1<mn)mn=$1; if($1>mx)mx=$1} END{printf "%.0f", (mx>0 ? (mx-mn)*100/mx : 0)}')
-    read -r rps p50 p99 p999 ok errs <<< "$med"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")"
+    read -r rps p50 p99 p999 ok errs cpu load <<< "$med"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$cs" "$mode" "$c" "$rps" "$p50" "$p99" "$p999" "$spread" "$errs" "$(rss_mb "${!pidv}")" "$(procs "${!pidv}")" "$cpu" "$load"
   done
 done
 echo "# load_after	$(uptime | sed 's/.*load averages*: //')"
