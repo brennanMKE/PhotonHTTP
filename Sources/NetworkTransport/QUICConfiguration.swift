@@ -90,13 +90,16 @@ public struct QUICConfiguration: Sendable, Hashable {
     public var packShortConnections: Bool
     /// ngtcp2 on macOS with ``packEngines`` (#0223): how many engines a burst of new client
     /// paths (a client opening many long-lived connections at once) fills before it spreads to
-    /// more, each taking up to 64 divided by this many of it (at least 16). Default 4: 64
-    /// keep-alive connections opened at once run on 4 engines. Fewer engines cost less CPU per
-    /// request at a lower request rate: on an M4 Pro (`sws-bench h3load` keep-alive, c=64) 4
-    /// engines served 130–134k req/s at 29–36 µs of server CPU per request, 2 engines
-    /// 108k at 18.5 µs, 1 engine 61k at 16.3 µs (nginx, one worker: 42k at 23 µs). 1...255.
-    /// Linux ignores it.
+    /// more, each taking up to 64 divided by this many of it, rounded up (at least 16).
+    /// Default 3 (#0224, 4 before): 64 keep-alive connections opened at once run on 3
+    /// engines, none of them shard 0 when there are more engines. Fewer engines cost less CPU
+    /// per request: the engines and the clients' threads then fit on the performance cores.
+    /// On an M4 Pro (12 cores, `sws-bench h3load` keep-alive, c=64) 3 engines served about
+    /// 140k req/s at 21 µs of server CPU per request, 4 engines 140k at 26 µs, 2 engines 117k
+    /// at 17 µs (nginx, one worker: 43k at 23 µs). 1...255. Linux ignores it.
     public var burstEngines: Int
+    /// The default ``burstEngines``.
+    public static let defaultBurstEngines = 3
 
     public init(
         alpn: [String] = ["h3"],
@@ -115,7 +118,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         packEngines: Bool = true,
         reusePathSockets: Bool = true,
         packShortConnections: Bool = false,
-        burstEngines: Int = 4
+        burstEngines: Int = QUICConfiguration.defaultBurstEngines
     ) {
         precondition((1...255).contains(burstEngines), "burstEngines must be 1...255")
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")

@@ -146,6 +146,11 @@ public protocol PeerAbortNotifying: PeerAbortObserving {
     /// Removes the handler. Returns true if it was called. Once this returns, the handler is
     /// not running and never runs.
     func clearPeerAbortHandler() -> Bool
+
+    /// True when the peer reset the stream or sent STOP_SENDING; false when nothing was
+    /// aborted or only the stream or its connection failed (#0224). HTTP/3 then knows whether
+    /// a handler cancelled by its abort handler was abandoned by the peer or by the connection.
+    var isAbortedByPeer: Bool { get }
 }
 
 /// A stream that can tell, without waiting, that every byte the peer will send has arrived

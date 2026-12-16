@@ -341,7 +341,7 @@ struct Parser {
 
     /// `"http3": {"enabled": true, "port": 8443, "altSvcMaxAge": 86400, "qpackMaxTableCapacity": 0,
     /// "qpackBlockedStreams": 0, "engineThreads": 0, "engine": "network", "immediateAcks": true,
-    /// "packEngines": true, "reusePathSockets": true, "packShortConnections": false, "burstEngines": 4}`;
+    /// "packEngines": true, "reusePathSockets": true, "packShortConnections": false, "burstEngines": 3}`;
     /// `true` alone is HTTP/3 on the TLS port; `false`, `null` or `"enabled": false` turns it off.
     mutating func http3(_ value: Any, _ key: String) throws(ConfigFileError) -> ServerSettings.HTTP3Settings? {
         if value is NSNull { return nil }

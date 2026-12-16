@@ -306,10 +306,10 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packShortConnections\": \"yes\"}}") }
     }
 
-    /// #0223: `burstEngines` is 4 unless set, 1...255.
+    /// #0223: `burstEngines` is 3 unless set (#0224; 4 before), 1...255.
     @Test func http3BurstEnginesKey() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
-        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).burstEngines == 4)
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).burstEngines == 3)
         let file = try parse("{\(tls), \"http3\": {\"burstEngines\": 2}}")
         #expect(file.warnings.isEmpty)
         #expect(file.settings.http3?.burstEngines == 2)

@@ -9,6 +9,12 @@ let modernSwiftSettings: [SwiftSetting] = [
     .enableUpcomingFeature("ExistentialAny"),
 ]
 
+/// The HTTP/3 request path (#0224): a nonisolated async function runs on its caller's
+/// executor instead of hopping to the global one (no executor switch per await).
+let requestPathSwiftSettings: [SwiftSetting] = modernSwiftSettings + [
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+]
+
 /// A library target with a matching product and a `<Name>Tests` test target.
 struct Library {
     let name: String
@@ -31,17 +37,19 @@ struct Library {
 
 var libraries: [Library] = [
     // Mainline
-    Library("HTTPCore"),
+    Library("HTTPCore", swiftSettings: requestPathSwiftSettings),
     Library("HTTP1", dependencies: ["HTTPCore"], testDependencies: ["HTTPTestSupport"]),
     Library("HTTPServer", dependencies: ["HTTPCore", "HTTP1"]),
-    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL", "CNGTCP2"], testDependencies: ["HTTPTestSupport"]),
+    Library("NetworkTransport", dependencies: ["HTTPCore", "CLinuxSystem", "COpenSSL", "CNGTCP2"], testDependencies: ["HTTPTestSupport"],
+            swiftSettings: requestPathSwiftSettings),
     // Header compression shared by HPACK and QPACK
     Library("HeaderCompression"),
     Library("HPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
     Library("QPACK", dependencies: ["HeaderCompression", "HTTPCore"]),
     // Optional protocols
     Library("HTTP2", dependencies: ["HPACK", "HTTPCore"], testDependencies: ["HTTPTestSupport", "HTTPServer", "HTTP1", "NetworkTransport", "WebSockets", "Proxy"]),
-    Library("HTTP3", dependencies: ["QPACK", "HTTPCore"], testDependencies: ["HTTPTestSupport", "NetworkTransport", "WebSockets", "Proxy", "HTTPServer", "HTTP1"]),
+    Library("HTTP3", dependencies: ["QPACK", "HTTPCore"], testDependencies: ["HTTPTestSupport", "NetworkTransport", "WebSockets", "Proxy", "HTTPServer", "HTTP1"],
+            swiftSettings: requestPathSwiftSettings),
     Library("WebSockets", dependencies: ["HTTPCore", "Compression", "HTTPClient"], testDependencies: ["HTTPTestSupport", "HTTP1", "HTTPServer", "NetworkTransport", "HTTPClient"]),
     // Optional components
     Library("StaticFiles", dependencies: ["HTTPCore", "Compression"], testDependencies: ["HTTP1"]),
@@ -99,7 +107,7 @@ for library in libraries {
     targets.append(.testTarget(
         name: "\(library.name)Tests",
         dependencies: dependencies([library.name] + library.testDependencies),
-        swiftSettings: library.swiftSettings))
+        swiftSettings: modernSwiftSettings))
 }
 
 targets += [

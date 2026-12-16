@@ -197,7 +197,31 @@ extension NGTCP2QUICEngine {
         guard shard != 0, configuration.packEngines, shards.count > 1, !hasRoomForPath(now: Libc.uptimeNanoseconds()) else { return }
         let target = shards[0]
         guard Int(shard) < target.forwarded.producers else { return }
-        _ = target.forwarded.ring(for: Int(shard)).push(ForwardedDatagram(busyFrom: shard))
+        _ = target.forwarded.ring(for: Int(shard)).push(ForwardedDatagram(busyFrom: shard, hold: QUICPathRouter.busyHold))
+    }
+
+    /// Once per load window (#0224): if it is busy,
+    /// shard 0 holds it, woken to take the report before it routes the next new path. Shard 0
+    /// routes new paths to itself last (``QUICPathRouter``), so the engine taking them is
+    /// another one, and a report only at its accepts came too late: the first look after an
+    /// idle spell measures a window mostly idle, and shard 0 read the report only after
+    /// routing the next path. One clock read per pass; a report (and a wake-up if shard 0
+    /// sleeps) at most once per window, only while busy.
+    func reportLoadWhileServing() {
+        guard shard != 0, router == nil, configuration.packEngines, shards.count > 1 else { return }
+        let now = Libc.uptimeNanoseconds()
+        guard now >= nextLoadReport else { return }
+        // Held until twice the time since the last look, so a busy engine whose passes are
+        // long (a handler's CPU-bound work) stays held until its next report.
+        let sinceLast = now &- lastLoadReport
+        lastLoadReport = now
+        nextLoadReport = now &+ LoopLoad.window
+        guard !hasRoomForPath(now: now) else { return }
+        let hold = min(max(QUICPathRouter.busyHold, 2 * sinceLast), QUICPathRouter.longestBusyHold)
+        let target = shards[0]
+        guard Int(shard) < target.forwarded.producers,
+              target.forwarded.ring(for: Int(shard)).push(ForwardedDatagram(busyFrom: shard, hold: hold)) == nil else { return }
+        if target.runQueue.wakeNeeded() { target.wake() }
     }
 
     /// Whether a long-header packet is an Initial or 0-RTT packet (its destination ID is the
@@ -429,16 +453,19 @@ struct QUICPathRouter {
     /// How long an engine that reported busy takes no new paths: two of its busy-share windows
     /// (``LoopLoad/window``). Still busy after, it reports again on the next path it gets.
     static let busyHold: UInt64 = 2_000_000
+    /// The longest an engine's own report holds it (#0224): twice the time between its looks
+    /// at its load, so at most this long.
+    static let longestBusyHold: UInt64 = 100_000_000
     /// How long a choice is remembered after the path's last datagram reached shard 0: longer
     /// than a client retransmits its first Initial.
     static let lifetime: UInt64 = 10_000_000_000
     static let minimumPrune = 1024
 
-    init(engineCount: Int, burstEngines: Int = 4) {
+    init(engineCount: Int, burstEngines: Int = QUICConfiguration.defaultBurstEngines) {
         precondition(engineCount > 0 && burstEngines > 0)
         self.engineCount = engineCount
         self.burstEngines = burstEngines
-        burstPerEngine = max(16, 64 / burstEngines)
+        burstPerEngine = max(16, (64 + burstEngines - 1) / burstEngines)
         heldUntil = Array(repeating: 0, count: engineCount)
         inWindow = Array(repeating: 0, count: engineCount)
         heldAtBurst = heldUntil
@@ -494,21 +521,32 @@ struct QUICPathRouter {
         return engine
     }
 
-    /// `engine` is busy: it takes no new paths for ``busyHold``.
-    mutating func engineIsBusy(_ engine: Int, now: UInt64) {
+    /// `engine` is busy: it takes no new paths for `hold` (``busyHold`` unless it said).
+    mutating func engineIsBusy(_ engine: Int, now: UInt64, for hold: UInt64 = Self.busyHold) {
         guard engine < engineCount else { return }
-        heldUntil[engine] = max(heldUntil[engine], now &+ Self.busyHold)
+        heldUntil[engine] = max(heldUntil[engine], now &+ hold)
     }
 
     /// The engine a new path would get at `now` (tests).
     func nextEngine(now: UInt64) -> Int { choose(now: now, room: Self.burstLimit, held: heldUntil) }
 
-    /// The lowest engine not held with fewer than `room` paths in this window; else the lowest
-    /// not held; when every engine is held, the one free soonest.
+    /// The engine at `position` in the order engines take new paths: the lowest first, except
+    /// that shard 0 comes last when the other engines can take a burst by themselves (#0224).
+    /// Shard 0 routes every new path; a few connections on it (the first ones of a burst,
+    /// before the burst shows) left it lightly loaded, and a lightly loaded thread is the one
+    /// macOS moves to an efficiency core: about 3× the CPU per request there.
+    @inline(__always)
+    private func order(_ position: Int) -> Int {
+        engineCount > burstEngines ? (position + 1) % engineCount : position
+    }
+
+    /// The first engine (in ``order(_:)``) not held with fewer than `room` paths in this
+    /// window; else the first not held; when every engine is held, the one free soonest.
     private func choose(now: UInt64, room: Int, held heldUntil: [UInt64]) -> Int {
         var open = -1
         var soonest = 0
-        for engine in 0..<engineCount {
+        for position in 0..<engineCount {
+            let engine = order(position)
             if heldUntil[engine] <= now {
                 if inWindow[engine] < room { return engine }
                 if open < 0 { open = engine }

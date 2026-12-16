@@ -118,6 +118,10 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
         }
     }
 
+    public var isAbortedByPeer: Bool {
+        state.withLock { $0.peerResetCode != nil || $0.peerStopSendingCode != nil }
+    }
+
     /// The peer aborted or the stream failed: runs the handler once (engine thread; outside
     /// `state`'s lock).
     private func notifyAbort() {
@@ -193,7 +197,7 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
     // MARK: Send
 
     public func send(_ bytes: ByteBuffer, endOfStream: Bool) async throws {
-        let target: UInt64 = try state.withLock { state throws(TransportError) -> UInt64 in
+        let (target, unwritten, blocked) = try state.withLock { state throws(TransportError) -> (UInt64, UInt64, Bool) in
             if let failure = state.failure { throw failure }
             if state.peerStopSendingCode != nil || state.resetSent { throw .connectionReset }
             if state.finQueued { throw .outputShutdown }
@@ -203,7 +207,14 @@ public final class NGTCP2QUICStreamTransport: ByteStreamTransport, StreamIdentif
                 state.queuedEnd = chunk.end
             }
             if endOfStream { state.finQueued = true }
-            return state.queuedEnd
+            return (state.queuedEnd, state.queuedEnd - state.written, state.blocked)
+        }
+        // #0224: the stream's last bytes, which the peer's flow control and the congestion
+        // window let ngtcp2 take at once: the end of the engine's pass writes them, and the
+        // sender has nothing more to wait for (no suspension, no job to resume it).
+        if endOfStream && !blocked && connection.engine.isEngineThread && connection.takesAtOnce(unwritten, on: id) {
+            connection.markNeedsFlush()
+            return
         }
         connection.requestFlush()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in

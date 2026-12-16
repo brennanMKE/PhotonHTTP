@@ -289,9 +289,12 @@ final class H3StreamDeadlines: Sendable {
     func run() async {
         await withDiscardingTaskGroup { group in
             var fired: [Int] = []
+            // Deadlines were armed since the last look (or the checker was just woken).
+            var armed = false
             while true {
                 let now = ContinuousClock.now
                 let earliest = state.withLock { state in
+                    if state.wake { armed = true }
                     state.wake = false
                     return Self.check(&state, now: now, fired: &fired)
                 }
@@ -304,9 +307,18 @@ final class H3StreamDeadlines: Sendable {
                     if let earliest {
                         record?.deadlineSleepStarted()
                         try await LoopTimer.sleep(for: Swift.min(now.duration(to: earliest), tick))
+                    } else if armed {
+                        // #0224: requests come and go faster than a park and a wake-up (a
+                        // complete request is often served before this task runs): wait a tick,
+                        // as with a deadline armed, and park only after a tick without any.
+                        record?.deadlineSleepStarted()
+                        try await LoopTimer.sleep(for: tick)
                     } else {
                         try await park()
+                        armed = true
+                        continue
                     }
+                    armed = false
                 } catch {
                     return
                 }
