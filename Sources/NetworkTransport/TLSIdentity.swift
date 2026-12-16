@@ -21,6 +21,16 @@ public struct TLSIdentity: @unchecked Sendable {
     /// The PKCS#12 bytes and password this identity was imported from, for the ngtcp2 QUIC
     /// listener, which loads them into OpenSSL (#0186). Nil for identities built in memory.
     var pkcs12Source: PKCS12Source?
+    /// The key the ngtcp2 QUIC engines encrypt TLS session tickets with (#0223): random, made
+    /// once per identity (at startup, and by each reload or renewal that loads a new one), and
+    /// copied into every engine's TLS context, so a ticket resumes on any engine.
+    let sessionTicketKey: [UInt8] = TLSIdentity.newSessionTicketKey()
+
+    /// 80 random bytes (key name, HMAC key, AES key) from the system's secure generator.
+    static func newSessionTicketKey() -> [UInt8] {
+        var generator = SystemRandomNumberGenerator()
+        return (0..<80).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
+    }
 
     struct PKCS12Source: Sendable {
         let bytes: [UInt8]

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/pkcs12.h>
@@ -246,7 +247,8 @@ static int photon_quic_alpn_select(SSL *ssl, const unsigned char **out, unsigned
     return SSL_TLSEXT_ERR_OK;
 }
 
-SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length) {
+SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length,
+                                 const uint8_t *ticket_key, size_t ticket_key_length) {
     X509 *certificate = SSL_CTX_get0_certificate(identity);
     EVP_PKEY *key = SSL_CTX_get0_privatekey(identity);
     if (certificate == NULL || key == NULL) return NULL;
@@ -262,6 +264,13 @@ SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, u
         if (SSL_CTX_add1_chain_cert(ctx, sk_X509_value(chain, i)) != 1) goto fail;
     }
     if (SSL_CTX_check_private_key(ctx) != 1) goto fail;
+    // #0223: stateless TLS 1.3 tickets under the identity's key instead of this context's own
+    // random one, so a client resumes on whichever engine its next connection lands. The key
+    // is copied into the context; nothing is shared with the other engines' contexts.
+    if (ticket_key != NULL) {
+        if (ticket_key_length != PHOTON_QUIC_TICKET_KEY_LENGTH) goto fail;
+        if (SSL_CTX_set_tlsext_ticket_keys(ctx, (void *)ticket_key, (long)ticket_key_length) != 1) goto fail;
+    }
     photon_quic_alpn *list = calloc(1, sizeof *list);
     if (list == NULL) goto fail;
     list->wire = malloc(alpn_length > 0 ? alpn_length : 1);
@@ -317,6 +326,80 @@ void photon_quic_ssl_ctx_free(SSL_CTX *ctx) {
         free(list->wire);
         free(list);
     }
+}
+
+// MARK: Session ticket self-test (#0223)
+
+/// One TLS 1.3 handshake between `client` and `server` over a memory BIO pair, offering
+/// `offer` (or no session). Reads the server's tickets; `*received` gets the client's session
+/// (a reference) when not NULL, `*reused` whether the handshake resumed. 0 on success.
+static int photon_tls_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION *offer, SSL_SESSION **received, int *reused) {
+    static const unsigned char alpn[] = {2, 'h', '3'};
+    int rv = -1;
+    SSL *c = SSL_new(client), *s = SSL_new(server);
+    BIO *cb = NULL, *sb = NULL;
+    if (c == NULL || s == NULL || BIO_new_bio_pair(&cb, 0, &sb, 0) != 1) goto done;
+    SSL_set_bio(c, cb, cb);
+    SSL_set_bio(s, sb, sb);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    if (SSL_set_alpn_protos(c, alpn, sizeof alpn) != 0 || SSL_set_tlsext_host_name(c, "localhost") != 1) goto done;
+    if (offer != NULL && SSL_set_session(c, offer) != 1) goto done;
+    int client_done = 0, server_done = 0;
+    for (int i = 0; i < 64 && !(client_done && server_done); i++) {
+        if (!client_done) {
+            int r = SSL_do_handshake(c);
+            if (r == 1) client_done = 1;
+            else if (SSL_get_error(c, r) != SSL_ERROR_WANT_READ && SSL_get_error(c, r) != SSL_ERROR_WANT_WRITE) goto done;
+        }
+        if (!server_done) {
+            int r = SSL_do_handshake(s);
+            if (r == 1) server_done = 1;
+            else if (SSL_get_error(s, r) != SSL_ERROR_WANT_READ && SSL_get_error(s, r) != SSL_ERROR_WANT_WRITE) goto done;
+        }
+    }
+    if (!client_done || !server_done) goto done;
+    unsigned char byte;
+    (void)SSL_read(c, &byte, 1);   // processes the NewSessionTicket messages; no data follows
+    *reused = SSL_session_reused(c) ? 1 : 0;
+    if (received != NULL) *received = SSL_get1_session(c);
+    rv = 0;
+done:
+    ERR_clear_error();
+    if (c != NULL) { SSL_set_shutdown(c, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN); SSL_free(c); }
+    if (s != NULL) { SSL_set_shutdown(s, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN); SSL_free(s); }
+    return rv;
+}
+
+int photon_quic_ticket_selftest(const uint8_t *pkcs12, size_t length, const char *password) {
+    static const unsigned char alpn[] = {2, 'h', '3'};
+    uint8_t key[PHOTON_QUIC_TICKET_KEY_LENGTH], other[PHOTON_QUIC_TICKET_KEY_LENGTH];
+    if (RAND_bytes(key, sizeof key) != 1 || RAND_bytes(other, sizeof other) != 1) return -1;
+    SSL_CTX *identity = photon_quic_identity_from_pkcs12(pkcs12, length, password);
+    if (identity == NULL) return -1;
+    SSL_CTX *first = photon_quic_ssl_ctx_new(identity, alpn, sizeof alpn, key, sizeof key);
+    SSL_CTX *second = photon_quic_ssl_ctx_new(identity, alpn, sizeof alpn, key, sizeof key);
+    SSL_CTX *rotated = photon_quic_ssl_ctx_new(identity, alpn, sizeof alpn, other, sizeof other);
+    SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+    int result = -1;
+    SSL_SESSION *session = NULL;
+    if (first == NULL || second == NULL || rotated == NULL || client == NULL) goto done;
+    SSL_CTX_set_min_proto_version(client, TLS1_3_VERSION);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    result = 0;
+    int reused = 0;
+    if (photon_tls_pair(client, first, NULL, &session, &reused) != 0 || session == NULL || reused
+        || !SSL_SESSION_has_ticket(session)) result |= 1;
+    if (session == NULL || photon_tls_pair(client, second, session, NULL, &reused) != 0 || !reused) result |= 2;
+    if (session == NULL || photon_tls_pair(client, rotated, session, NULL, &reused) != 0 || reused) result |= 4;
+done:
+    SSL_SESSION_free(session);
+    SSL_CTX_free(client);
+    photon_quic_ssl_ctx_free(first);
+    photon_quic_ssl_ctx_free(second);
+    photon_quic_ssl_ctx_free(rotated);
+    photon_quic_identity_free(identity);
+    return result;
 }
 
 // MARK: Connections
@@ -437,6 +520,43 @@ SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups) {
     return ctx;
 }
 
+/// The client context's newest session (#0223), confined to the thread that uses the context.
+typedef struct {
+    SSL_SESSION *latest;
+} photon_quic_session_store;
+
+static int photon_quic_new_session(SSL *ssl, SSL_SESSION *session) {
+    photon_quic_session_store *store = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+    if (store == NULL || !SSL_SESSION_is_resumable(session)) return 0;
+    SSL_SESSION_free(store->latest);
+    store->latest = session;
+    return 1;   // the store owns the reference
+}
+
+int photon_quic_client_enable_resumption(SSL_CTX *ctx) {
+    if (SSL_CTX_get_app_data(ctx) != NULL) return 0;
+    photon_quic_session_store *store = calloc(1, sizeof *store);
+    if (store == NULL) return -1;
+    SSL_CTX_set_app_data(ctx, store);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+    SSL_CTX_sess_set_new_cb(ctx, photon_quic_new_session);
+    return 0;
+}
+
+void photon_quic_client_ssl_ctx_free(SSL_CTX *ctx) {
+    if (ctx == NULL) return;
+    photon_quic_session_store *store = SSL_CTX_get_app_data(ctx);
+    SSL_CTX_free(ctx);
+    if (store != NULL) {
+        SSL_SESSION_free(store->latest);
+        free(store);
+    }
+}
+
+int photon_quic_conn_resumed(photon_quic_conn *conn) {
+    return conn->ssl != NULL && SSL_session_reused(conn->ssl) ? 1 : 0;
+}
+
 photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, const ngtcp2_callbacks *app,
                                          const photon_quic_client_params *params, const char *server_name,
                                          const unsigned char *alpn, unsigned int alpn_length,
@@ -497,6 +617,8 @@ photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, 
     SSL_set_connect_state(c->ssl);
     if (alpn_length > 0 && SSL_set_alpn_protos(c->ssl, alpn, alpn_length) != 0) goto fail;
     if (server_name != NULL && SSL_set_tlsext_host_name(c->ssl, server_name) != 1) goto fail;
+    photon_quic_session_store *store = SSL_CTX_get_app_data(ctx);
+    if (store != NULL && store->latest != NULL && SSL_set_session(c->ssl, store->latest) != 1) goto fail;
     if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0) goto fail;
     if (ngtcp2_crypto_ossl_ctx_new(&c->ossl, c->ssl) != 0) goto fail;
     ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
@@ -521,6 +643,11 @@ void photon_quic_conn_free(photon_quic_conn *conn) {
     if (conn->conn != NULL) ngtcp2_conn_del(conn->conn);
     if (conn->ssl != NULL) {
         SSL_set_app_data(conn->ssl, NULL);
+        // QUIC ends a connection with CONNECTION_CLOSE, never a TLS close_notify. Without this,
+        // SSL_free treats the connection as broken off: it marks the session not resumable
+        // (the client's stored ticket then never resumes, #0223) and takes its context's
+        // session-cache lock to remove it from the cache.
+        SSL_set_shutdown(conn->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
         SSL_free(conn->ssl);
     }
     if (conn->ossl != NULL) ngtcp2_crypto_ossl_ctx_del(conn->ossl);
@@ -537,10 +664,18 @@ ngtcp2_tstamp photon_quic_now(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (ngtcp2_tstamp)ts.tv_sec * NGTCP2_SECONDS + (ngtcp2_tstamp)ts.tv_nsec;
 }
-SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length) {
-    (void)identity; (void)alpn; (void)alpn_length;
+SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length,
+                                 const uint8_t *ticket_key, size_t ticket_key_length) {
+    (void)identity; (void)alpn; (void)alpn_length; (void)ticket_key; (void)ticket_key_length;
     return NULL;
 }
+int photon_quic_client_enable_resumption(SSL_CTX *ctx) { (void)ctx; return -1; }
+int photon_quic_ticket_selftest(const uint8_t *pkcs12, size_t length, const char *password) {
+    (void)pkcs12; (void)length; (void)password;
+    return -1;
+}
+void photon_quic_client_ssl_ctx_free(SSL_CTX *ctx) { (void)ctx; }
+int photon_quic_conn_resumed(photon_quic_conn *conn) { (void)conn; return 0; }
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx) { (void)ctx; }
 SSL_CTX *photon_quic_identity_from_pkcs12(const uint8_t *bytes, size_t length, const char *password) {
     (void)bytes; (void)length; (void)password;

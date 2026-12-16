@@ -247,7 +247,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         self.kq = kq
         self.connectedSockets = connectedSockets
         self.freeSocketLimit = configuration.reusePathSockets ? Self.freeSocketCapacity : 0
-        if listens && engineCount > 1 && configuration.packEngines { router = QUICPathRouter(engineCount: engineCount) }
+        if listens && engineCount > 1 && configuration.packEngines { router = QUICPathRouter(engineCount: engineCount, burstEngines: configuration.burstEngines) }
         #endif
 
         self.fd = fd
@@ -443,6 +443,22 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                 connection.flush()
             }
             flushing.removeAll(keepingCapacity: true)
+            // #0223: the jobs that flush resumed (a response's send that ngtcp2 took: its task
+            // ends the stream) run in this pass, and what they wrote is flushed, instead of in
+            // a pass of their own after a `kevent` that only polls. Within the same bound.
+            if rounds < Self.maxJobRounds && runQueue.hasLocalJobs {
+                while rounds < Self.maxJobRounds && runQueue.hasLocalJobs {
+                    runQueue.runJobs(on: executor)
+                    runDeferred()
+                    rounds += 1
+                }
+                swap(&flushing, &needFlush)
+                for connection in flushing {
+                    connection.needsFlush = false
+                    connection.flush()
+                }
+                flushing.removeAll(keepingCapacity: true)
+            }
 
             #if !os(Linux)
             closeEndedSockets()   // after the pass's work, so a datagram still queued is read (#0219)
@@ -808,8 +824,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
               }) else { return nil }
         defer { photon_quic_identity_free(base) }
         #endif
-        let made = alpnWire.withUnsafeBufferPointer {
-            photon_quic_ssl_ctx_new(base, $0.baseAddress, UInt32($0.count))
+        // One ticket key per identity, copied into each engine's context (#0223).
+        let made = alpnWire.withUnsafeBufferPointer { alpn in
+            identity.sessionTicketKey.withUnsafeBufferPointer { key in
+                photon_quic_ssl_ctx_new(base, alpn.baseAddress, UInt32(alpn.count), key.baseAddress, key.count)
+            }
         }
         guard let made else { return nil }
         tlsContexts.append((id, made))

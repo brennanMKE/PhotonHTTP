@@ -53,8 +53,20 @@ ngtcp2_tstamp photon_quic_now(void);
 
 /// A TLS 1.3-only server SSL_CTX for QUIC with the certificate, key and chain of `identity`
 /// (an HTTPS SSL_CTX) and its own ALPN list (wire format, copied): the server's order wins.
-/// NULL on failure. Free with photon_quic_ssl_ctx_free.
-SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length);
+/// `ticket_key` (PHOTON_QUIC_TICKET_KEY_LENGTH bytes, or NULL for OpenSSL's random key per
+/// context) encrypts its TLS session tickets (#0223): every engine's context of one identity
+/// gets the same key, so a ticket resumes on any engine. NULL on failure. Free with
+/// photon_quic_ssl_ctx_free.
+SSL_CTX *photon_quic_ssl_ctx_new(SSL_CTX *identity, const unsigned char *alpn, unsigned int alpn_length,
+                                 const uint8_t *ticket_key, size_t ticket_key_length);
+/// Session ticket key length: a 16-byte key name, a 32-byte HMAC key and a 32-byte AES key.
+#define PHOTON_QUIC_TICKET_KEY_LENGTH 80
+/// Checks session tickets across server contexts (#0223) with in-memory TLS 1.3 handshakes:
+/// a ticket from one context made from the PKCS#12 identity resumes on a second context with
+/// the same key and not on one with another key. 0 if so; otherwise a bit per failed step
+/// (1 the first handshake or its ticket, 2 the resumption, 4 the other key); -1 if the
+/// identity or a context cannot be made.
+int photon_quic_ticket_selftest(const uint8_t *pkcs12, size_t length, const char *password);
 void photon_quic_ssl_ctx_free(SSL_CTX *ctx);
 /// An identity SSL_CTX (certificate, key and intermediates) from PKCS#12 bytes, for
 /// photon_quic_ssl_ctx_new where the identity is not an OpenSSL one (macOS, #0186). NULL if
@@ -79,8 +91,15 @@ int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidle
 /// A TLS 1.3-only client SSL_CTX for QUIC that does not verify the server's certificate: for
 /// the `sws-bench h3load` load client on loopback (#0218), never for a real client. `groups`
 /// (OpenSSL's list syntax, e.g. "X25519") replaces the default key-exchange groups unless NULL.
-/// NULL on failure. Free with photon_quic_identity_free.
+/// NULL on failure. Free with photon_quic_client_ssl_ctx_free.
 SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups);
+/// Makes `ctx` (from photon_quic_insecure_client_ssl_ctx_new) keep the newest session ticket
+/// its connections receive and offer it on each new connection (#0223: `h3load --resume`).
+/// One store per context: use a context from one thread only. 0 on success.
+int photon_quic_client_enable_resumption(SSL_CTX *ctx);
+void photon_quic_client_ssl_ctx_free(SSL_CTX *ctx);
+/// 1 if the connection's TLS handshake resumed a session, else 0.
+int photon_quic_conn_resumed(photon_quic_conn *conn);
 
 /// Client transport parameters and settings for photon_quic_client_new (#0218).
 typedef struct {

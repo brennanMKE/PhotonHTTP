@@ -424,6 +424,9 @@ enum ServerMain {
             return
         }
         if identity.certificateDER == store.identity.certificateDER {
+            // Still swapped in: each loaded identity has a new HTTP/3 session-ticket key, so
+            // a reload rotates it (#0223); new handshakes present the same certificate.
+            store.replace(with: identity)
             printError("\(name): reload: TLS identity \(path) unchanged")
         } else {
             store.replace(with: identity)
@@ -493,7 +496,8 @@ enum ServerMain {
                  QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads,
                                    immediateAcknowledgements: http3.immediateAcknowledgements,
                                    packEngines: http3.packEngines, reusePathSockets: http3.reusePathSockets,
-                                   packShortConnections: http3.packShortConnections))
+                                   packShortConnections: http3.packShortConnections,
+                                   burstEngines: http3.burstEngines))
             }
             let quicListener: ServerListener
             switch http3.engine {

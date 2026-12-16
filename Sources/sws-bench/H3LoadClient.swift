@@ -14,6 +14,9 @@ struct H3LoadOptions: Sendable {
     var parallel = 1
     /// One request per QUIC connection: full handshake, one GET, CONNECTION_CLOSE.
     var newConnection = false
+    /// Resume TLS sessions (#0223): each worker offers the newest session ticket it received
+    /// on every connection it opens, as a browser does when it reconnects.
+    var resume = false
     /// Seconds to issue requests. Requests still in flight at the end are not counted.
     var duration = 10.0
     /// Stop after this many requests instead (every one must finish within `grace` after
@@ -40,6 +43,11 @@ struct H3WorkerStats: Sendable {
     var bodyBytes = 0
     var connectionsOpened = 0
     var handshakes = 0
+    /// Handshakes that resumed a TLS session (`--resume`).
+    var resumed = 0
+    /// Datagrams the client sent and received (#0223: what the server's syscalls answer).
+    var datagramsSent = 0
+    var datagramsReceived = 0
     var statusCounts: [Int: Int] = [:]
     var errors: [String: Int] = [:]
     var inFlightAtEnd = 0
@@ -50,6 +58,9 @@ struct H3WorkerStats: Sendable {
         bodyBytes += other.bodyBytes
         connectionsOpened += other.connectionsOpened
         handshakes += other.handshakes
+        resumed += other.resumed
+        datagramsSent += other.datagramsSent
+        datagramsReceived += other.datagramsReceived
         statusCounts.merge(other.statusCounts, uniquingKeysWith: +)
         errors.merge(other.errors, uniquingKeysWith: +)
         inFlightAtEnd += other.inFlightAtEnd
@@ -92,6 +103,11 @@ struct H3LoadResult: Codable, Sendable {
         var requests: Int
         var connectionsOpened: Int
         var handshakes: Int
+        /// Handshakes that resumed a TLS session (`--resume`, #0223).
+        var resumed: Int
+        /// Datagrams the client sent and received over the run.
+        var datagramsSent: Int
+        var datagramsReceived: Int
         var inFlightAtEnd: Int
         /// getrusage(RUSAGE_SELF) over the run: every client thread.
         var cpuUserSeconds: Double
@@ -143,6 +159,8 @@ enum H3LoadClient {
             client: .init(threads: options.effectiveThreads, connections: options.connections, parallel: options.parallel,
                           newConnection: options.newConnection, requests: stats.requests,
                           connectionsOpened: stats.connectionsOpened, handshakes: stats.handshakes,
+                          resumed: stats.resumed, datagramsSent: stats.datagramsSent,
+                          datagramsReceived: stats.datagramsReceived,
                           inFlightAtEnd: stats.inFlightAtEnd,
                           cpuUserSeconds: user, cpuSystemSeconds: system,
                           cpuMicrosPerRequest: stats.requests > 0 ? (user + system) * 1e6 / Double(stats.requests) : 0))
@@ -375,6 +393,10 @@ final class H3Worker {
     init?(options: H3LoadOptions, slots count: Int, remote: sockaddr_storage, request bytes: [UInt8],
           budget: Int, deadline: UInt64, hardStop: UInt64) {
         guard let context = photon_quic_insecure_client_ssl_ctx_new(options.tlsGroups) else { return nil }
+        if options.resume && photon_quic_client_enable_resumption(context) != 0 {
+            photon_quic_client_ssl_ctx_free(context)
+            return nil
+        }
         self.options = options
         remoteAddress = remote
         sslContext = context
@@ -391,7 +413,7 @@ final class H3Worker {
     }
 
     deinit {
-        photon_quic_identity_free(sslContext)
+        photon_quic_client_ssl_ctx_free(sslContext)
         request.deallocate()
         control.deallocate()
         receiveBuffer.deallocate()
@@ -561,6 +583,7 @@ final class H3Worker {
                 return fail(slot, "recv")
             }
             slot.datagramsReceived += 1
+            stats.datagramsReceived += 1
             if slot.firstReceived == 0 { slot.firstReceived = now }
             let rv = photon_conn_read_pkt(conn, &slot.path, &info, receiveBuffer.baseAddress, count, now)
             if rv != 0 {
@@ -703,6 +726,7 @@ final class H3Worker {
                 slot.lastSendError = errno
             }
             slot.datagramsSent += 1
+            stats.datagramsSent += 1
             packets += 1
         }
         ngtcp2_conn_update_pkt_tx_time(conn, now)
@@ -801,6 +825,7 @@ final class H3Worker {
             slot.handshakeDone = true
             slot.handshakeAt = slot.worker.now
             slot.worker.stats.handshakes += 1
+            if let quic = slot.quic, photon_quic_conn_resumed(quic) != 0 { slot.worker.stats.resumed += 1 }
             return 0
         }
         callbacks.recv_stream_data = { _, flags, streamID, _, data, length, userData, _ in

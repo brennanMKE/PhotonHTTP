@@ -239,6 +239,10 @@ public struct ServerSettings: Sendable, Equatable {
         /// short connections pack onto fewer engines: less CPU per new connection, a lower
         /// new-connection rate under a closed-loop load (default false). Linux ignores it.
         public var packShortConnections: Bool = false
+        /// `"burstEngines"` (#0223): on macOS a burst of new ngtcp2 clients fills this many
+        /// engines before it spreads further (default 4). Fewer: less CPU per request, a lower
+        /// keep-alive request rate. Linux ignores it.
+        public var burstEngines: Int = 4
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 

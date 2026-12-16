@@ -35,6 +35,16 @@ public struct TLSIdentity: Sendable {
     /// The intermediates sent after the leaf, in DER form.
     public let intermediatesDER: [[UInt8]]
     let context: OpenSSLContext
+    /// The key the ngtcp2 QUIC engines encrypt TLS session tickets with (#0223): random, made
+    /// once per identity (at startup, and by each reload or renewal that loads a new one), and
+    /// copied into every engine's TLS context, so a ticket resumes on any engine.
+    let sessionTicketKey: [UInt8] = TLSIdentity.newSessionTicketKey()
+
+    /// 80 random bytes (key name, HMAC key, AES key) from the system's secure generator.
+    static func newSessionTicketKey() -> [UInt8] {
+        var generator = SystemRandomNumberGenerator()
+        return (0..<80).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
+    }
 
     /// PKCS#12 bytes, or PEM bytes holding the chain and the key (detected by the
     /// `-----BEGIN` marker).
