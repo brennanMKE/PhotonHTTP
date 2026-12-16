@@ -778,6 +778,29 @@ int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_le
     return fd;
 }
 
+int photon_udp_reconnect(int fd, const struct sockaddr *local, socklen_t local_length,
+                         const struct sockaddr *remote, socklen_t remote_length) {
+    struct sockaddr_storage l, r, bound;
+    photon_unmap(local, local_length, &l);
+    socklen_t rl = photon_unmap(remote, remote_length, &r);
+    socklen_t bl = sizeof bound;
+    if (getsockname(fd, (struct sockaddr *)&bound, &bl) != 0) return -1;
+    if (bound.ss_family != r.ss_family || l.ss_family != r.ss_family) { errno = EAFNOSUPPORT; return -1; }
+    int pending = 0;
+    socklen_t pl = sizeof pending;
+    (void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &pending, &pl);   // an ICMP error from its last peer
+    if (connect(fd, (struct sockaddr *)&r, rl) != 0) return -1;
+    bl = sizeof bound;
+    // The kernel picks the source address by route; a host with several addresses may pick
+    // another than the one the client sent to.
+    if (getsockname(fd, (struct sockaddr *)&bound, &bl) != 0 ||
+        !photon_sockaddr_equal((const struct sockaddr *)&bound, (const struct sockaddr *)&l)) {
+        errno = EADDRNOTAVAIL;
+        return -2;
+    }
+    return 0;
+}
+
 ssize_t photon_udp_recv_connected(int fd, uint8_t *buffer, size_t length, const struct sockaddr_storage *peer,
                                   struct sockaddr_storage *from, socklen_t *from_length) {
     struct sockaddr_storage source;

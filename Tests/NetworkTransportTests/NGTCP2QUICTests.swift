@@ -119,6 +119,45 @@ import Testing
         #expect(counts.filter { $0 > 0 }.count > 1, "spilled: \(counts)")
     }
 
+    /// #0221: a path socket whose last connection ended is disconnected and kept, and the next
+    /// new client path connects it again instead of opening (and later closing) a socket:
+    /// closing sockets on several engines at once made Darwin drop about 1 in 100,000 new
+    /// clients' first Initials. Clients one at a time, each from a new port, on one engine.
+    @Test(.timeLimit(.minutes(1)))
+    func endedPathSocketsAreReusedForNewClients() async throws {
+        let (identity, _) = try quicTestIdentity()
+        var quic = testQUICConfiguration()
+        quic.engineThreads = 1
+        let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
+        let port = try await listener.start()
+        let clients = 8
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for try await server in listener.connections {
+                    let peer = try await acceptStream(server)
+                    try await peer.send(try await receiveAll(peer), endOfStream: true)
+                }
+            }
+            for index in 0..<clients {
+                let client = try await connectQUIC(port: port)
+                let stream = try await client.openBidirectionalStream()
+                let message = ByteBuffer(bytes: "client \(index)".utf8)
+                try await stream.send(message, endOfStream: true)
+                #expect(try await receiveAll(stream) == message)
+                await client.close(applicationError: 0x100)
+                try await Task.sleep(for: .milliseconds(50))   // the server's connection drains and ends
+            }
+            let engine = try #require(listener.engines.withLock { $0.first })
+            let (opened, reused) = await withCheckedContinuation { continuation in
+                engine.perform { continuation.resume(returning: (engine.pathSocketsOpened, engine.pathSocketsReused)) }
+            }
+            #expect(opened + reused == clients)
+            #expect(opened < clients / 2, "opened \(opened), reused \(reused)")
+            await listener.close()
+            group.cancelAll()
+        }
+    }
+
     /// Connects `clients` one at a time to a listener of `engines` engines; each echoes one
     /// stream, then keeps its engine busy for `busyMilliseconds`. Returns how many connections
     /// each engine accepted.

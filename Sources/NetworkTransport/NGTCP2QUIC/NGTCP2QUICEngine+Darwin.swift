@@ -167,8 +167,8 @@ extension NGTCP2QUICEngine {
         return version == 0x6b33_43cf ? (type == 1 || type == 2) : (type == 0 || type == 1)
     }
 
-    /// Gives `connection` its path's connected socket, opening it if no other connection of
-    /// the path has one. Engine thread.
+    /// Gives `connection` its path's connected socket: the one another connection of the path
+    /// holds, a free socket connected to the path (#0221), or a new one. Engine thread.
     func attachSocket(_ connection: NGTCP2QUICConnection) {
         let key = QUICPathKey(remote: connection.remote, local: connection.local)
         if let shared = pathSockets[key] {
@@ -184,21 +184,68 @@ extension NGTCP2QUICEngine {
         }
         var remote = connection.remote
         var local = connection.local
-        let fd = withUnsafePointer(to: &local) { localPointer in
-            withUnsafePointer(to: &remote) { remotePointer in
-                localPointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { l in
-                    remotePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { r in
-                        photon_udp_connected_socket(l, Self.length(of: connection.local), r, Self.length(of: connection.remote))
+        let remoteLength = Self.length(of: connection.remote)
+        let localLength = Self.length(of: connection.local)
+        let socket: QUICPathSocket
+        if let reused = reconnectFreeSocket(local: &local, localLength: localLength, remote: &remote, remoteLength: remoteLength) {
+            socket = reused
+            socket.reuse(key: key, remote: connection.remote, local: connection.local)
+            pathSocketsReused += 1
+        } else {
+            let fd = withUnsafePointer(to: &local) { localPointer in
+                withUnsafePointer(to: &remote) { remotePointer in
+                    localPointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { l in
+                        remotePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { r in
+                            photon_udp_connected_socket(l, localLength, r, remoteLength)
+                        }
                     }
                 }
             }
+            guard fd >= 0 else { return }   // stays on the listener's socket
+            guard watch(fd) else { return Self.closeDescriptor(fd) }
+            socket = QUICPathSocket(fd: fd, key: key, remote: connection.remote, local: connection.local)
+            sockets[fd] = socket
+            pathSocketsOpened += 1
         }
-        guard fd >= 0 else { return }   // stays on the listener's socket
-        guard watch(fd) else { return Self.closeDescriptor(fd) }
-        let socket = QUICPathSocket(fd: fd, key: key, remote: connection.remote, local: connection.local)
-        sockets[fd] = socket
         pathSockets[key] = socket
-        connection.socket = fd
+        connection.socket = socket.fd
+    }
+
+    /// A free socket (#0221), connected to `remote`, or `nil` (none of the family is free, or
+    /// another socket holds the path). A socket that connected from another local address, or
+    /// failed in another way, is closed at the end of the pass.
+    private func reconnectFreeSocket(local: inout sockaddr_storage, localLength: socklen_t,
+                                     remote: inout sockaddr_storage, remoteLength: socklen_t) -> QUICPathSocket? {
+        var index = freeSockets.count - 1
+        while index >= 0 {
+            let socket = freeSockets[index]
+            let result = withUnsafePointer(to: &local) { localPointer in
+                withUnsafePointer(to: &remote) { remotePointer in
+                    localPointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { l in
+                        remotePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { r in
+                            photon_udp_reconnect(socket.fd, l, localLength, r, remoteLength)
+                        }
+                    }
+                }
+            }
+            if result == 0 {
+                freeSockets.remove(at: index)
+                return socket
+            }
+            if result == -1 && errno == EAFNOSUPPORT {   // another family: try an older one
+                index -= 1
+                continue
+            }
+            if result == -1 && errno == EADDRINUSE { return nil }   // the path is another socket's
+            // Connected from another local address, or in an unknown state: closed.
+            freeSockets.remove(at: index)
+            socket.isFree = false
+            socket.closesForGood = true
+            socket.isClosing = true
+            closingSockets.append(socket)
+            index = min(index, freeSockets.count) - 1
+        }
+        return nil
     }
 
     /// Releases `connection`'s share of its path's socket. After the last one the socket is
@@ -215,18 +262,22 @@ extension NGTCP2QUICEngine {
         closingSockets.append(socket)
     }
 
-    /// Closes the path sockets whose last connection ended (#0219). Engine thread, between
-    /// passes (never inside an ngtcp2 call).
+    /// Disconnects the path sockets whose last connection ended (#0219, #0221), and keeps them
+    /// for later paths. Engine thread, between passes (never inside an ngtcp2 call).
     ///
     /// - Datagrams still queued are read first and routed like any other: another client's
-    ///   first Initial (queued between the socket's `bind` and `connect`), or a new connection
+    ///   first Initial (queued while the socket was being connected), or a new connection
     ///   from the same client port, which then takes the socket over instead.
-    /// - The socket is disconnected before it is closed. Darwin's `close` of a connected UDP
-    ///   socket disconnects it on the way, and while it does, a datagram from a client the
-    ///   kernel has no connected socket for (any new client's first Initial) can match the dying
-    ///   socket and be dropped ("dropped due to no socket"): about 5% of closes cost one under
-    ///   connection churn, each a 1 s handshake stall. Disconnected while still open, the socket
-    ///   receives such a datagram instead; it is read before the close.
+    /// - The socket is disconnected (`connect` with `AF_UNSPEC`), then read again: while
+    ///   Darwin disconnects it, it briefly matches any new client's datagram (a first Initial).
+    /// - Then it is kept, still watched, in ``freeSockets`` (up to ``freeSocketLimit``), and
+    ///   the next new path connects it again (``attachSocket(_:)``) instead of opening a socket.
+    ///   Closing it would lose datagrams: a datagram the kernel matched to the socket during
+    ///   the disconnect is queued on it only once the disconnect returns, and if the socket is
+    ///   closed by then the datagram is dropped. With several engines closing sockets at once,
+    ///   about 1 in 100,000 new connections lost its first Initial so and waited out a 1 s
+    ///   retransmission (#0221). A kept socket reads such a datagram whenever it lands.
+    /// - Past the limit (and at engine end) a socket is closed after its disconnect.
     func closeEndedSockets(reading: Bool = true) {
         while !closingSockets.isEmpty {
             let closing = closingSockets
@@ -235,7 +286,6 @@ extension NGTCP2QUICEngine {
                 socket.isClosing = false
                 if reading && socket.users == 0 { receive(on: socket) }
                 guard socket.users == 0 else { continue }   // a new connection of the path took it
-                sockets.removeValue(forKey: socket.fd)
                 if pathSockets[socket.key] === socket { pathSockets.removeValue(forKey: socket.key) }
                 if reading {
                     var unspecified = sockaddr()
@@ -243,12 +293,31 @@ extension NGTCP2QUICEngine {
                     unspecified.sa_family = sa_family_t(AF_UNSPEC)
                     _ = Darwin.connect(socket.fd, &unspecified, socklen_t(MemoryLayout<sockaddr>.size))
                     receive(on: socket)
+                    if !socket.closesForGood && freeSockets.count < Self.freeSocketLimit {
+                        socket.isFree = true
+                        freeSockets.append(socket)
+                        continue
+                    }
                 }
-                socket.isClosed = true
-                Self.closeDescriptor(socket.fd)   // also removes it from the kqueue
+                closeNow(socket)
             }
         }
+        if !reading {
+            for socket in freeSockets { closeNow(socket) }
+            freeSockets.removeAll()
+        }
     }
+
+    private func closeNow(_ socket: QUICPathSocket) {
+        sockets.removeValue(forKey: socket.fd)
+        socket.isClosed = true
+        Self.closeDescriptor(socket.fd)   // also removes it from the kqueue
+    }
+
+    /// Most disconnected path sockets an engine keeps for later paths (#0221). Each sits in the
+    /// kernel's list of unconnected sockets on the port, which every new client's first
+    /// datagram walks.
+    static let freeSocketLimit = 32
 
     static func length(of address: sockaddr_storage) -> socklen_t {
         switch Int32(address.ss_family) {
@@ -343,12 +412,16 @@ struct QUICPathRouter {
 /// Engine-confined.
 final class QUICPathSocket {
     let fd: Int32
-    let key: QUICPathKey
-    let remote: sockaddr_storage
-    let local: sockaddr_storage
+    private(set) var key: QUICPathKey
+    private(set) var remote: sockaddr_storage
+    private(set) var local: sockaddr_storage
     var users = 1
     /// Its last connection ended; waiting in ``NGTCP2QUICEngine/closingSockets`` (#0219).
     var isClosing = false
+    /// Disconnected and kept in ``NGTCP2QUICEngine/freeSockets`` (#0221).
+    var isFree = false
+    /// Closed, not kept, once its last connection ended (#0221).
+    var closesForGood = false
     var isClosed = false
 
     init(fd: Int32, key: QUICPathKey, remote: sockaddr_storage, local: sockaddr_storage) {
@@ -356,6 +429,15 @@ final class QUICPathSocket {
         self.key = key
         self.remote = remote
         self.local = local
+    }
+
+    /// A free socket connected to another path (#0221).
+    func reuse(key: QUICPathKey, remote: sockaddr_storage, local: sockaddr_storage) {
+        self.key = key
+        self.remote = remote
+        self.local = local
+        users = 1
+        isFree = false
     }
 }
 

@@ -127,6 +127,12 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// Path sockets whose last connection ended this pass: closed at the end of the pass, after
     /// what is still queued on them is read (#0219).
     var closingSockets: [QUICPathSocket] = []
+    /// Disconnected path sockets, still bound to the port and watched, kept for the next new
+    /// path instead of being closed (#0221), at most ``freeSocketLimit``.
+    var freeSockets: [QUICPathSocket] = []
+    /// Path sockets opened and free ones reused (tests). Engine-confined.
+    var pathSocketsOpened = 0
+    var pathSocketsReused = 0
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
     /// How busy this engine has been lately (#0217): written and read on the engine thread.
