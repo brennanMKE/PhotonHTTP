@@ -3,6 +3,7 @@
 #
 #   scripts/milestone-check.sh M1
 #
+# 0. scripts/check-shared-locks.sh --strict: no lock shared between connections (#0195).
 # 1. Debug build + full test suite.
 # 2. Release build + full test suite (enables release-only assertions such as
 #    zero-allocation checks).
@@ -19,6 +20,9 @@ G=scripts/guarded.sh
 
 step() { echo "== $*"; }
 count() { grep -E "Test run with" "$1" | awk '{n+=$5} END{print n+0}'; }
+
+step "no shared locks (docs/PRIORITY.md)"
+scripts/check-shared-locks.sh --strict || { echo "FAIL: shared locks on the request path"; exit 1; }
 
 step "debug build + tests"
 $G -t 1800 -- swift test -j 2 > "$LOG.debug" 2>&1 || { tail -30 "$LOG.debug"; echo "FAIL: debug tests"; exit 1; }
