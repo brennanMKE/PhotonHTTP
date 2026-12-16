@@ -147,6 +147,14 @@ ssize_t photon_udp_send(int fd, const uint8_t *buffer, size_t length,
 int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_length,
                                 const struct sockaddr *remote, socklen_t remote_length);
 
+/// Connects a disconnected socket from photon_udp_connected_socket (still bound to the
+/// listener's port) to `remote`, reusing it for another client path (#0221). Clears an error
+/// its last peer left. 0 on success; -1 when it is not connected (errno: EAFNOSUPPORT, its
+/// family differs; EADDRINUSE, another socket holds the path; others); -2 when it is connected
+/// from another local address than `local` (it must then be disconnected and closed).
+int photon_udp_reconnect(int fd, const struct sockaddr *local, socklen_t local_length,
+                         const struct sockaddr *remote, socklen_t remote_length);
+
 /// Receives one datagram on a socket from photon_udp_connected_socket. `*from_length` is 0 when
 /// it came from `peer`; otherwise `from` holds its real source (in `peer`'s family): a datagram
 /// queued between the socket's bind() and connect(), when it briefly received for every sender.

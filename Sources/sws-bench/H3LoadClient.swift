@@ -23,6 +23,10 @@ struct H3LoadOptions: Sendable {
     /// TLS key-exchange groups (OpenSSL list syntax), or OpenSSL's default (X25519MLKEM768
     /// first in OpenSSL 3.5, as current browsers send).
     var tlsGroups: String?
+    /// Print one line to stderr for every request that took 900 ms or more (#0221): the
+    /// client port, when the first datagram from the server arrived, datagrams sent and
+    /// received, failed sends. For matching a stall against a server-side trace.
+    var logSlow = false
 
     var effectiveThreads: Int { max(1, min(connections, threads > 0 ? threads : 4)) }
 }
@@ -320,6 +324,14 @@ final class H3Slot {
     var wantsStream = false
     /// Received packets or granted credit that need an answer (acknowledgements, MAX_DATA).
     var needsFlush = false
+    /// `--log-slow` (#0221): this connection's datagrams, when the first from the server
+    /// arrived and when the handshake completed (0: not yet).
+    var datagramsSent = 0
+    var datagramsReceived = 0
+    var sendsFailed = 0
+    var lastSendError: Int32 = 0
+    var firstReceived: UInt64 = 0
+    var handshakeAt: UInt64 = 0
     fileprivate var streams: [H3RequestStream]
 
     init(worker: H3Worker, parallel: Int) {
@@ -498,6 +510,12 @@ final class H3Worker {
         slot.finished = false
         slot.controlID = -1
         slot.controlSent = 0
+        slot.datagramsSent = 0
+        slot.datagramsReceived = 0
+        slot.sendsFailed = 0
+        slot.lastSendError = 0
+        slot.firstReceived = 0
+        slot.handshakeAt = 0
         stats.connectionsOpened += 1
         flush(slot)
     }
@@ -542,6 +560,8 @@ final class H3Worker {
                 if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return }
                 return fail(slot, "recv")
             }
+            slot.datagramsReceived += 1
+            if slot.firstReceived == 0 { slot.firstReceived = now }
             let rv = photon_conn_read_pkt(conn, &slot.path, &info, receiveBuffer.baseAddress, count, now)
             if rv != 0 {
                 switch rv {
@@ -678,7 +698,11 @@ final class H3Worker {
                 if written < 0 { return fail(slot, "write") }
                 if written == 0 { break }
             }
-            _ = send(slot.fd, buffer, Int(written), 0)
+            if send(slot.fd, buffer, Int(written), 0) < 0 {
+                slot.sendsFailed += 1
+                slot.lastSendError = errno
+            }
+            slot.datagramsSent += 1
             packets += 1
         }
         ngtcp2_conn_update_pkt_tx_time(conn, now)
@@ -705,6 +729,7 @@ final class H3Worker {
         let stream = slot.streams[index]
         let status = stream.parser.status
         stats.latencies.append(Double(now &- stream.started))
+        if options.logSlow && now &- stream.started >= 900_000_000 { logSlow(slot, started: stream.started) }
         if status == 0 {
             stats.errors["no-status", default: 0] += 1
         } else {
@@ -719,6 +744,17 @@ final class H3Worker {
             slot.finished = true
             slot.streams[index].started = 1   // this connection's one request is done
         }
+    }
+
+    /// `--log-slow`: one line per slow request, for matching against a server trace (#0221).
+    private func logSlow(_ slot: H3Slot, started: UInt64) {
+        var local = slot.local.pointee
+        let port = withUnsafeBytes(of: &local) { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 2, as: UInt16.self)) }
+        func ms(_ t: UInt64) -> String { t == 0 ? "-" : String(format: "%.1f", Double(t &- slot.opened) / 1e6) }
+        let line = "slow port=\(port) opened=\(slot.opened) latency=\(ms(now)) firstReceived=\(ms(slot.firstReceived)) "
+            + "handshake=\(ms(slot.handshakeAt)) sent=\(slot.datagramsSent) received=\(slot.datagramsReceived) "
+            + "sendsFailed=\(slot.sendsFailed) lastSendError=\(slot.lastSendError)\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 
     fileprivate func closed(_ slot: H3Slot, stream streamID: Int64) {
@@ -763,6 +799,7 @@ final class H3Worker {
         callbacks.handshake_completed = { _, userData in
             let slot = H3Worker.slot(userData)
             slot.handshakeDone = true
+            slot.handshakeAt = slot.worker.now
             slot.worker.stats.handshakes += 1
             return 0
         }

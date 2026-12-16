@@ -121,12 +121,21 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// its connections' connected sockets), and whether each connection gets a connected socket.
     let kq: Int32
     let connectedSockets: Bool
+    /// How many ended path sockets the engine keeps for later paths (#0221): 0 closes them
+    /// (``QUICConfiguration/reusePathSockets`` false).
+    let freeSocketLimit: Int
     /// Engine-confined: the connected sockets, by descriptor and by path.
     var sockets: [Int32: QUICPathSocket] = [:]
     var pathSockets: [QUICPathKey: QUICPathSocket] = [:]
     /// Path sockets whose last connection ended this pass: closed at the end of the pass, after
     /// what is still queued on them is read (#0219).
     var closingSockets: [QUICPathSocket] = []
+    /// Disconnected path sockets, still bound to the port and watched, kept for the next new
+    /// path instead of being closed (#0221), at most ``freeSocketLimit``.
+    var freeSockets: [QUICPathSocket] = []
+    /// Path sockets opened and free ones reused (tests). Engine-confined.
+    var pathSocketsOpened = 0
+    var pathSocketsReused = 0
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
     /// How busy this engine has been lately (#0217): written and read on the engine thread.
@@ -231,6 +240,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
         self.kq = kq
         self.connectedSockets = connectedSockets
+        self.freeSocketLimit = configuration.reusePathSockets ? Self.freeSocketCapacity : 0
         if listens && engineCount > 1 && configuration.packEngines { router = QUICPathRouter(engineCount: engineCount) }
         #endif
 
@@ -390,8 +400,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // Datagrams other engines forwarded (#0186, #0209).
             forwarded.popAll { datagram in
                 #if !os(Linux)
-                // #0217: an engine that took a routed path while busy; shard 0 moves its cursor on.
-                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source)) ?? () }
+                // #0217: an engine that took a routed path while busy; shard 0 holds it for a while.
+                if case .busy = datagram.kind { return router?.engineIsBusy(Int(datagram.source), now: Libc.uptimeNanoseconds()) ?? () }
                 #endif
                 var remote = datagram.remote
                 var local = datagram.local
@@ -454,12 +464,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             // kqueue (#0214): the wake pipe, the listener and the connections' own sockets.
             // A blocking wait is timed (#0217): the engine's busy share decides whether it takes
             // more client paths.
-            let blockedAt = block ? Libc.uptimeNanoseconds() : 0
-            let ready = waitForEvents(timeout: timeout)
-            if block {
-                runQueue.didWake()
-                load.idled(from: blockedAt, to: Libc.uptimeNanoseconds())
-            }
+            let ready = waitForEvents(timeout: timeout, blocking: block)
+            if block { runQueue.didWake() }
             if ready < 0 && errno != EINTR { break }
             #endif
             handleExpiries(&due)
@@ -588,7 +594,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     }
 
     func dispatch(_ packet: UnsafeRawBufferPointer, remote: inout sockaddr_storage, remoteLength: socklen_t,
-                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false) {
+                          local: inout sockaddr_storage, localLength: socklen_t, forwarded: Bool = false, ownPath: Bool = false) {
         let bytes = packet.baseAddress!.assumingMemoryBound(to: UInt8.self)
         var versionCID = ngtcp2_version_cid()
         let decoded = ngtcp2_pkt_decode_version_cid(&versionCID, bytes, packet.count, Int(QUICConnectionID.serverLength))
@@ -603,7 +609,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
             #else
             // macOS (#0214, #0217): Initials too, to the engine shard 0 chooses for the path
             // (NGTCP2QUICEngine+Darwin.swift).
-            let (owner, toRoute) = owner(of: bytes, versionCID: versionCID, remote: remote, local: local)
+            let (owner, toRoute) = owner(of: bytes, versionCID: versionCID, remote: remote, local: local, ownPath: ownPath)
             let kind: ForwardedDatagram.Kind = toRoute ? .route : .datagram
             #endif
             if owner != Int(shard) {
