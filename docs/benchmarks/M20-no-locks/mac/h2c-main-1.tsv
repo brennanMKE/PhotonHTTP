@@ -1,0 +1,11 @@
+# machine	arm64 | Apple M4 Pro | 12 cores | 64 GB | macOS 27.0
+# versions	nginx 1.31.11 | apache  | oha 1.17.0
+# load_before	4.37 4.78 5.40
+# run	7s x 1
+# proto	h2c
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1
+photon	small	p1	16	69250	0.187	0.694	0.771	0	16	14.5	1	36.2	4.75
+photon	small	p1	64	85124	0.728	1.228	1.762	0	63	20.2	1	40.8	6.45
+photon	small	close	16	68993	0.185	0.690	0.763	0	14	20.2	1	35.5	6.64
+photon	small	close	64	83985	0.735	1.215	1.697	0	56	20.2	1	42.5	8.20
+# load_after	8.20 5.65 5.69

@@ -1,0 +1,100 @@
+# M20: no shared locks on the request path
+
+Branch `exp/m20-no-locks` (an experiment off `main`; only what proves out moves to `main`)
+against `main` 2307f3f. Each M20 issue is its own `--no-ff` merge, so a regression can be
+bisected to one issue and switched off with a SwiftPM trait.
+
+## Method
+
+- `CONTENTION=1 scripts/bench-servers.sh 7 1`, release builds, loopback, oha on the same
+  machine. `main` and exp run interleaved, 3 rounds each; every cell is the median.
+- `µs/req` is the server's CPU time (user + system) divided by requests served. It shows
+  contention and wasted wake-ups even when oha, not the server, limits req/s, which is the
+  case for HTTP/1.1 and h2c on the Mac.
+- nginx runs once per protocol as a reference (Mac nginx 1.31.11; Pi nginx built for #0163).
+- Raw TSVs are in `M20-no-locks/` (`mac/`, `yoyo/`).
+
+Machines:
+
+- **Mac:** Mac mini, Apple M4 Pro, 12 cores. This is the owner's workstation, so the load
+  average was 4–18 during runs. Builds were paused while it ran.
+- **yoyo:** Raspberry Pi 5, 4 cores, Linux aarch64, load 3–6.
+
+## Mac (exp at 9ff1d03, after #0211)
+
+| proto | case | c | main req/s | exp req/s | main µs/req | exp µs/req | Δ CPU/req | main p99 ms | exp p99 ms | nginx req/s, µs/req |
+|---|---|---|---|---|---|---|---|---|---|---|
+| h1 | close | 16 | 24,614 | 25,825 | 47.7 | 29.4 | −38% | 1.09 | 0.75 | 18,172, 127.7 |
+| h1 | close | 64 | 25,198 | 26,224 | 49.9 | 28.6 | −43% | 3.45 | 4.09 | 18,606, 121.5 |
+| h1 | keep-alive | 16 | 88,778 | 101,540 | 22.4 | 11.1 | −50% | 0.58 | 0.20 | 69,479, 44.4 |
+| h1 | keep-alive | 64 | 93,190 | 97,221 | 23.0 | 15.8 | −31% | 0.98 | 0.77 | 70,879, 45.6 |
+| h2c | close | 16 | 68,993 | 85,443 | 36.1 | 20.0 | −45% | 0.69 | 0.27 | 60,528, 45.8 |
+| h2c | close | 64 | 84,150 | 86,633 | 42.5 | 37.2 | −13% | 1.22 | 0.88 | 62,572, 47.2 |
+| h2c | p1 | 16 | 69,250 | 85,935 | 36.4 | 20.5 | −44% | 0.69 | 0.26 | 59,584, 44.1 |
+| h2c | p1 | 64 | 85,124 | 88,288 | 42.8 | 35.1 | −18% | 1.23 | 0.88 | 62,418, 47.7 |
+| h3 | close | 16 | 8,597 | 8,547 | 218.9 | 211.3 | −4% | 2.45 | 2.46 | 48,668, 20.5 |
+| h3 | close | 64 | 8,211 | 8,195 | 223.9 | 215.8 | −4% | 9.26 | 9.47 | 49,062, 20.3 |
+| h3 | p1 | 16 | 8,557 | 8,567 | 219.7 | 211.6 | −4% | 2.48 | 2.67 | 48,583, 20.5 |
+| h3 | p1 | 64 | 8,143 | 8,233 | 225.8 | 217.1 | −4% | 9.43 | 8.95 | 48,896, 20.4 |
+
+On macOS, h3 uses Network.framework's QUIC, which M20 can only shard per connection.
+
+h3 needs `oha` built with `--features http3` (`.build/tools/oha-h3/bin/oha`, passed as
+`OHA=`). Homebrew's oha 1.17 has no HTTP/3, and with it every h3 server fails with
+"did not start".
+
+### The #0192 regression and #0211
+
+The first Mac run showed exp costing about 45% more CPU per request than `main` for
+`Connection: close` and h2c, while keep-alive cost 20% less.
+
+Bisecting each first-parent merge pinned all of it on #0192, which gave macOS one kqueue
+loop per core. No later merge added or removed cost:
+
+| binary | h1 close c=16 | h1 keep-alive c=16 | h2c p1 c=16 |
+|---|---|---|---|
+| main | 24,628 req/s, 47.5 µs | 90,291, 22.2 µs | 68,149, 36.4 µs |
+| after #0192 | 24,559, 71.3 µs | 90,969, 17.8 µs | 73,818, 53.0 µs |
+| full branch before #0211 | 24,411, 68.8 µs | 90,835, 18.1 µs | 73,466, 54.5 µs |
+
+The cause (#0211) was round-robin accept over 12 loops. Each loop held one or two
+connections and blocked in `kevent` between almost every event, costing about 8 µs of CPU
+per extra context switch.
+
+The fix: each kqueue loop now measures its own busy share. The acceptor keeps the accept
+turn while its loop is under 75% busy, which packs connections onto busy loops and spills
+to the next loop under load.
+
+The `SharedKqueueLoops` trait (`--traits default,SharedKqueueLoops`) restores `main`'s two
+shared kqueue threads if this ever regresses.
+
+## yoyo (Linux, exp at 124faad; #0211 is macOS-only)
+
+| proto | case | c | main req/s | exp req/s | main µs/req | exp µs/req | Δ CPU/req | nginx req/s, µs/req |
+|---|---|---|---|---|---|---|---|---|
+| h1 | close | 16 | 15,937 | 16,679 | 103.2 | 100.2 | −3% | 24,909, 46.4 |
+| h1 | close | 64 | 15,393 | 15,701 | 114.6 | 114.7 | 0% | 24,271, 45.8 |
+| h1 | keep-alive | 16 | 65,343 | 63,241 | 30.0 | 30.7 | +2% | 72,806, 18.8 |
+| h1 | keep-alive | 64 | 58,305 | 65,518 | 36.6 | 31.8 | −13% | 90,161, 19.8 |
+| h2c | close | 16 | 34,549 | 33,061 | 60.6 | 63.5 | +5% | — |
+| h2c | close | 64 | 28,340 | 28,394 | 79.7 | 78.7 | −1% | — |
+| h2c | p1 | 16 | 33,729 | 34,079 | 60.4 | 61.6 | +2% | — |
+| h2c | p1 | 64 | 28,087 | 28,999 | 80.7 | 78.3 | −3% | — |
+| h3 | close | 16 | 5,846 | 6,272 | 449.9 | 158.3 | −65% | 38,022, 41.3 |
+| h3 | close | 64 | 6,793 | 5,095 | 419.6 | 195.6 | −53% | 43,593, 38.9 |
+| h3 | p1 | 16 | 5,743 | 6,205 | 463.4 | 160.0 | −65% | 37,828, 41.3 |
+| h3 | p1 | 64 | 6,904 | 5,140 | 419.2 | 193.8 | −54% | 41,848, 39.5 |
+| h3, 4 engines | close | 16 | | 11,585 | | 215.8 | | |
+| h3, 4 engines | close | 64 | | 9,734 | | 265.9 | | |
+| h3, 4 engines | p1 | 16 | | 11,592 | | 213.9 | | |
+| h3, 4 engines | p1 | 64 | | 9,926 | | 259.8 | | |
+
+The nginx h2c column is left out: that nginx build runs h2c at about 400–1,400 req/s, a
+configuration artifact rather than a result.
+
+The ngtcp2 engine became its own executor thread (#0191) and was sharded (#0186). That cut
+h3 CPU per request by 53–65%.
+
+With the default single engine thread, though, one core caps throughput, so h3 at c=64
+loses 25% req/s against `main`. #0212 makes the default one engine per core. The 4-engine
+rows show the gain: 43–100% more req/s than `main`.

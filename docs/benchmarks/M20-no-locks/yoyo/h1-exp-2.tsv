@@ -1,0 +1,11 @@
+# machine	aarch64 | Cortex-A76 | 4 cores | 15.8 GB | Debian GNU/Linux 13 (trixie)
+# versions	nginx 1.26.3 | apache  | oha 1.17.0
+# load_before	5.96, 5.06, 4.39
+# run	7s x 1
+# proto	h1
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1
+photon	small	keepalive	16	69083	0.200	0.894	2.583	0	15	35.7	1	27.9	6.36
+photon	small	keepalive	64	72588	0.346	5.235	8.732	0	53	38.3	1	28.8	6.54
+photon	small	close	16	16679	0.847	3.043	6.084	0	16	38.3	1	100.2	6.74
+photon	small	close	64	15180	3.880	12.677	18.735	0	62	38.5	1	114.7	6.50
+# load_after	5.98, 5.20, 4.46

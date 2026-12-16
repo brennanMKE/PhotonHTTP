@@ -1,0 +1,11 @@
+# machine	aarch64 | Cortex-A76 | 4 cores | 15.8 GB | Debian GNU/Linux 13 (trixie)
+# versions	nginx 1.26.3 | apache  | oha 1.17.0
+# load_before	6.72, 5.58, 4.65
+# run	7s x 1
+# proto	h1
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1
+nginx	small	keepalive	16	72806	0.220	0.561	1.603	0	15	28.1	5	18.8	6.30
+nginx	small	keepalive	64	90161	0.309	4.733	8.349	0	63	28.1	5	19.8	6.44
+nginx	small	close	16	24909	0.524	2.249	4.872	0	14	28.1	5	46.4	6.15
+nginx	small	close	64	24271	1.986	9.867	16.358	0	50	28.2	5	45.8	6.44
+# load_after	6.44, 5.61, 4.69
