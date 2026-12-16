@@ -18,9 +18,9 @@ SRC="$WORK/ngtcp2"
 VERSION="${TAG#v}"
 
 # Replace only what this script writes: PhotonHTTP's own glue (include/photon_quic.h,
-# wrappers/photon_quic.c) stays.
+# wrappers/photon_*.c) stays.
 rm -rf "$DEST/vendor" "$DEST/include/ngtcp2" "$DEST/include/module.modulemap" "$DEST/LICENSE" "$DEST/VERSION"
-find "$DEST/wrappers" -name '*.c' ! -name 'photon_quic.c' -delete 2>/dev/null || true
+find "$DEST/wrappers" -name '*.c' ! -name 'photon_*.c' -delete 2>/dev/null || true
 mkdir -p "$DEST/vendor/lib" "$DEST/vendor/crypto/ossl" "$DEST/include/ngtcp2" "$DEST/wrappers"
 cp "$SRC"/lib/ngtcp2_*.c "$SRC"/lib/ngtcp2_*.h "$DEST/vendor/lib/"
 cp "$SRC"/crypto/shared.c "$SRC"/crypto/shared.h "$DEST/vendor/crypto/"

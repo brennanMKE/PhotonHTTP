@@ -126,6 +126,14 @@ static inline ngtcp2_ssize photon_conn_write_connection_close(ngtcp2_conn *conn,
     return ngtcp2_conn_write_connection_close(conn, path, pi, dest, destlen, ccerr, ts);
 }
 
+/// Ends a flush (#0222): sets the pacing timer for the packets just written
+/// (`ngtcp2_conn_update_pkt_tx_time`) and returns the connection's next expiry. The pacing timer
+/// counts only when it held packets back (this flush started before it passed) or
+/// `held_back` (a stream still had data to write when the flush stopped): after a flush that
+/// wrote everything, nothing waits for it, and waking the engine for it (about 3 times per
+/// short connection, each under 100 µs ahead) only costs a pass.
+ngtcp2_tstamp photon_conn_flushed(ngtcp2_conn *conn, ngtcp2_tstamp ts, int held_back);
+
 /// Asks the kernel for each datagram's destination address (IP_PKTINFO / IPV6_RECVPKTINFO).
 int photon_udp_enable_pktinfo(int fd, int family);
 

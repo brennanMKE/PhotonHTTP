@@ -296,6 +296,16 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"reusePathSockets\": 1}}") }
     }
 
+    /// #0222: `packShortConnections` is off unless set.
+    @Test func http3PackShortConnectionsKey() throws {
+        let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).packShortConnections == false)
+        let file = try parse("{\(tls), \"http3\": {\"packShortConnections\": true}}")
+        #expect(file.warnings.isEmpty, "\(file.warnings)")
+        #expect(file.settings.http3?.packShortConnections == true)
+        #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packShortConnections\": \"yes\"}}") }
+    }
+
     /// #0106/#0124: the QPACK dynamic table is off unless `http3` sets a capacity.
     @Test func http3QPACKDynamicTableKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#

@@ -278,6 +278,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         let capacity = Int(ngtcp2_conn_get_max_tx_udp_payload_size(conn))
         var skipped: Set<Int64> = []
         var packets = 0
+        var heldBack = false
         let now = photon_quic_now()
         while packets < 256 {
             let candidate = streams.values.first { !skipped.contains($0.id) && $0.hasDataToWrite }
@@ -315,14 +316,18 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
                 if written < 0 { return failWrite(Int32(written)) }
             }
             if written == 0 {
-                if candidate != nil { skipped.insert(candidate!.id); if skipped.count < streams.count { continue } }
+                if candidate != nil {
+                    heldBack = true   // pacing or congestion control: not flow control (skipped above)
+                    skipped.insert(candidate!.id)
+                    if skipped.count < streams.count { continue }
+                }
                 break
             }
             engine.send(Int(written), path: path.pointee.path, for: self)
             packets += 1
         }
-        ngtcp2_conn_update_pkt_tx_time(conn, now)
-        expiry = ngtcp2_conn_get_expiry(conn)
+        // The pacing timer only when it holds packets back (#0222).
+        expiry = photon_conn_flushed(conn, now, heldBack || packets >= 256 ? 1 : 0)
         engine.expiries.update(self)
     }
 

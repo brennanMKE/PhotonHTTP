@@ -492,7 +492,8 @@ enum ServerMain {
                 (http3.port ?? bind.boundAddresses[tlsIndex].port,
                  QUICConfiguration(alpn: bind.alpnTokens, engineThreads: http3.engineThreads,
                                    immediateAcknowledgements: http3.immediateAcknowledgements,
-                                   packEngines: http3.packEngines, reusePathSockets: http3.reusePathSockets))
+                                   packEngines: http3.packEngines, reusePathSockets: http3.reusePathSockets,
+                                   packShortConnections: http3.packShortConnections))
             }
             let quicListener: ServerListener
             switch http3.engine {

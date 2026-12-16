@@ -79,6 +79,15 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// per connection took about half the new-connection rate. Linux ignores it (no path
     /// sockets there).
     public var reusePathSockets: Bool
+    /// ngtcp2 on macOS with ``packEngines`` (#0222): an engine takes new client paths while its
+    /// busy share averaged over the last few milliseconds, instead of the last one, is below 75%.
+    /// A QUIC handshake is a few hundred µs of work, so a few of them make a 1 ms window look
+    /// busy and new paths spill onto the next engine; averaged, short connections pack onto
+    /// fewer, busier engines. Measured on an M4 Pro (12 engines, `sws-bench h3load
+    /// --new-connection`): 13–24% less server CPU per new connection (about nginx's), at 30%
+    /// (c=16) and 10% (c=64) lower new-connection rate under a closed-loop load (each client
+    /// waits a little longer for its handshake). Default false. Linux ignores it.
+    public var packShortConnections: Bool
 
     public init(
         alpn: [String] = ["h3"],
@@ -95,7 +104,8 @@ public struct QUICConfiguration: Sendable, Hashable {
         engineThreads: Int = 0,
         immediateAcknowledgements: Bool = true,
         packEngines: Bool = true,
-        reusePathSockets: Bool = true
+        reusePathSockets: Bool = true,
+        packShortConnections: Bool = false
     ) {
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")
@@ -114,6 +124,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         self.immediateAcknowledgements = immediateAcknowledgements
         self.packEngines = packEngines
         self.reusePathSockets = reusePathSockets
+        self.packShortConnections = packShortConnections
         self.sendChunkSize = sendChunkSize
         self.pendingStreamLimit = pendingStreamLimit
         self.rejectedStreamErrorCode = rejectedStreamErrorCode

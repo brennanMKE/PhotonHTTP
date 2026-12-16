@@ -139,7 +139,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
     /// How busy this engine has been lately (#0217): written and read on the engine thread.
-    let load = LoopLoad()
+    let load = LoopLoad(averageTime: NGTCP2QUICEngine.loadAverage)
+    /// With ``QUICConfiguration/packShortConnections`` (#0222), the time over which an engine
+    /// averages its busy share for taking new paths: longer than a few handshakes (each a few
+    /// hundred µs of work), so a handshake or two does not read as a busy engine.
+    static let loadAverage: UInt64 = 4_000_000
     /// Shard 0 with several engines and packing on (#0217): the engine of each new client
     /// path. Engine-confined.
     var router: QUICPathRouter?
@@ -164,6 +168,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
 
     // Engine-confined.
     var connections: [ObjectIdentifier: NGTCP2QUICConnection] = [:]
+    /// Connection timers that fell due and were handled (tests, #0222).
+    var expiriesHandled = 0
     var routes: [QUICConnectionID: NGTCP2QUICConnection] = [:]
     var listening = true
     /// Connections whose handshake has not completed (bounded by `maxHandshaking`).
@@ -572,6 +578,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         let now = photon_quic_now()
         guard expiries.earliest <= now else { return }
         expiries.popDue(now: now, into: &due)
+        expiriesHandled &+= due.count
         for connection in due { connection.handleExpiry(now: now) }
         due.removeAll(keepingCapacity: true)
     }
