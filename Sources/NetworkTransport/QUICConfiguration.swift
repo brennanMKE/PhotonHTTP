@@ -71,6 +71,14 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// over every engine by a hash of the client address (#0214). Linux ignores it (the
     /// kernel's `SO_REUSEPORT` hash places datagrams there).
     public var packEngines: Bool
+    /// ngtcp2 on macOS (#0221): keep a client path's connected UDP socket (#0214) after its last
+    /// connection ended, disconnected, and connect it to the next new path instead of opening
+    /// one (at most 32 per engine). Default true. False closes each one (#0219's disconnect,
+    /// read, close). Closing sockets on several engines at once made the kernel drop about 1 in
+    /// 100,000 new clients' first Initial (a 1 s handshake stall), and opening and closing one
+    /// per connection took about half the new-connection rate. Linux ignores it (no path
+    /// sockets there).
+    public var reusePathSockets: Bool
 
     public init(
         alpn: [String] = ["h3"],
@@ -86,7 +94,8 @@ public struct QUICConfiguration: Sendable, Hashable {
         rejectedStreamErrorCode: UInt64 = 0x10b,
         engineThreads: Int = 0,
         immediateAcknowledgements: Bool = true,
-        packEngines: Bool = true
+        packEngines: Bool = true,
+        reusePathSockets: Bool = true
     ) {
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")
@@ -104,6 +113,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         self.engineThreads = engineThreads
         self.immediateAcknowledgements = immediateAcknowledgements
         self.packEngines = packEngines
+        self.reusePathSockets = reusePathSockets
         self.sendChunkSize = sendChunkSize
         self.pendingStreamLimit = pendingStreamLimit
         self.rejectedStreamErrorCode = rejectedStreamErrorCode

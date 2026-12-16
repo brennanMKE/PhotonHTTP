@@ -320,7 +320,7 @@ extension NGTCP2QUICEngine {
                     unspecified.sa_family = sa_family_t(AF_UNSPEC)
                     _ = Darwin.connect(socket.fd, &unspecified, socklen_t(MemoryLayout<sockaddr>.size))
                     receive(on: socket)
-                    if !socket.closesForGood && freeSockets.count < Self.freeSocketLimit {
+                    if !socket.closesForGood && freeSockets.count < freeSocketLimit {
                         socket.isFree = true
                         freeSockets.append(socket)
                         continue
@@ -344,7 +344,7 @@ extension NGTCP2QUICEngine {
     /// Most disconnected path sockets an engine keeps for later paths (#0221). Each sits in the
     /// kernel's list of unconnected sockets on the port, which every new client's first
     /// datagram walks.
-    static let freeSocketLimit = 32
+    static let freeSocketCapacity = 32
 
     static func length(of address: sockaddr_storage) -> socklen_t {
         switch Int32(address.ss_family) {

@@ -126,11 +126,13 @@ import Testing
     /// new client path connects it again instead of opening (and later closing) a socket:
     /// closing sockets on several engines at once made Darwin drop about 1 in 100,000 new
     /// clients' first Initials. Clients one at a time, each from a new port, on one engine.
-    @Test(.timeLimit(.minutes(1)))
-    func endedPathSocketsAreReusedForNewClients() async throws {
+    /// With ``QUICConfiguration/reusePathSockets`` off, every path opens its own socket.
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func endedPathSocketsAreReusedForNewClients(reuse: Bool) async throws {
         let (identity, _) = try quicTestIdentity()
         var quic = testQUICConfiguration()
         quic.engineThreads = 1
+        quic.reusePathSockets = reuse
         let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
         let port = try await listener.start()
         let clients = 8
@@ -155,7 +157,11 @@ import Testing
                 engine.perform { continuation.resume(returning: (engine.pathSocketsOpened, engine.pathSocketsReused)) }
             }
             #expect(opened + reused == clients)
-            #expect(opened < clients / 2, "opened \(opened), reused \(reused)")
+            if reuse {
+                #expect(opened < clients / 2, "opened \(opened), reused \(reused)")
+            } else {
+                #expect(reused == 0)
+            }
             await listener.close()
             group.cancelAll()
         }

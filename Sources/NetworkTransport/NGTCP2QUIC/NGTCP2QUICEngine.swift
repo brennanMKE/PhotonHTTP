@@ -121,6 +121,9 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// its connections' connected sockets), and whether each connection gets a connected socket.
     let kq: Int32
     let connectedSockets: Bool
+    /// How many ended path sockets the engine keeps for later paths (#0221): 0 closes them
+    /// (``QUICConfiguration/reusePathSockets`` false).
+    let freeSocketLimit: Int
     /// Engine-confined: the connected sockets, by descriptor and by path.
     var sockets: [Int32: QUICPathSocket] = [:]
     var pathSockets: [QUICPathKey: QUICPathSocket] = [:]
@@ -237,6 +240,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
         self.kq = kq
         self.connectedSockets = connectedSockets
+        self.freeSocketLimit = configuration.reusePathSockets ? Self.freeSocketCapacity : 0
         if listens && engineCount > 1 && configuration.packEngines { router = QUICPathRouter(engineCount: engineCount) }
         #endif
 

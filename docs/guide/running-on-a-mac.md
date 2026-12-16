@@ -215,6 +215,7 @@ server-sent events.
 | `http3.qpackBlockedStreams` | integer 0–1000 | `0` | Streams that may wait on QPACK inserts |
 | `http3.engineThreads` | integer 0–255 | `0` | ngtcp2 engine threads per listener; `0` = one per core. On macOS (NGTCP2 trait) the engines share the port through per-client connected UDP sockets (#0214); Network.framework ignores it |
 | `http3.packEngines` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): new clients go to the lowest-numbered engine that is less than 75% busy and has not just taken a burst of new clients, so a server runs on as few engines as its load keeps busy (#0217, #0221). `false` spreads clients over every engine by address. Linux ignores it |
+| `http3.reusePathSockets` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): an engine keeps a client path's connected UDP socket after its last connection ended and connects it to the next new client instead of opening one (up to 32 per engine, #0221). `false` closes each one, which costs about half the new-connection rate and about 1 in 100,000 new connections a 1 s handshake stall. Linux ignores it |
 | `http3.engine` | `"network"` or `"ngtcp2"` | `"ngtcp2"` when built in (Linux; macOS with the `NGTCP2` trait, #0214), else `"network"` | QUIC implementation (`ngtcp2` on macOS needs the `NGTCP2` trait) |
 | `http3.enabled` | bool | `true` | `false` turns it off |
 

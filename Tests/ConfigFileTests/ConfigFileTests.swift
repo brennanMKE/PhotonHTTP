@@ -285,6 +285,17 @@ import Testing
         #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"packEngines\": 1}}") }
     }
 
+    /// #0221: `reusePathSockets` (on by default) can make the macOS ngtcp2 engines close ended
+    /// path sockets instead of keeping them for new paths.
+    @Test func http3ReusePathSocketsKey() throws {
+        let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
+        #expect(try #require(try parse("{\(tls), \"http3\": true}").settings.http3).reusePathSockets)
+        let file = try parse("{\(tls), \"http3\": {\"reusePathSockets\": false}}")
+        #expect(file.warnings.isEmpty, "\(file.warnings)")
+        #expect(file.settings.http3?.reusePathSockets == false)
+        #expect(throws: ConfigFileError.self) { try parse("{\(tls), \"http3\": {\"reusePathSockets\": 1}}") }
+    }
+
     /// #0106/#0124: the QPACK dynamic table is off unless `http3` sets a capacity.
     @Test func http3QPACKDynamicTableKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#

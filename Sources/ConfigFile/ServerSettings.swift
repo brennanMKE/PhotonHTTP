@@ -230,6 +230,10 @@ public struct ServerSettings: Sendable, Equatable {
         /// load needs, so a lightly loaded server runs on few engines (default true). False
         /// spreads clients over every engine by address. Linux ignores it.
         public var packEngines: Bool = true
+        /// `"reusePathSockets"` (#0221): on macOS an ngtcp2 engine keeps a client path's
+        /// connected socket after its last connection ended and connects it to the next new
+        /// path (default true). False closes each one. Linux ignores it.
+        public var reusePathSockets: Bool = true
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 
