@@ -53,8 +53,9 @@ public struct QUICConfiguration: Sendable, Hashable {
     /// (default `H3_REQUEST_REJECTED`, 0x10b).
     public var rejectedStreamErrorCode: UInt64
     /// Engine threads per listener for the ngtcp2 transport (Linux), each with its own UDP
-    /// socket on the port (`SO_REUSEPORT`) and its own connections (#0186). 0 means one per
-    /// active processor. At most 255. Network.framework (macOS) ignores it.
+    /// socket on the port (`SO_REUSEPORT`) and its own connections (#0186). 0, the default
+    /// (#0212), means one per core: as many as the event loops. At most 255. Network.framework
+    /// (macOS) ignores it, and macOS's ngtcp2 transport runs one engine.
     public var engineThreads: Int
 
     public init(
@@ -69,7 +70,7 @@ public struct QUICConfiguration: Sendable, Hashable {
         sendChunkSize: Int = 64 << 10,
         pendingStreamLimit: Int? = nil,
         rejectedStreamErrorCode: UInt64 = 0x10b,
-        engineThreads: Int = 1
+        engineThreads: Int = 0
     ) {
         precondition((0...255).contains(engineThreads), "engineThreads must be 0...255")
         precondition(!alpn.isEmpty, "alpn must not be empty")

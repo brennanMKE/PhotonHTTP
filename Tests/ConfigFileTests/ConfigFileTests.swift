@@ -250,8 +250,10 @@ import Testing
     @Test func http3EngineKeys() throws {
         let tls = #""tls": {"identity": "a.p12", "password": "p"}"#
         let defaults = try #require(try parse("{\(tls), \"http3\": true}").settings.http3)
-        #expect(defaults.engineThreads == 1)
+        #expect(defaults.engineThreads == 0)   // #0212: one per core
+        #expect(ServerSettings.HTTP3Settings().engineThreads == 0)
         #expect(defaults.engine == .platformDefault)
+        #expect(try parse("{\(tls), \"http3\": {\"engineThreads\": 1}}").settings.http3?.engineThreads == 1)
         let file = try parse("{\(tls), \"http3\": {\"engine\": \"ngtcp2\", \"engineThreads\": 0}}")
         #expect(file.warnings.isEmpty, "\(file.warnings)")
         #expect(file.settings.http3?.engine == .ngtcp2)

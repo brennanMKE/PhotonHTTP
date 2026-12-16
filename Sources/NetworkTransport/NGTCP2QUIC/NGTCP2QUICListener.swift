@@ -15,7 +15,7 @@ import Synchronization
 /// `photon` use either unchanged.
 ///
 /// ``QUICConfiguration/engineThreads`` ``NGTCP2QUICEngine`` threads each own a UDP socket on the port
-/// and the connections they accepted (one by default; #0186). A connection is handed
+/// and the connections they accepted (#0186; one per core by default, #0212). A connection is handed
 /// over once its handshake completes; at most ``Configuration/pendingConnectionLimit`` per
 /// engine wait to be taken, and one beyond that is closed with
 /// ``Configuration/closeApplicationError``.
@@ -79,11 +79,19 @@ public final class NGTCP2QUICListener: Sendable {
         self.acceptQueue = BoundedAsyncQueue(capacity: configuration.pendingConnectionLimit)
     }
 
-    /// Engine threads to run: ``QUICConfiguration/engineThreads``, 0 meaning one per processor.
+    /// Engine threads to run: ``QUICConfiguration/engineThreads``, 0 (the default) meaning one
+    /// per core.
+    ///
+    /// #0212: one per core is the same count as the event loops (``WorkerIndices/loopCount``,
+    /// active processors capped at ``WorkerThread/capacity``), so HTTP/3 uses every core the
+    /// way TCP does; a single engine capped default-config h3 at one core. No higher cap: an
+    /// engine that has no datagrams sleeps in `poll`, and the kernel's `SO_REUSEPORT` hash
+    /// spreads connections over all of them. Engines past the free worker indices still run,
+    /// only without per-worker caches (``WorkerIndices/borrow()``).
     var engineCount: Int {
         #if os(Linux)
         let requested = configuration.quic.engineThreads
-        return requested > 0 ? requested : min(255, max(1, Int(sysconf(Int32(_SC_NPROCESSORS_ONLN)))))
+        return requested > 0 ? requested : min(255, WorkerIndices.loopCount)
         #else
         // Darwin's SO_REUSEPORT does not spread UDP datagrams across sockets (the newest socket
         // gets them all), so extra engines would sit idle: one engine until macOS has its own
