@@ -186,7 +186,7 @@ extension FileRegion {
                              _ offset: Int64) -> Int {
         #if os(Linux)
         var vector = iovec(iov_base: tail.baseAddress, iov_len: count)
-        while true {
+        while let preadv2 = Self.preadv2 {
             let n = preadv2(file.rawValue, &vector, 1, off_t(offset), Self.rwfNoWait)
             if n >= 0 { return n }
             switch errno {
@@ -205,6 +205,15 @@ extension FileRegion {
     #if os(Linux)
     /// `RWF_NOWAIT` (linux/fs.h): fail with `EAGAIN` rather than wait for I/O.
     static let rwfNoWait: Int32 = 0x0000_0008
+
+    typealias PReadV2 = @convention(c) (Int32, UnsafePointer<iovec>?, Int32, off_t, Int32) -> Int
+
+    /// glibc's `preadv2` (2.26+), looked up once: Swift's Glibc module does not import it
+    /// (it is declared only under `_GNU_SOURCE`). `nil` without it: the per-thread guess.
+    nonisolated(unsafe) static let preadv2: PReadV2? = {
+        guard let handle = dlopen(nil, RTLD_NOW), let symbol = dlsym(handle, "preadv2") else { return nil }
+        return unsafeBitCast(symbol, to: PReadV2.self)
+    }()
     #endif
 
     /// `pread` retried on `EINTR`; the count read, or `-errno`.
