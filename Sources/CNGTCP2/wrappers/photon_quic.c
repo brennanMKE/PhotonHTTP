@@ -15,6 +15,9 @@
 #include <openssl/pkcs12.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <pthread.h>
 
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
 /// Secret for stateless reset tokens (RFC 9000 §10.3), random per process.
@@ -30,6 +33,193 @@ ngtcp2_tstamp photon_quic_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (ngtcp2_tstamp)ts.tv_sec * NGTCP2_SECONDS + (ngtcp2_tstamp)ts.tv_nsec;
+}
+
+// MARK: HKDF (#0220)
+
+// ngtcp2's OpenSSL backend derives every QUIC secret, key, IV and header-protection key, and
+// every stateless reset token, with EVP_KDF "HKDF": per call a new KDF context, the digest
+// looked up by name, a new HMAC context and an OSSL_PARAM walk. A handshake makes about 40 of
+// those calls, and that plumbing, not the hashing, was most of their cost. These replace them
+// (ossl.c's wrapper renames the originals) with HMAC over a context each thread keeps per
+// digest: one EVP_MAC_init per HMAC, nothing fetched or allocated. Per thread, so nothing is
+// shared between engines. Anything unexpected (another digest, a failure) takes ngtcp2's path.
+
+int photon_ngtcp2_vendor_hkdf_extract(uint8_t *dest, const ngtcp2_crypto_md *md, const uint8_t *secret,
+                                      size_t secretlen, const uint8_t *salt, size_t saltlen);
+int photon_ngtcp2_vendor_hkdf_expand(uint8_t *dest, size_t destlen, const ngtcp2_crypto_md *md,
+                                     const uint8_t *secret, size_t secretlen, const uint8_t *info, size_t infolen);
+int photon_ngtcp2_vendor_hkdf(uint8_t *dest, size_t destlen, const ngtcp2_crypto_md *md, const uint8_t *secret,
+                              size_t secretlen, const uint8_t *salt, size_t saltlen, const uint8_t *info,
+                              size_t infolen);
+
+/// HMAC (fetched once per process; read-only afterwards) and the key that holds each thread's contexts.
+static EVP_MAC *photon_hmac_algorithm;
+static pthread_key_t photon_hmac_key;
+static pthread_once_t photon_hmac_once = PTHREAD_ONCE_INIT;
+/// Off for photon_quic_hkdf_selftest's reference run (thread-local, like the contexts).
+static _Thread_local int photon_hkdf_use_vendor;
+
+typedef struct {
+    const EVP_MD *md[2];
+    EVP_MAC_CTX *ctx[2];
+} photon_hmac_contexts;
+
+static void photon_hmac_contexts_free(void *pointer) {
+    photon_hmac_contexts *contexts = pointer;
+    for (int i = 0; i < 2; i++) EVP_MAC_CTX_free(contexts->ctx[i]);
+    free(contexts);
+}
+
+static void photon_hmac_setup(void) {
+    if (pthread_key_create(&photon_hmac_key, photon_hmac_contexts_free) != 0) return;
+    photon_hmac_algorithm = EVP_MAC_fetch(NULL, "HMAC", NULL);
+}
+
+/// This thread's HMAC context for `md` (SHA-256 or SHA-384, the TLS 1.3 QUIC suites' hashes), or NULL.
+static EVP_MAC_CTX *photon_hmac_context(const EVP_MD *md) {
+    if (md == NULL || photon_hkdf_use_vendor) return NULL;
+    pthread_once(&photon_hmac_once, photon_hmac_setup);
+    if (photon_hmac_algorithm == NULL) return NULL;
+    photon_hmac_contexts *contexts = pthread_getspecific(photon_hmac_key);
+    if (contexts == NULL) {
+        contexts = calloc(1, sizeof *contexts);
+        if (contexts == NULL) return NULL;
+        if (pthread_setspecific(photon_hmac_key, contexts) != 0) { free(contexts); return NULL; }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (contexts->md[i] == md) return contexts->ctx[i];
+    }
+    const char *name;
+    int slot;
+    if (EVP_MD_is_a(md, "SHA2-256")) { name = "SHA2-256"; slot = 0; }
+    else if (EVP_MD_is_a(md, "SHA2-384")) { name = "SHA2-384"; slot = 1; }
+    else return NULL;
+    if (contexts->ctx[slot] == NULL) {
+        EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(photon_hmac_algorithm);
+        if (ctx == NULL) return NULL;
+        OSSL_PARAM params[] = {
+            OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)name, 0),
+            OSSL_PARAM_construct_end(),
+        };
+        if (EVP_MAC_CTX_set_params(ctx, params) != 1) { EVP_MAC_CTX_free(ctx); return NULL; }
+        contexts->ctx[slot] = ctx;
+    }
+    // Another EVP_MD object for the same digest (EVP_sha256() and a fetched one) shares the slot.
+    contexts->md[slot] = md;
+    return contexts->ctx[slot];
+}
+
+/// HMAC(key, a || b || c) into `out` (at least the digest's size). 0 on success.
+static int photon_hmac(EVP_MAC_CTX *ctx, size_t mdlen, uint8_t *out, const uint8_t *key, size_t keylen,
+                       const uint8_t *a, size_t alen, const uint8_t *b, size_t blen,
+                       const uint8_t *c, size_t clen) {
+    // An empty key is the same as a zero key of any length up to the block size (RFC 2104), and
+    // EVP_MAC_init with no key would reuse the previous one.
+    static const uint8_t zeros[64];
+    if (keylen == 0) { key = zeros; keylen = mdlen; }
+    size_t written = 0;
+    if (EVP_MAC_init(ctx, key, keylen, NULL) != 1) return -1;
+    if (alen > 0 && EVP_MAC_update(ctx, a, alen) != 1) return -1;
+    if (blen > 0 && EVP_MAC_update(ctx, b, blen) != 1) return -1;
+    if (clen > 0 && EVP_MAC_update(ctx, c, clen) != 1) return -1;
+    if (EVP_MAC_final(ctx, out, &written, 64) != 1 || written != mdlen) return -1;
+    return 0;
+}
+
+static int photon_hkdf_expand_with(EVP_MAC_CTX *ctx, size_t mdlen, uint8_t *dest, size_t destlen,
+                                   const uint8_t *prk, size_t prklen, const uint8_t *info, size_t infolen) {
+    if (destlen > 255 * mdlen) return -1;
+    uint8_t block[64];
+    size_t blocklen = 0;
+    uint8_t counter = 1;
+    int rv = 0;
+    for (size_t done = 0; done < destlen; counter++) {
+        if (photon_hmac(ctx, mdlen, block, prk, prklen, block, blocklen, info, infolen, &counter, 1) != 0) {
+            rv = -1;
+            break;
+        }
+        blocklen = mdlen;
+        size_t n = destlen - done < mdlen ? destlen - done : mdlen;
+        memcpy(dest + done, block, n);
+        done += n;
+    }
+    OPENSSL_cleanse(block, sizeof block);
+    return rv;
+}
+
+int ngtcp2_crypto_hkdf_extract(uint8_t *dest, const ngtcp2_crypto_md *md, const uint8_t *secret,
+                               size_t secretlen, const uint8_t *salt, size_t saltlen) {
+    EVP_MAC_CTX *ctx = photon_hmac_context(md->native_handle);
+    size_t mdlen = ctx ? (size_t)EVP_MD_get_size(md->native_handle) : 0;
+    if (ctx != NULL && photon_hmac(ctx, mdlen, dest, salt, saltlen, secret, secretlen, NULL, 0, NULL, 0) == 0) return 0;
+    return photon_ngtcp2_vendor_hkdf_extract(dest, md, secret, secretlen, salt, saltlen);
+}
+
+int ngtcp2_crypto_hkdf_expand(uint8_t *dest, size_t destlen, const ngtcp2_crypto_md *md, const uint8_t *secret,
+                              size_t secretlen, const uint8_t *info, size_t infolen) {
+    EVP_MAC_CTX *ctx = photon_hmac_context(md->native_handle);
+    size_t mdlen = ctx ? (size_t)EVP_MD_get_size(md->native_handle) : 0;
+    if (ctx != NULL && photon_hkdf_expand_with(ctx, mdlen, dest, destlen, secret, secretlen, info, infolen) == 0) return 0;
+    return photon_ngtcp2_vendor_hkdf_expand(dest, destlen, md, secret, secretlen, info, infolen);
+}
+
+int ngtcp2_crypto_hkdf(uint8_t *dest, size_t destlen, const ngtcp2_crypto_md *md, const uint8_t *secret,
+                       size_t secretlen, const uint8_t *salt, size_t saltlen, const uint8_t *info, size_t infolen) {
+    EVP_MAC_CTX *ctx = photon_hmac_context(md->native_handle);
+    if (ctx != NULL) {
+        size_t mdlen = (size_t)EVP_MD_get_size(md->native_handle);
+        uint8_t prk[64];
+        int rv = photon_hmac(ctx, mdlen, prk, salt, saltlen, secret, secretlen, NULL, 0, NULL, 0);
+        if (rv == 0) rv = photon_hkdf_expand_with(ctx, mdlen, dest, destlen, prk, mdlen, info, infolen);
+        OPENSSL_cleanse(prk, sizeof prk);
+        if (rv == 0) return 0;
+    }
+    return photon_ngtcp2_vendor_hkdf(dest, destlen, md, secret, secretlen, salt, saltlen, info, infolen);
+}
+
+int photon_quic_hkdf_selftest(void) {
+    static const char *names[] = {"SHA2-256", "SHA2-384"};
+    static const size_t lengths[] = {1, 12, 16, 32, 33, 48, 64, 100};
+    int mismatches = 0;
+    uint8_t secret[80], salt[40], info[60], fast[100], reference[100];
+    for (int d = 0; d < 2; d++) {
+        EVP_MD *digest = EVP_MD_fetch(NULL, names[d], NULL);
+        if (digest == NULL) return -1;
+        ngtcp2_crypto_md md;
+        md.native_handle = digest;
+        for (size_t round = 0; round < sizeof lengths / sizeof lengths[0]; round++) {
+            size_t length = lengths[round];
+            size_t secretlen = round * 9 % sizeof secret + 1;
+            size_t saltlen = round % 3 == 0 ? 0 : round * 5 % sizeof salt;
+            size_t infolen = round * 7 % sizeof info;
+            if (RAND_bytes(secret, sizeof secret) != 1 || RAND_bytes(salt, sizeof salt) != 1 ||
+                RAND_bytes(info, sizeof info) != 1) {
+                EVP_MD_free(digest);
+                return -1;
+            }
+            size_t mdlen = (size_t)EVP_MD_get_size(digest);
+            for (int kind = 0; kind < 3; kind++) {
+                int a, b;
+                photon_hkdf_use_vendor = 0;
+                if (kind == 0) a = ngtcp2_crypto_hkdf_extract(fast, &md, secret, secretlen, salt, saltlen);
+                else if (kind == 1) a = ngtcp2_crypto_hkdf_expand(fast, length, &md, secret, secretlen, info, infolen);
+                else a = ngtcp2_crypto_hkdf(fast, length, &md, secret, secretlen, salt, saltlen, info, infolen);
+                photon_hkdf_use_vendor = 1;
+                if (kind == 0) b = photon_ngtcp2_vendor_hkdf_extract(reference, &md, secret, secretlen, salt, saltlen);
+                else if (kind == 1) b = photon_ngtcp2_vendor_hkdf_expand(reference, length, &md, secret, secretlen, info, infolen);
+                else b = photon_ngtcp2_vendor_hkdf(reference, length, &md, secret, secretlen, salt, saltlen, info, infolen);
+                photon_hkdf_use_vendor = 0;
+                size_t compared = kind == 0 ? mdlen : length;
+                if (a != 0 || b != 0 || memcmp(fast, reference, compared) != 0) mismatches++;
+            }
+        }
+        EVP_MD_free(digest);
+    }
+    // The fast path really ran (not the fallback): this thread has a SHA-256 context.
+    photon_hmac_contexts *contexts = pthread_getspecific(photon_hmac_key);
+    if (contexts == NULL || contexts->ctx[0] == NULL) return -1;
+    return mismatches;
 }
 
 // MARK: TLS context
@@ -338,6 +528,8 @@ void photon_quic_conn_free(photon_quic_conn *conn) {
 }
 
 #else // OpenSSL older than 3.5: no QUIC TLS API
+
+int photon_quic_hkdf_selftest(void) { return -1; }
 
 int photon_quic_global_init(void) { return -1; }
 ngtcp2_tstamp photon_quic_now(void) {
