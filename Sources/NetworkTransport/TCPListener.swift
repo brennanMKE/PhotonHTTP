@@ -98,34 +98,12 @@ public final class TCPListener: Sendable {
     /// Binds and starts listening; returns the bound port once the listener is ready.
     @discardableResult
     public func start() async throws -> UInt16 {
-        let alreadyStarted = core.state.withLock { state in
-            defer { state.started = true }
-            return state.started
-        }
-        if !alreadyStarted { listener.start(queue: queue) }
-        try await withTaskCancellationHandler {
-            try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Void, any Error>) in
-                let immediate: Result<Void, any Error>? = core.state.withLock { state in
-                    switch state.phase {
-                    case .ready: return .success(())
-                    case .failed(let error): return .failure(error)
-                    case .closed: return .failure(TransportError.closed)
-                    case .setup:
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        state.readyWaiters.append(continuation)
-                        return nil
-                    }
-                }
-                if let immediate { continuation.resume(with: immediate) }
-            }
-        } onCancel: {
-            listener.cancel()
-        }
-        return core.state.withLock { $0.port }
+        try await core.accept.start({ [listener, queue] in listener.start(queue: queue) },
+                                    onCancel: { [listener] in listener.cancel() })
     }
 
     /// The bound port (0 until the listener is ready).
-    public var port: UInt16 { core.state.withLock { $0.port } }
+    public var port: UInt16 { core.accept.read { $0.port } }
 
     /// The bound address (`nil` until the listener is ready).
     public var localAddress: TransportAddress? {
@@ -134,37 +112,29 @@ public final class TCPListener: Sendable {
     }
 
     /// Connections cancelled because the pending-accept queue was full.
-    public var rejectedConnectionCount: Int { core.state.withLock { $0.rejected } }
+    public var rejectedConnectionCount: Int { core.accept.read { $0.rejected } }
 
     /// Accepted connections whose TCP or TLS handshake failed, or that were reset by the
     /// handshake timeout (TLS only). They never reach ``connections``.
-    public var failedHandshakeCount: Int { core.state.withLock { $0.failedHandshakes } }
+    public var failedHandshakeCount: Int { core.accept.read { _ in core.failedHandshakes } }
 
     /// Connections handed over by Network.framework and not yet taken by ``connections``.
-    public var pendingConnectionCount: Int {
-        core.state.withLock { $0.pendingCount }
-    }
+    public var pendingConnectionCount: Int { core.accept.read { $0.pendingCount } }
 
     /// Accepted connections, ready to use, in arrival order. One consumer at a time. Iteration
-    /// ends when the listener is closed and throws if it fails.
+    /// ends when the listener is closed and throws if it fails, or returns `nil` after
+    /// ``detach()``.
     public var connections: Connections { Connections(core: core) }
 
     /// Stops listening, cancels connections not yet taken, and ends ``connections``.
     /// Connections already taken are unaffected. Idempotent.
     public func close() async {
-        let (pending, first) = core.markClosed()
+        let (pending, first) = await core.accept.markClosed()
         for transport in pending {
             await transport.close(.shutdown)
         }
         guard first else { return }
-        await withUnsafeContinuation { (continuation: UnsafeContinuation<Void, Never>) in
-            let done = core.state.withLock { state -> Bool in
-                if state.didCancel { return true }
-                state.cancelWaiters.append(continuation)
-                return false
-            }
-            if done { continuation.resume() } else { listener.cancel() }
-        }
+        await core.accept.waitUntilCancelled { [listener] in listener.cancel() }
     }
 
     // MARK: Connections
@@ -176,17 +146,18 @@ public final class TCPListener: Sendable {
         public typealias Failure = any Error
         let core: Core
 
-        public func makeAsyncIterator() -> Iterator { Iterator(core: core) }
+        public func makeAsyncIterator() -> Iterator { Iterator(core: core, epoch: core.accept.currentEpoch) }
 
         public struct Iterator: AsyncIteratorProtocol {
             let core: Core
+            let epoch: UInt64
 
             public mutating func next() async throws -> TCPTransport? {
-                try await core.next()
+                try await core.accept.next(epoch: epoch)
             }
 
             public mutating func next(isolation actor: isolated (any Actor)?) async throws -> TCPTransport? {
-                try await core.next()
+                try await core.accept.next(epoch: epoch)
             }
         }
     }
@@ -194,92 +165,53 @@ public final class TCPListener: Sendable {
 
 // MARK: - Core
 
+extension TCPListener: DetachableListener {
+    /// Ends the current ``connections`` iteration (its `next()` returns `nil`) without closing
+    /// the listener; a new iterator continues with the connections that follow (#0144).
+    public func detach() { core.accept.detach() }
+}
+
 extension TCPListener {
-    enum Phase {
-        case setup
-        case ready
-        case failed(TransportError)
-        case closed
-    }
-
-    final class Core: Sendable {
-        struct State {
-            var phase: Phase = .setup
-            var started = false
-            var port: UInt16 = 0
-            var readyWaiters: [UnsafeContinuation<Void, any Error>] = []
-            /// Accepted connections still in the handshake, keyed by identity (holding them
-            /// keeps them alive).
-            var preparing: [ObjectIdentifier: TCPTransport] = [:]
-            /// Ready connections not yet taken; `ready[readyHead...]` is the queue.
-            var ready: [TCPTransport] = []
-            var readyHead = 0
-            var consumer: UnsafeContinuation<TCPTransport?, any Error>?
-            var rejected = 0
-            var failedHandshakes = 0
-            var closeCalled = false
-            var didCancel = false
-            var cancelWaiters: [UnsafeContinuation<Void, Never>] = []
-
-            var pendingCount: Int { preparing.count + ready.count - readyHead }
-
-            mutating func popReady() -> TCPTransport? {
-                guard readyHead < ready.count else { return nil }
-                let transport = ready[readyHead]
-                readyHead += 1
-                if readyHead == ready.count {
-                    ready.removeAll(keepingCapacity: true)
-                    readyHead = 0
-                } else if readyHead >= 32 && readyHead * 2 >= ready.count {
-                    ready.removeFirst(readyHead)
-                    readyHead = 0
-                }
-                return transport
-            }
-        }
-
-        let state: Mutex<State>
-        let limit: Int
+    /// The listener's accept state, confined to its queue (#0208): `newConnectionHandler`, the
+    /// handshake timers and each connection's settle hop all run there, so nothing per
+    /// connection takes a lock.
+    final class Core: @unchecked Sendable {
+        // @unchecked: `failedHandshakes` is touched only on `accept.queue`.
+        let accept: NWAcceptQueue<TCPTransport>
+        /// Accepted connections whose handshake failed or timed out (on the queue).
+        var failedHandshakes = 0
         /// TLS only: how long a connection may stay in the handshake.
         let handshakeTimeout: Duration?
-        /// The listener's queue, for the handshake timers.
-        let queue: DispatchQueue
+        var queue: DispatchQueue { accept.queue }
 
         static let log = Logger(subsystem: "PhotonHTTP", category: "TLS")
 
         init(limit: Int, handshakeTimeout: Duration?, queue: DispatchQueue) {
-            self.limit = limit
             self.handshakeTimeout = handshakeTimeout
-            self.queue = queue
-            state = Mutex(State())
+            accept = NWAcceptQueue(queue: queue, limit: limit)
         }
 
-        // MARK: Accept
+        // MARK: Accept (on the listener queue)
 
         /// `newConnectionHandler`: admit the connection into the bounded queue or cancel it.
         func accept(_ connection: NWConnection) {
             let handedOverAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let admitted = state.withLock { state -> Bool in
-                guard case .ready = state.phase, !state.closeCalled, state.pendingCount < limit else {
-                    state.rejected += 1
-                    return false
-                }
-                return true
-            }
-            guard admitted else {
+            guard accept.admit() else {
                 connection.cancel()
                 return
             }
-            let box = SettleBox()
+            let box = NWSettleBox()
             let transport = TCPTransport(connection: connection, failsWhileWaiting: false) { [self] failure in
-                self.settled(box.id, failure: failure)
+                // On the connection's own queue: hop to the listener queue, which owns the
+                // accept state (#0208).
+                queue.async { self.settled(box.id, failure: failure) }
             }
-            let id = ObjectIdentifier(transport)
-            box.set(id)
+            box.id = ObjectIdentifier(transport)
             transport.core.state.withLock { $0.handedOverAt = handedOverAt }
-            state.withLock { $0.preparing[id] = transport }
+            accept.prepare(transport)
             transport.startConnection()
             if let handshakeTimeout {
+                let id = ObjectIdentifier(transport)
                 let (seconds, attoseconds) = handshakeTimeout.components
                 let nanoseconds = Int(clamping: seconds) &* 1_000_000_000 &+ Int(attoseconds / 1_000_000_000)
                 queue.asyncAfter(deadline: .now() + .nanoseconds(nanoseconds)) { [weak self] in
@@ -291,7 +223,7 @@ extension TCPListener {
         /// The handshake timer fired: reset the connection if it is still in the handshake.
         /// Its `.cancelled` state then settles it as failed.
         private func handshakeTimedOut(_ id: ObjectIdentifier) {
-            guard let transport = state.withLock({ $0.preparing[id] }) else { return }
+            guard let transport = accept.preparingElement(id) else { return }
             let remote = transport.connection.endpoint
             Self.log.info("TLS handshake with \(String(describing: remote), privacy: .public) timed out; closing")
             transport.core.state.withLock { $0.handshakeTimedOut = true }
@@ -300,128 +232,30 @@ extension TCPListener {
 
         /// An accepted connection became ready (hand it over) or failed (drop it).
         private func settled(_ id: ObjectIdentifier?, failure: TransportError?) {
-            guard let id else { return }
-            let handoff = state.withLock { state -> (UnsafeContinuation<TCPTransport?, any Error>, TCPTransport)? in
-                guard let transport = state.preparing.removeValue(forKey: id) else { return nil }
-                if failure != nil, !state.closeCalled {
-                    let timedOut = transport.core.state.withLock { $0.handshakeTimedOut }
-                    state.failedHandshakes += 1
-                    if !timedOut, let failure {
-                        // Logged outside the hot path: a failed handshake is per connection.
-                        let remote = transport.connection.endpoint
-                        Self.log.info("handshake with \(String(describing: remote), privacy: .public) failed: \(String(describing: failure), privacy: .public); closing")
-                    }
+            guard let id, let transport = accept.removePreparing(id) else { return }
+            if let failure {
+                guard !accept.closeCalled else { return }
+                failedHandshakes += 1
+                let timedOut = transport.core.state.withLock { $0.handshakeTimedOut }
+                if !timedOut {
+                    // Logged outside the hot path: a failed handshake is per connection.
+                    let remote = transport.connection.endpoint
+                    Self.log.info("handshake with \(String(describing: remote), privacy: .public) failed: \(String(describing: failure), privacy: .public); closing")
                 }
-                guard failure == nil, !state.closeCalled else { return nil }
-                if let consumer = state.consumer {
-                    state.consumer = nil
-                    return (consumer, transport)
-                }
-                state.ready.append(transport)
-                return nil
+                return
             }
-            if let (consumer, transport) = handoff { consumer.resume(returning: transport) }
-        }
-
-        // MARK: Consume
-
-        func next() async throws -> TCPTransport? {
-            try await withTaskCancellationHandler {
-                try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<TCPTransport?, any Error>) in
-                    let immediate: Result<TCPTransport?, any Error>? = state.withLock { state in
-                        if let transport = state.popReady() { return .success(transport) }
-                        if state.closeCalled { return .success(nil) }
-                        switch state.phase {
-                        case .failed(let error): return .failure(error)
-                        case .closed: return .success(nil)
-                        case .setup, .ready: break
-                        }
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        precondition(state.consumer == nil, "TCPListener.connections: concurrent next() calls")
-                        state.consumer = continuation
-                        return nil
-                    }
-                    if let immediate { continuation.resume(with: immediate) }
-                }
-            } onCancel: {
-                let consumer = state.withLock { state in
-                    defer { state.consumer = nil }
-                    return state.consumer
-                }
-                consumer?.resume(throwing: CancellationError())
-            }
-        }
-
-        // MARK: Close
-
-        /// Returns the connections not yet taken and whether this was the first close.
-        func markClosed() -> ([TCPTransport], Bool) {
-            let taken = state.withLock { state -> ([TCPTransport], UnsafeContinuation<TCPTransport?, any Error>?, Bool) in
-                let first = !state.closeCalled
-                state.closeCalled = true
-                var pending = Array(state.preparing.values)
-                pending += state.ready[state.readyHead...]
-                state.preparing = [:]
-                state.ready = []
-                state.readyHead = 0
-                defer { state.consumer = nil }
-                return (pending, state.consumer, first)
-            }
-            taken.1?.resume(returning: nil)
-            return (taken.0, taken.2)
+            accept.deliver(transport)
         }
 
         // MARK: State
 
         func handle(_ newState: NWListener.State, listener: NWListener?) {
-            switch newState {
-            case .ready:
-                let port = listener?.port?.rawValue ?? 0
-                let waiters = state.withLock { state in
-                    if case .setup = state.phase { state.phase = .ready }
-                    state.port = port
-                    defer { state.readyWaiters = [] }
-                    return state.readyWaiters
-                }
-                for waiter in waiters { waiter.resume() }
-            case .waiting(let error), .failed(let error):
-                // A listener that cannot bind (address in use, not permitted) waits or fails;
-                // either way it is not serving, so report the failure and stop.
-                let mapped = TransportError(error)
-                let (waiters, consumer) = state.withLock { state in
-                    state.phase = .failed(mapped)
-                    defer { state.readyWaiters = []; state.consumer = nil }
-                    return (state.readyWaiters, state.consumer)
-                }
-                for waiter in waiters { waiter.resume(throwing: mapped) }
-                consumer?.resume(throwing: mapped)
-                listener?.cancel()
-            case .cancelled:
-                let (readyWaiters, consumer, cancelWaiters) = state.withLock { state in
-                    if case .failed = state.phase {} else { state.phase = .closed }
-                    state.didCancel = true
-                    defer { state.readyWaiters = []; state.consumer = nil; state.cancelWaiters = [] }
-                    return (state.readyWaiters, state.consumer, state.cancelWaiters)
-                }
-                for waiter in readyWaiters { waiter.resume(throwing: TransportError.closed) }
-                consumer?.resume(returning: nil)
-                for waiter in cancelWaiters { waiter.resume() }
+            accept.handle(newState, listener: listener)
+            if case .cancelled = newState {
                 listener?.stateUpdateHandler = nil
                 listener?.newConnectionHandler = nil
-            case .setup:
-                break
-            @unknown default:
-                break
             }
         }
-    }
-
-    /// Carries a transport's identity into its own settle callback, which is created before
-    /// the transport exists. Written once, before the connection starts.
-    final class SettleBox: Sendable {
-        private let storage = Mutex<ObjectIdentifier?>(nil)
-        var id: ObjectIdentifier? { storage.withLock { $0 } }
-        func set(_ id: ObjectIdentifier) { storage.withLock { $0 = id } }
     }
 }
 #endif

@@ -92,8 +92,15 @@ public struct ProtocolRegistry: Sendable {
         protocols.firstIndex { type(of: $0).alpnTokens.contains(token) }
     }
 
-    /// Picks the protocol for `transport` and runs it until the connection ends.
+    /// Picks the protocol for `transport` and runs it until the connection ends. Off the event
+    /// loops (Network.framework TLS), the connection's timeouts use its own timers (#0208).
     public func serve<T: ByteStreamTransport, H: HTTPHandler>(
+        _ transport: T, handler: H, context: ConnectionContext
+    ) async {
+        await LoopTimer.withConnectionTimers { await serveConnection(transport, handler: handler, context: context) }
+    }
+
+    private func serveConnection<T: ByteStreamTransport, H: HTTPHandler>(
         _ transport: T, handler: H, context: ConnectionContext
     ) async {
         var context = context

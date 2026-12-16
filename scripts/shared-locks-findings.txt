@@ -9,19 +9,11 @@
 
 # --- Event loops and accept (macOS kqueue and Linux epoll)
 
-# --- Network.framework listeners (macOS TLS h1/h2, QUIC, transport: nw)
-Sources/NetworkTransport/TCPListener.swift|TCPListener.Core.state  one per listener: ~4 takes per connection (accept x2 on the listener queue, settled from the connection's own NW queue, handshake timer, the acceptor's next()).
-Sources/NetworkTransport/QUICListener.swift|QUICListener.Core.state  one per listener: ~4 takes per QUIC connection from the listener queue, each connection's queue and the acceptor.
-Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed NW listener: ~3 takes per accepted connection by the accept loop and the relay task.
-Sources/NetworkTransport/TLSIdentity.swift|TLSIdentityStore.current  one per TLS configuration, shared by the TCP and QUIC listeners: the challenge block reads it under the lock on every TLS and QUIC handshake (per connection).
-
-# --- TLS and QUIC on Linux
-Sources/NetworkTransport/OpenSSLIdentity.swift|TLSIdentityStore.current  one per TLS configuration: every TLS handshake (TLSSocketTransport.runHandshake) and every new QUIC connection (NGTCP2QUICEngine.currentTLSContext) reads it under the lock, from all loops and engines.
+# --- Listener hand-over (#0144)
+Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed listener that is not a DetachableListener (the Network.framework listeners detach themselves and skip the relay since #0208): the Unix-socket and ngtcp2 QUIC listeners of a restartable entry. ~3 takes per accepted connection by the accept loop and the relay task. Fix: native detach for those listeners (ngtcp2: with #0206 per-engine accept).
 
 # --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
 
-# --- Timers off the event loops
-Sources/HTTPCore/LoopTimer.swift|TimerShard.mutex  min(cores, 64) shards picked by task hash, not by connection: every off-loop sleep (add, cancel, expiry) of HTTP/1, HTTP/2, HTTP/3 and sniff timeouts on macOS Network.framework TLS and QUIC takes a lock other connections share. Striping (rule 4) is not a fix.
 
 # --- Components
 Sources/Proxy/UpstreamPool.swift|UpstreamPools.Capped.state  one per proxy client: taken at checkout and checkin of every proxied request whose mount sets pool.maxConnections (opt-in; uncapped pools are per thread since #0207). Owner decision (#0207): the cap promises the upstream a server-wide connection limit with a FIFO queue, which needs one count every thread sees; per-thread budgets would strand capacity. Kept until the owner decides.

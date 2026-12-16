@@ -100,6 +100,13 @@ Sources/HTTPCore/HandoffRing.swift|InboundRings.Slot.ring  per (producer, loop) 
 Sources/HTTPCore/HandoffRing.swift|InboundRings.registered  per loop: bumped once per (producer, loop) pair when a ring is made; the loop loads it once per round (#0209).
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.flag  startup-reload-shutdown: written once by trigger(); per request a load of a line nobody writes.
 Sources/HTTPCore/ConnectionProtocol.swift|ShutdownSignal.single  per connection: server-wide signals use init(perShard:); single-list signals belong to one connection or stream.
+Sources/HTTPCore/LoopTimer.swift|ConnectionTimers.earliest  per connection (#0208): the connection's deadline word; written under its own lock by its own sleeps, read by its shard's thread at each scan.
+Sources/HTTPCore/LoopTimer.swift|ConnectionTimers.state  per connection (#0208): its pending off-loop sleeps; its own tasks per sleep and cancel, its shard's thread only when one of its deadlines is due.
+Sources/HTTPCore/LoopTimer.swift|TimerShard.inbox  per shard, registration only (#0208, #0187's open/close registration): one CAS push when a connection makes its first off-loop sleep (and again only if it sleeps after its shard dropped it); never per sleep. Sleeps outside any connection scope (HTTPClient, tests) register per sleep; server connections are bound in ProtocolRegistry.serve and HTTP3.run.
+Sources/HTTPCore/LoopTimer.swift|TimerShard.plannedWake  per shard: written by the shard's thread twice per wake; a sleep only loads it (no write), and only when it lowers its own connection's earliest deadline.
+Sources/HTTPCore/LoopTimer.swift|TimerShard.registeredCount  off request path: written by the shard's thread after each scan, read by tests.
+Sources/HTTPCore/LoopTimer.swift|TimerShard.running  per shard: loaded at a connection's registration, changed at thread start and exit.
+Sources/HTTPCore/LoopTimer.swift|TimerShard.wakeRequested  per shard: set only by a sleep whose deadline precedes the shard's planned wake (rare: timeouts lie beyond the earliest pending one), reset by the thread once per wake.
 Sources/HTTPCore/LoopTimer.swift|TimerNode.state  per connection: one node per sleep; its task, its canceller and its wheel's owner.
 Sources/HTTPCore/Shards.swift|PerShard.Slot.lock  per shard: its own thread takes it; merges and resets take each in turn, rarely.
 Sources/HTTPCore/ThreadIndex.swift|ThreadIndex.allocator  off request path: taken once per non-worker thread at its first per-thread lookup and at thread exit (#0207; was StaticFiles' ReaderThread).
@@ -135,10 +142,9 @@ Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.closed  startup-reload-shutdown: start and close.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICListener.swift|NGTCP2QUICListener.engines  startup-reload-shutdown: the listener's shard list (#0186), written at start; read by port, once per accept loop (connections) and close. The engines never take it.
 Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICStreamTransport.swift|NGTCP2QUICStreamTransport.state  per stream: the stream's task and its engine.
+Sources/NetworkTransport/PublishedValue.swift|PublishedValue.head  startup-reload-shutdown (#0208): the TLS identity; CAS'd only by replace (reload, ACME renewal). Handshakes do one acquiring load, never a write or a lock.
 Sources/NetworkTransport/QUICConnection.swift|QUICConnection.Core.state  per connection: its own NW callbacks (own serial queue) and its tasks.
-Sources/NetworkTransport/QUICListener.swift|QUICListener.SettleBox.storage  per connection: one box per accepted group, written once, read at settle.
 Sources/NetworkTransport/QUICStreamTransport.swift|QUICStreamTransport.Core.state  per stream: that stream's NW callbacks and its task.
-Sources/NetworkTransport/TCPListener.swift|TCPListener.SettleBox.storage  per connection: one box per accepted connection, set once, read at settle.
 Sources/NetworkTransport/TCPTransport.swift|TCPTransport.Core.state  per connection: its NW callbacks on its own queue and its tasks.
 Sources/NetworkTransport/TLSSocketTransport.swift|TLSSocketTransport.state  per connection: one per TLS connection, only its tasks.
 Sources/NetworkTransport/TLSUnavailable.swift|TLSIdentityStore.current  off request path: builds without TLS; no handshake ever reads it.
