@@ -89,15 +89,11 @@ public final class NGTCP2QUICListener: Sendable {
     /// spreads connections over all of them. Engines past the free worker indices still run,
     /// only without per-worker caches (``WorkerIndices/borrow()``).
     var engineCount: Int {
-        #if os(Linux)
+        // macOS (#0214): Darwin's SO_REUSEPORT does not spread UDP datagrams over sockets, so
+        // engines share the port through per-connection connected sockets instead
+        // (NGTCP2QUICEngine+Darwin.swift).
         let requested = configuration.quic.engineThreads
         return requested > 0 ? requested : min(255, WorkerIndices.loopCount)
-        #else
-        // Darwin's SO_REUSEPORT does not spread UDP datagrams across sockets (the newest socket
-        // gets them all), so extra engines would sit idle: one engine until macOS has its own
-        // way to share the port (#0186).
-        return 1
-        #endif
     }
 
     /// Binds the UDP socket and starts the engine; returns the bound port.
@@ -105,6 +101,16 @@ public final class NGTCP2QUICListener: Sendable {
         if let running = engines.withLock({ $0.first }) { return running.port }
         if closed.withLock({ $0 }) { throw TransportError.closed }
         let count = engineCount
+        #if os(Linux)
+        let reusePort = count > 1, connected = false
+        func listens(_ shard: Int) -> Bool { true }
+        #else
+        // macOS (#0214): shard 0 alone listens; every client address gets its own connected
+        // socket, with one engine too (no per-datagram addresses: 25.7k → 35.6k req/s).
+        let connected = true
+        let reusePort = true
+        func listens(_ shard: Int) -> Bool { shard == 0 }
+        #endif
         var made: [NGTCP2QUICEngine] = []
         do {
             for shard in 0..<count {
@@ -113,7 +119,8 @@ public final class NGTCP2QUICListener: Sendable {
                                            port: made.first?.port ?? configuration.port, identityStore: identityStore,
                                            acceptQueue: acceptQueue, pendingConnectionLimit: configuration.pendingConnectionLimit,
                                            closeApplicationError: configuration.closeApplicationError,
-                                           shard: UInt8(shard), engineCount: count, reusePort: count > 1))
+                                           shard: UInt8(shard), engineCount: count, reusePort: reusePort,
+                                           listens: listens(shard), connectedSockets: connected))
             }
         } catch TransportError.failed(code: -1) {
             for engine in made { engine.closeUnstarted() }

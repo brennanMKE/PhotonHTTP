@@ -109,6 +109,23 @@ ssize_t photon_udp_recv(int fd, uint8_t *buffer, size_t length,
 ssize_t photon_udp_send(int fd, const uint8_t *buffer, size_t length,
                         const struct sockaddr *remote, socklen_t remote_length,
                         const struct sockaddr *local, socklen_t local_length);
+
+#if defined(__APPLE__)
+/// macOS (#0214): a non-blocking UDP socket bound to `local` (with SO_REUSEPORT, next to the
+/// listener) and connected to `remote`, so the kernel delivers that peer's datagrams to it
+/// instead of the listener. IPv4-mapped addresses use an AF_INET socket. -1 on failure (errno).
+int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_length,
+                                const struct sockaddr *remote, socklen_t remote_length);
+
+/// Receives one datagram on a socket from photon_udp_connected_socket. `*from_length` is 0 when
+/// it came from `peer`; otherwise `from` holds its real source (in `peer`'s family): a datagram
+/// queued between the socket's bind() and connect(), when it briefly received for every sender.
+ssize_t photon_udp_recv_connected(int fd, uint8_t *buffer, size_t length, const struct sockaddr_storage *peer,
+                                  struct sockaddr_storage *from, socklen_t *from_length);
+#endif
+
+/// Whether two socket addresses have the same family, address and port.
+int photon_sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b);
 #endif
 
 #endif

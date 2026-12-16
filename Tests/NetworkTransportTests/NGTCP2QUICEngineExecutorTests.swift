@@ -32,11 +32,7 @@ import Testing
         let listener = try Self.makeListener(engineThreads: 4)
         _ = try await listener.start()
         let engines = listener.engines.withLock { $0 }
-        #if os(Linux)
-        #expect(engines.count == 4)
-        #else
-        #expect(engines.count == 1)   // Darwin's SO_REUSEPORT does not spread UDP (see engineCount)
-        #endif
+        #expect(engines.count == 4)   // macOS too: connected sockets share the port (#0214)
         #expect(engines.map(\.shard) == (0..<engines.count).map { UInt8($0) })
         let indices = engines.compactMap(\.workerIndex)
         #expect(Set(indices).count == indices.count)
@@ -55,19 +51,15 @@ import Testing
     }
 
     /// #0212: the default engine count is one per core, the event loops' count; an explicit
-    /// `engineThreads` wins. macOS runs one engine whatever is asked.
+    /// `engineThreads` wins. macOS too since its engines share the port through connected
+    /// sockets (#0214).
     @Test func defaultEngineCountIsOnePerCore() throws {
         #expect(QUICConfiguration().engineThreads == 0)
         let byDefault = try Self.makeListener(engineThreads: nil)
         let explicit = try Self.makeListener(engineThreads: 3)
-        #if os(Linux)
         #expect(byDefault.engineCount == WorkerIndices.loopCount)
         #expect(byDefault.engineCount == max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity)))
         #expect(explicit.engineCount == 3)
-        #else
-        #expect(byDefault.engineCount == 1)
-        #expect(explicit.engineCount == 1)
-        #endif
     }
 
     /// An engine started when every worker index is taken has none (#0191 follow-up): its tasks

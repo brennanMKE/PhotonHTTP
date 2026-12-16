@@ -1,4 +1,5 @@
 #if canImport(Network) && NGTCP2 // macOS builds with the NGTCP2 trait (#0186)
+import Darwin
 import HTTPCore
 @testable import NetworkTransport
 import Testing
@@ -31,6 +32,121 @@ import Testing
         await client.close(applicationError: 0x100)
         await server.close(applicationError: 0x100)
         await listener.close()
+    }
+
+    /// #0214: macOS engines share the port through per-client connected sockets. Many short
+    /// connections opened at once (as a load generator's burst does) all complete, on every
+    /// engine: none is stuck behind a datagram the kernel queued on another client's socket
+    /// between its bind and connect, and each engine accepts some of them.
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 4])
+    func shortConnectionBurstsAllCompleteAcrossEngines(engines: Int) async throws {
+        let (identity, _) = try quicTestIdentity()
+        let quic = { var quic = testQUICConfiguration(); quic.engineThreads = engines; return quic }()
+        let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic), identity: identity)
+        let port = try await listener.start()
+        let acceptors = try listener.loopAcceptors()
+        let rounds = 4, burst = 24
+        // Each engine's acceptor echoes one stream per connection, on the engine, and returns
+        // how many connections it took; the client task returns -1.
+        let counts = try await withThrowingTaskGroup(of: Int.self) { group in
+            for acceptor in acceptors {
+                group.addTask(executorPreference: acceptor.executor) {
+                    var taken = 0
+                    try await withThrowingTaskGroup(of: Void.self) { connections in
+                        while try await acceptor.waitForConnection() {
+                            while let server = try await acceptor.accept() {
+                                taken += 1
+                                connections.addTask(executorPreference: acceptor.executor) {
+                                    let peer = try await acceptStream(server)
+                                    let request = try await receiveAll(peer)
+                                    try await peer.send(request, endOfStream: true)
+                                }
+                            }
+                        }
+                        try await connections.waitForAll()
+                    }
+                    return taken
+                }
+            }
+            group.addTask {
+                for round in 0..<rounds {
+                    try await withThrowingTaskGroup(of: Void.self) { clients in
+                        for index in 0..<burst {
+                            clients.addTask {
+                                let client = try await connectQUIC(port: port, quic: quic)
+                                let stream = try await client.openBidirectionalStream()
+                                let message = ByteBuffer(bytes: "r\(round)c\(index)".utf8)
+                                try await stream.send(message, endOfStream: true)
+                                #expect(try await receiveAll(stream) == message)
+                                await client.close(applicationError: 0x100)
+                            }
+                        }
+                        try await clients.waitForAll()
+                    }
+                }
+                await listener.close()
+                return -1
+            }
+            var counts: [Int] = []
+            for try await count in group where count >= 0 { counts.append(count) }
+            return counts
+        }
+        #expect(counts.reduce(0, +) == rounds * burst)
+        if engines > 1 { #expect(counts.filter { $0 > 0 }.count > 1, "connections spread over engines: \(counts)") }
+    }
+
+    /// #0214: a path socket is bound to the port before it is connected, and in between it is
+    /// the newest socket on the port, so Darwin queues every client's datagrams on it. One that
+    /// is not from the socket's peer keeps its real source, so the engine routes it by that
+    /// address instead of handing it to the path's connections.
+    @Test(.timeLimit(.minutes(1)))
+    func aPathSocketReportsDatagramsQueuedBeforeConnect() throws {
+        func udp(port: UInt16, reusePort: Bool) throws -> (fd: Int32, port: UInt16) {
+            let fd = socket(AF_INET, SOCK_DGRAM, 0)
+            try #require(fd >= 0)
+            if reusePort { _ = BSDSocket.setOption(fd, SOL_SOCKET, SO_REUSEPORT, 1) }
+            var address = try #require(BSDSocket.address(host: "127.0.0.1", port: port))
+            let length = BSDSocket.length(of: address)
+            let bound = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) }
+            }
+            try #require(bound == 0)
+            return (fd, try #require(BSDSocket.localAddress(fd)).port)
+        }
+        func send(_ from: Int32, _ text: String, to port: UInt16) throws {
+            var address = try #require(BSDSocket.address(host: "127.0.0.1", port: port))
+            let length = BSDSocket.length(of: address)
+            let sent = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(from, text, text.utf8.count, 0, $0, length) }
+            }
+            try #require(sent == text.utf8.count)
+        }
+        let listener = try udp(port: 0, reusePort: true)
+        let path = try udp(port: listener.port, reusePort: true)   // bound, not yet connected
+        let clientA = try udp(port: 0, reusePort: false)
+        let clientB = try udp(port: 0, reusePort: false)
+        defer { for fd in [listener.fd, path.fd, clientA.fd, clientB.fd] { close(fd) } }
+        try send(clientB.fd, "from B", to: listener.port)   // queued on the newest socket: `path`
+        usleep(20_000)
+        let peer = try #require(BSDSocket.address(host: "127.0.0.1", port: clientA.port))
+        var peerCopy = peer
+        let peerLength = BSDSocket.length(of: peer)
+        let connected = withUnsafePointer(to: &peerCopy) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(path.fd, $0, peerLength) }
+        }
+        try #require(connected == 0)
+        try send(clientA.fd, "from A", to: listener.port)
+        usleep(20_000)
+
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 2048, alignment: 16)
+        defer { buffer.deallocate() }
+        let first = NGTCP2QUICEngine.receivePathDatagram(path.fd, into: buffer, peer: peer)
+        #expect(first.count == 6)
+        let source = try #require(first.source, "a datagram from another client is not the peer's")
+        #expect(BSDSocket.transportAddress(source.0)?.port == clientB.port)
+        let second = NGTCP2QUICEngine.receivePathDatagram(path.fd, into: buffer, peer: peer)
+        #expect(second.count == 6)
+        #expect(second.source == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))

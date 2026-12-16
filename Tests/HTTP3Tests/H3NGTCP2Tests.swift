@@ -100,7 +100,8 @@ struct H3NGTCP2Tests {
         }
         let material = try TestIdentity.load()
         let identity = try TLSIdentity(pkcs12: material.pkcs12, password: TestIdentity.password)
-        let quic = QUICConfiguration(alpn: HTTP3.alpnTokens, idleTimeoutMilliseconds: 10_000)
+        // Four engines sharing the port through connected sockets (#0214).
+        let quic = QUICConfiguration(alpn: HTTP3.alpnTokens, idleTimeoutMilliseconds: 10_000, engineThreads: 4)
         let listener = try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0, quic: quic),
                                               identity: identity)
         let port = try await listener.start()
@@ -120,9 +121,9 @@ struct H3NGTCP2Tests {
             for _ in 0..<4 {
                 workers.insert(try await Self.ask(port: port, quic: quic, certificate: material.certificateDER))
             }
-            // One engine served everything, on its worker thread.
-            #expect(workers.count == 1, "\(workers)")
-            #expect(workers.first?.hasPrefix("worker=") == true && workers.first != "worker=none")
+            // Engines served everything, each on its own worker thread.
+            #expect((1...4).contains(workers.count), "\(workers)")
+            #expect(workers.allSatisfy { $0.hasPrefix("worker=") && $0 != "worker=none" }, "\(workers)")
             #expect(server.acceptedConnectionCount >= 4)
             // The acceptors took them: the listener-wide queue was never read.
             #expect(!listener.connectionsWereRead)
