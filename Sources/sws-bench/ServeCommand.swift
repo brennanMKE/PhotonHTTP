@@ -66,6 +66,8 @@ enum ServeCommand {
         with the body's length, anything else gets 200 text/plain. With --root, every request
         goes to StaticFiles (GET and HEAD only; other methods get 405).
 
+        PHOTON_BLOCKING_THREADS sets the blocking pool's thread count (#0205), as for photon.
+
         Prints "listening HOST:PORT" on stdout once bound. SIGINT/SIGTERM shut down gracefully.
 
         With --h3, serves HTTP/3 over QUIC instead (`sws-bench serve --h3 --help`).
@@ -103,6 +105,10 @@ enum ServeCommand {
         if argv.contains("--h3") { return try await H3ServeCommand.run(argv.filter { $0 != "--h3" }) }
         var args = try Arguments(argv, valueOptions: ["config", "host", "port", "transport", "max-connections", "drain-timeout", "body-size", "max-body-size", "root", "access-log", "access-log-format", "identity", "password", "websocket-echo"])
         if args.flag("help") == true { print(usage); return 0 }
+        // #0205: as `photon`, PHOTON_BLOCKING_THREADS sizes the blocking pool.
+        if let value = ProcessInfo.processInfo.environment["PHOTON_BLOCKING_THREADS"], let threads = Int(value), threads > 0 {
+            BlockingPool.configureShared(threads: threads)
+        }
         let configPath = args.string("config")
         let host = args.string("host")
         let port = try args.int("port")

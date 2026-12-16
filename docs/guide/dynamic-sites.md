@@ -64,12 +64,57 @@ Handler rules (the request-path contract):
 - Stream large or slow responses with `.stream(length:writer:)`: each `write` waits for the
   client (backpressure), so memory stays bounded. `.file(FileRegion)` sends a file with
   `sendfile`.
-- Do not block the cooperative thread pool (no synchronous network calls, `sleep`, or long CPU
-  loops in a handler); offload long CPU work to your own executor or process.
+- Never block in a handler. Handlers run on the server's event loops (one thread per core),
+  so a synchronous file read, a blocking C library call, `sleep` or a synchronous network call
+  stalls every connection on that loop. Wrap blocking code in `blocking { }` (from
+  `HTTPCore`): it is **the only supported way for handler code to block**. See
+  [Blocking calls in handlers](#blocking-calls-in-handlers). Offload long CPU work to your own
+  process.
 - Shared mutable state: a `Mutex` (Synchronization) with short, non-suspending critical
   sections. An actor works, but every request then hops to it.
 - Protect routes with `Authenticator` in front of the router, or per route with
   `GET("/me", handler: auth.protect(MeHandler()))`; the principal is `context.principal`.
+
+### Blocking calls in handlers
+
+```swift
+import HTTPCore
+
+GET("/api/report/:id") { request, context in
+    let id = context.params.decimal("id") ?? 0
+    // Runs on the blocking pool; the handler continues on its own event loop afterwards.
+    let pdf = try await blocking { try ReportRenderer.render(reportID: id) }   // synchronous, may block
+    return HTTPResponse(status: .ok, body: .bytes(ByteBuffer(bytes: pdf)))
+}
+```
+
+`blocking { }` runs a synchronous closure on `BlockingPool`, a small fixed set of threads
+set aside for blocking work, while the handler waits. It never runs on an event loop or on the
+Swift concurrency pool. Rules:
+
+- The closure is synchronous and `@Sendable`, and returns a `Sendable` value. Create and use
+  non-`Sendable` objects (a database handle, an Objective-C object) entirely inside it.
+- Its error comes back with its type intact (`throws(E)`).
+- Call it only for work that can block: each call is a hand-off to another thread and back
+  (tens of microseconds), through a queue every connection shares. Never call it for work that
+  cannot block.
+- Never wait inside the closure for other work on the same pool: once every pool thread waits,
+  nothing finishes.
+- A cancelled request sets `Task.isCancelled` inside the closure, but a blocking system call is
+  not interrupted. In long jobs, check `Task.isCancelled` between steps.
+- Task-local values are readable inside the closure.
+- A library that can block for a long time gets a pool of its own:
+  `let dbPool = BlockingPool(threads: 4)`, then `try await blocking(on: dbPool) { … }`. Its
+  threads live for the whole process; create it once.
+- Do not use `withTaskExecutorPreference` or a `DispatchQueue` for this: called from an actor
+  or the main actor, the scoped form can run the closure on the caller's thread and block it.
+
+The shared pool's size is fixed when it is first used: `BlockingPool.configureShared(threads:)`
+at startup in your own server, or `PHOTON_BLOCKING_THREADS` in the environment of `photon`.
+The default is 4 threads; raise it when blocking calls are slow (a network file system). Photon itself uses
+the pool for StaticFiles cache misses and revalidation and for reads of large file regions
+over TLS, HTTP/2 and compression; cache hits and `sendfile` stay on the loop. Design:
+[`docs/BLOCKING-WORK.md`](../BLOCKING-WORK.md).
 
 ## WebSockets
 
