@@ -219,9 +219,9 @@ public struct ServerSettings: Sendable, Equatable {
         /// (`SETTINGS_QPACK_BLOCKED_STREAMS`). Default 0; only used with a table capacity.
         public var qpackBlockedStreams: Int = 0
         /// QUIC engine threads on Linux (ngtcp2), each with its own socket on the port (#0186).
-        /// 0 is one per processor. Default 1. macOS runs one ngtcp2 engine; Network.framework
-        /// ignores it.
-        public var engineThreads: Int = 1
+        /// 0 (the default, #0212) is one per core, like the event loops. macOS runs one ngtcp2
+        /// engine; Network.framework ignores it.
+        public var engineThreads: Int = 0
         /// Which QUIC implementation serves HTTP/3 (#0186). Linux has ngtcp2 only.
         public var engine: QUICEngineKind = .platformDefault
 
@@ -241,7 +241,7 @@ public struct ServerSettings: Sendable, Equatable {
         }
 
         public init(port: UInt16? = nil, altSvcMaxAge: Int = 86_400,
-                    qpackMaxTableCapacity: Int = 0, qpackBlockedStreams: Int = 0, engineThreads: Int = 1,
+                    qpackMaxTableCapacity: Int = 0, qpackBlockedStreams: Int = 0, engineThreads: Int = 0,
                     engine: QUICEngineKind = .platformDefault) {
             self.engineThreads = engineThreads
             self.engine = engine

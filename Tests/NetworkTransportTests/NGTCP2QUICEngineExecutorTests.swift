@@ -16,11 +16,12 @@ import Testing
 /// and its expiry queue orders connections without a scan. Serialized: one test holds every
 /// free worker index for a moment.
 @Suite(.serialized) struct NGTCP2QUICEngineExecutorTests {
-    static func makeListener(engineThreads: Int = 1) throws -> NGTCP2QUICListener {
+    /// `engineThreads` `nil`: the default `QUICConfiguration`.
+    static func makeListener(engineThreads: Int? = 1) throws -> NGTCP2QUICListener {
         let material = try TestIdentity.load()
         let identity = try TLSIdentity(pkcs12: material.pkcs12, password: TestIdentity.password)
         return try NGTCP2QUICListener(configuration: .init(host: "127.0.0.1", port: 0,
-                                                           quic: QUICConfiguration(engineThreads: engineThreads)),
+                                                           quic: engineThreads.map { QUICConfiguration(engineThreads: $0) } ?? QUICConfiguration()),
                                       identity: identity)
     }
 
@@ -51,6 +52,22 @@ import Testing
             #expect(hasWheel)
         }
         await listener.close()
+    }
+
+    /// #0212: the default engine count is one per core, the event loops' count; an explicit
+    /// `engineThreads` wins. macOS runs one engine whatever is asked.
+    @Test func defaultEngineCountIsOnePerCore() throws {
+        #expect(QUICConfiguration().engineThreads == 0)
+        let byDefault = try Self.makeListener(engineThreads: nil)
+        let explicit = try Self.makeListener(engineThreads: 3)
+        #if os(Linux)
+        #expect(byDefault.engineCount == WorkerIndices.loopCount)
+        #expect(byDefault.engineCount == max(1, min(ProcessInfo.processInfo.activeProcessorCount, WorkerThread.capacity)))
+        #expect(explicit.engineCount == 3)
+        #else
+        #expect(byDefault.engineCount == 1)
+        #expect(explicit.engineCount == 1)
+        #endif
     }
 
     /// An engine started when every worker index is taken has none (#0191 follow-up): its tasks

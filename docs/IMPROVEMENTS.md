@@ -18,9 +18,10 @@ items go to `issues/` as they are picked up.
   AccessLog, Auth, VirtualHosts, Router, Proxy, WebSockets.
 - QUIC: Network.framework on macOS (`QUICListener`, `QUICConnection`); vendored ngtcp2 (MIT)
   over OpenSSL 3.5 on Linux (`Sources/NetworkTransport/NGTCP2QUIC`, `Sources/CNGTCP2`).
-  Neither uses more than one core per listener: on Linux one engine thread owns all ngtcp2
-  work for a listener (`docs/benchmarks/M19-linux-h3.md`); on macOS Network.framework's QUIC
-  has been observed to run on a single core.
+  On Linux the listener runs one ngtcp2 engine thread per core by default (#0186, #0212),
+  each with its own `SO_REUSEPORT` socket (M19's single engine:
+  `docs/benchmarks/M19-linux-h3.md`); on macOS Network.framework's QUIC has been observed
+  to run on a single core.
 
 ## 1. Security testing
 
