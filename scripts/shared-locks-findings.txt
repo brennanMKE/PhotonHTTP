@@ -8,22 +8,10 @@
 # owner). Format as the allowlist: `path|Type.symbol  what is shared: who takes it, how often`.
 
 # --- Event loops and accept (macOS kqueue and Linux epoll)
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remote  each loop's cross-thread run queue (a per-loop Mutex since #0206): the ngtcp2 QUIC listener enqueues every QUIC connection onto its engine, and every runBlocking resume comes back through it. No longer the accept path (#0206 accepts on every loop; a new connection starts with a thread-local enqueue) nor proxied upstream wake-ups (outbound sockets opened on a loop stay on it).
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.remotePending  as LoopRunQueue.remote: stored by every cross-thread enqueuer.
-Sources/NetworkTransport/BSDEventLoop.swift|LoopRunQueue.sleeping  as LoopRunQueue.remote: exchanged by every cross-thread enqueuer, stored by the loop every round.
-Sources/NetworkTransport/BSDEventLoop.swift|<file>.nextLoopIndex  process-wide round-robin atomic, now bumped only off the loops: per accepted connection of UnixSocketListener and of BSDSocketListener.connections (the server uses per-loop acceptors, #0206), and per connect from a non-loop thread (a connect on a loop uses that loop).
-Sources/HTTPServer/Server.swift|ListenerGeneration.state  one per generation: since #0206 admissions and closes use per-shard slot credit, and an accept loop takes this lock only when its shard is out of credit (a batch of up to 32 slots), so per connection only at maxConnections (each admission or reservation then draws and sweeps); plus restarts, retirement and statistics.
-Sources/HTTPServer/Server.swift|ListenerGeneration.slotWaiting  one per generation: stored only when an accept loop finds no free slot (at maxConnections, backpressure); loaded by every connection close on every thread.
 
 # --- Listener hand-over (#0144)
-Sources/HTTPServer/ListenerRelay.swift|AcceptRelay.state  one per relayed listener that is not a DetachableListener (the Network.framework listeners detach themselves and skip the relay since #0208): the Unix-socket and ngtcp2 QUIC listeners of a restartable entry. ~3 takes per accepted connection by the accept loop and the relay task. Fix: native detach for those listeners (ngtcp2: with #0206 per-engine accept).
 
 # --- ngtcp2 QUIC engines (Linux; macOS with the NGTCP2 trait), sharded since #0186
-Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commands  one per engine, but with engineThreads > 1 every other engine of the listener takes it (performIfRunning) for each short-header datagram that SO_REUSEPORT delivered to the wrong engine: per packet of every connection whose client address changed (NAT rebinding, migration). Also cross-thread perform, stopListening and the drain. Fix: a per-source-engine SPSC hand-off ring, or route by connection ID in the kernel (reuseport eBPF), so no engine takes another's lock.
-Sources/NetworkTransport/NGTCP2QUIC/NGTCP2QUICEngine.swift|NGTCP2QUICEngine.commandsPending  as NGTCP2QUICEngine.commands: stored by every forwarding engine, read once per engine pass.
-# Not a separate key (BoundedAsyncQueue.state, allowlisted per stream): the ngtcp2 listener's
-# single acceptQueue is fed by all its engines, once per completed handshake (per connection),
-# and drained by the server's one acceptor. Per-engine queues need per-engine acceptors (#0206).
 
 
 # --- Components

@@ -359,7 +359,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     }
 
     /// Serves the first generation, and each one a restart installs, as child tasks; ends when
-    /// every generation has drained. Relayed listeners' pull loops are children too.
+    /// every generation has drained.
     private func serveGenerations(_ first: ListenerGeneration) async {
         // Low rate (one element per restart, and restarts run one at a time).
         let (installs, inbox) = AsyncStream.makeStream(of: GenerationInstall.self, bufferingPolicy: .bufferingOldest(4))
@@ -370,16 +370,10 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         }
         if !open { inbox.finish() }
         await withDiscardingTaskGroup { group in
-            for relay in first.listeners.compactMap(\.relay) {
-                group.addTask { await relay.run() }
-            }
             group.addTask { await self.serveGeneration(first) }
             for await install in installs {
                 state.withLock { $0.pendingInstalls.removeAll { $0 === install } }
                 guard install.settle(started: true) else { continue }
-                for relay in install.relays {
-                    group.addTask { await relay.run() }
-                }
                 group.addTask { await self.serveGeneration(install.generation) }
             }
             // Draining (the inbox finished), or run() was cancelled.
@@ -629,16 +623,13 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         // Hand over: the old generation's accept loops on these listeners end (without closing
         // them) before the new generation's start.
         let generation = ListenerGeneration(spec: spec, listeners: results.map { $0! })
-        var relays: [any ListenerRelay] = []
-        for (index, plan) in plans.enumerated() {
+        for plan in plans {
             if case .handOver(let runningIndex) = plan {
                 old.state.withLock { _ = $0.handedOver.insert(runningIndex) }
                 old.listeners[runningIndex].relay?.detach()
-            } else if let relay = generation.listeners[index].relay {
-                relays.append(relay)
             }
         }
-        let install = GenerationInstall(generation: generation, relays: relays)
+        let install = GenerationInstall(generation: generation)
         let sent = state.withLock { state -> Bool in
             guard state.lifecycle.isRunning, let inbox = state.inbox,
                   case .enqueued = inbox.yield(install) else { return false }
@@ -674,7 +665,7 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
 
     private func acceptByteStreams<L: TransportListener>(_ listener: L, generation: ListenerGeneration, index: Int) async {
         if let looping = listener as? any LoopAcceptingListener,
-           await acceptOnLoops(looping, generation: generation, index: index) {
+           await acceptByteStreamsOnLoops(looping, generation: generation, index: index) {
             return
         }
         await acceptLoop(listener.connections, generation: generation, index: index,
@@ -686,19 +677,44 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
     private func acceptMultiplexed<L: MultiplexedTransportListener, P: MultiplexedConnectionProtocol>(
         _ listener: L, protocol proto: P, generation: ListenerGeneration, index: Int
     ) async {
+        // Accepting on every engine (#0209): each connection's task tree starts on its engine.
+        if let looping = listener as? any LoopAcceptingMultiplexedListener,
+           await acceptMultiplexedOnLoops(looping, protocol: proto, generation: generation, index: index) {
+            return
+        }
         await acceptLoop(listener.connections, generation: generation, index: index,
                          executor: { connection in connection.preferredTaskExecutor },
                          refuse: { connection in await listener.refuse(connection) },
                          serve: { connection in
-                             var context = ConnectionContext(info: listener.connectionInfo(connection),
-                                                             shutdown: generation.shutdown,
-                                                             recordsRequestStartTime: self.recordsRequestStartTime,
-                                                             protocolResponseObservers: self.protocolResponseObservers)
-                             let observers = self.connectionObservers
-                             if !observers.isEmpty { observers.connectionWillStart(&context) }
-                             await proto.run(connection, handler: self.handler, context: context)
-                             if !observers.isEmpty { observers.connectionDidEnd(context) }
+                             await self.serveMultiplexed(connection, listener: listener, protocol: proto, generation: generation)
                          })
+    }
+
+    /// A multiplexed listener that accepts on every engine (#0209). Returns false, having
+    /// accepted nothing, when it cannot make its acceptors.
+    private func acceptMultiplexedOnLoops<L: LoopAcceptingMultiplexedListener, P: MultiplexedConnectionProtocol>(
+        _ listener: L, protocol proto: P, generation: ListenerGeneration, index: Int
+    ) async -> Bool {
+        guard let acceptors = try? listener.loopAcceptors() else { return false }
+        await acceptOnLoops(acceptors, generation: generation, index: index,
+                            refuse: { connection in await listener.refuse(connection) },
+                            serve: { connection in
+                                await self.serveMultiplexed(connection, listener: listener, protocol: proto, generation: generation)
+                            })
+        return true
+    }
+
+    private func serveMultiplexed<L: MultiplexedTransportListener, P: MultiplexedConnectionProtocol>(
+        _ connection: L.Connection, listener: L, protocol proto: P, generation: ListenerGeneration
+    ) async {
+        var context = ConnectionContext(info: listener.connectionInfo(connection),
+                                        shutdown: generation.shutdown,
+                                        recordsRequestStartTime: recordsRequestStartTime,
+                                        protocolResponseObservers: protocolResponseObservers)
+        let observers = connectionObservers
+        if !observers.isEmpty { observers.connectionWillStart(&context) }
+        await proto.run(connection, handler: handler, context: context)
+        if !observers.isEmpty { observers.connectionDidEnd(context) }
     }
 
     /// Takes connections from one listener and serves each in a child task, within the
@@ -751,28 +767,44 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
         acceptLoopEnded(generation)
     }
 
-    /// One listener that accepts on every event loop (#0206): an accept task per loop, each
-    /// preferring its loop, so a connection's task is started on the loop that accepted it
-    /// (a thread-local enqueue) and runs there. Counts as one accept loop of the generation.
-    /// Returns false, having accepted nothing, when the listener cannot make its acceptors
-    /// (the caller then reads ``TransportListener/connections`` instead).
-    private func acceptOnLoops<L: LoopAcceptingListener>(_ listener: L, generation: ListenerGeneration, index: Int) async -> Bool {
+    /// A byte-stream listener that accepts on every event loop (#0206). Returns false, having
+    /// accepted nothing, when the listener cannot make its acceptors (the caller then reads
+    /// ``TransportListener/connections`` instead).
+    private func acceptByteStreamsOnLoops<L: LoopAcceptingListener>(_ listener: L, generation: ListenerGeneration, index: Int) async -> Bool {
         guard let acceptors = try? listener.loopAcceptors() else { return false }
+        await acceptOnLoops(acceptors, generation: generation, index: index,
+                            refuse: { connection in await connection.close(.shutdown) },
+                            serve: { connection in await self.serveConnection(connection, generation: generation) })
+        return true
+    }
+
+    /// One listener that accepts on every event loop or engine (#0206, #0209): an accept task
+    /// per acceptor, each preferring its loop, so a connection's task is started on the loop
+    /// that accepted it (a thread-local enqueue) and runs there. Counts as one accept loop of
+    /// the generation.
+    private func acceptOnLoops<A: LoopAcceptor>(
+        _ acceptors: [A], generation: ListenerGeneration, index: Int,
+        refuse: @escaping @Sendable (A.Transport) async -> Void,
+        serve: @escaping @Sendable (A.Transport) async -> Void
+    ) async {
         await withDiscardingTaskGroup { group in
             for acceptor in acceptors {
                 group.addTask(executorPreference: acceptor.executor) {
-                    await self.acceptOnLoop(acceptor, generation: generation, index: index)
+                    await self.acceptOnLoop(acceptor, generation: generation, index: index, refuse: refuse, serve: serve)
                 }
             }
         }
         acceptLoopEnded(generation)
-        return true
     }
 
     /// One event loop's accept task: accepts while connections are ready, then waits. Under
     /// backpressure a slot is reserved before each accept, after the wait, so an idle loop
     /// holds no slot.
-    private func acceptOnLoop<A: LoopAcceptor>(_ acceptor: A, generation: ListenerGeneration, index: Int) async {
+    private func acceptOnLoop<A: LoopAcceptor>(
+        _ acceptor: A, generation: ListenerGeneration, index: Int,
+        refuse: @escaping @Sendable (A.Transport) async -> Void,
+        serve: @escaping @Sendable (A.Transport) async -> Void
+    ) async {
         let reserving = generation.spec.configuration.connectionLimitPolicy == .backpressure
         let executor = acceptor.executor
         await withDiscardingTaskGroup { connections in
@@ -800,11 +832,11 @@ public final class Server<Listener, Handler: HTTPHandler>: Sendable {
                     mayBeReady = true
                     guard generation.admit(listener: index, reserved: reserving) else {
                         if reserving { generation.unreserve() }
-                        await connection.close(.shutdown)
+                        await refuse(connection)
                         continue
                     }
                     connections.addTask(executorPreference: executor) {
-                        await self.serveConnection(connection, generation: generation)
+                        await serve(connection)
                         generation.connectionClosed(listener: index)
                     }
                 } catch {
@@ -893,12 +925,12 @@ struct GenerationTotals: Sendable {
 struct BoundListener: Sendable {
     let name: String
     let kind: ServerListener.Kind
-    /// What the accept loop takes connections from (a relay for a handed-over listener).
+    /// What the accept loop takes connections from.
     let bound: ServerListener.Bound
     let address: TransportAddress
     let identity: String?
     let alpnTokens: [String]
-    /// Set when the listener is relayed so it can be handed over (#0144).
+    /// Set when the listener can be handed over on restart (#0144).
     let relay: (any ListenerRelay)?
     /// Set when the listener can share its port with a replacement.
     let sharing: (any PortSharingListener)?
@@ -915,36 +947,13 @@ struct BoundListener: Sendable {
         self.sharing = sharing
     }
 
-    /// A listener just bound for `entry`: relayed when the entry is restartable and the
-    /// listener cannot share its port.
+    /// A listener just bound for `entry`: handed over on restart when the entry is restartable,
+    /// the listener cannot share its port, and it can end its own accept loop (#0208, #0209).
     init(_ listener: ServerListener.Bound, entry: ServerListener, address: TransportAddress, alpnTokens: [String]) {
-        var bound = listener
-        var relay: (any ListenerRelay)?
         let sharing = listener.portSharing
-        if sharing == nil, entry.restartIdentity != nil {
-            switch listener {
-            case .byteStream(let base):
-                let relayed = Self.relayed(base)
-                bound = .byteStream(relayed.0)
-                relay = relayed.1
-            case .multiplexed(let base, let proto):
-                let relayed = Self.relayedMultiplexed(base)
-                bound = .multiplexed(relayed.0, proto)
-                relay = relayed.1
-            }
-        }
-        self.init(name: entry.name, kind: entry.kind, bound: bound, address: address, identity: entry.restartIdentity,
+        let relay = sharing == nil && entry.restartIdentity != nil ? listener.handOver : nil
+        self.init(name: entry.name, kind: entry.kind, bound: listener, address: address, identity: entry.restartIdentity,
                   alpnTokens: alpnTokens, relay: relay, sharing: sharing)
-    }
-
-    private static func relayed<L: TransportListener>(_ base: L) -> (any TransportListener, any ListenerRelay) {
-        let relayed = RelayedListener(base)
-        return (relayed, relayed)
-    }
-
-    private static func relayedMultiplexed<L: MultiplexedTransportListener>(_ base: L) -> (any MultiplexedTransportListener, any ListenerRelay) {
-        let relayed = RelayedMultiplexedListener(base)
-        return (relayed, relayed)
     }
 }
 
@@ -1304,15 +1313,12 @@ final class ListenerGeneration: Sendable {
 /// A restart's new generation on its way to the serving task group.
 final class GenerationInstall: Sendable {
     let generation: ListenerGeneration
-    /// Pull loops of listeners relayed for the first time.
-    let relays: [any ListenerRelay]
     private let outcome = Mutex<Bool?>(nil)
     /// Triggers once the outcome is settled.
     let done = ShutdownSignal()
 
-    init(generation: ListenerGeneration, relays: [any ListenerRelay]) {
+    init(generation: ListenerGeneration) {
         self.generation = generation
-        self.relays = relays
     }
 
     /// Settles the outcome unless it already is; returns the outcome in effect.

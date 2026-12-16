@@ -132,6 +132,7 @@ public final class BlockingPool: TaskExecutor, @unchecked Sendable {
 
     private func runWorker() -> Never {
         pthread_setspecific(Self.threadKey, Unmanaged.passUnretained(self).toOpaque())
+        HandoffProducer.registerThread()   // resumes go back to each loop on a ring of this thread's own (#0209)
         let executor = asUnownedTaskExecutor()
         while true {
             nextJob().runSynchronously(on: executor)

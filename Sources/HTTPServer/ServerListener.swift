@@ -78,17 +78,18 @@ public struct ServerListener: Sendable {
     /// - if the running one is a ``PortSharingListener`` (BSD sockets), the new one binds
     ///   beside it with `SO_REUSEPORT` and the old one closes once its queued connections are
     ///   taken;
-    /// - otherwise (Network.framework TLS and QUIC listeners, which cannot share a port), if
-    ///   both have the same `identity` and ALPN tokens, the running listener is handed to the
-    ///   new generation as it is (this entry's listener is not made);
+    /// - otherwise (Network.framework TLS and QUIC listeners, Unix sockets, the ngtcp2 QUIC
+    ///   listener), if both have the same `identity` and ALPN tokens and the running listener
+    ///   can end its own accept loop (``DetachableListener``, ``DetachableLoopAcceptors``), it
+    ///   is handed to the new generation as it is (this entry's listener is not made);
     /// - otherwise the old listener closes first and the new one binds after it: a brief gap
     ///   on that address.
     ///
-    /// Mark the listeners of the first generation too (their port may be 0): the server wraps
-    /// a listener that cannot share its port at bind time, so it can be handed over later.
+    /// Mark the listeners of the first generation too (their port may be 0). A Unix-socket
+    /// address (``TransportAddress/init(unixPath:)``) is matched by its path.
     public func restartable(address: TransportAddress, identity: String) -> ServerListener {
         var copy = self
-        copy.restartAddress = address.port == 0 ? nil : address
+        copy.restartAddress = address.port == 0 && address.unixPath == nil ? nil : address
         copy.restartIdentity = identity
         return copy
     }

@@ -37,34 +37,48 @@ class KQueueTarget: @unchecked Sendable {
     /// Called on the event loop's thread when a wait fires. Must not block. On Linux it can also
     /// fire when nothing waits (edge-triggered readiness); the target remembers it.
     func eventFired(filter: Int16) {}
+
+    /// Linux: register with `EPOLLEXCLUSIVE` (read readiness only). See ``SocketCore``.
+    var wakesExclusively: Bool { false }
 }
 
-/// The run queue of a loop's `TaskExecutor` (#0173, #0192), shared by the kqueue and epoll
-/// backends.
+/// The run queue of a loop's `TaskExecutor` (#0173, #0192, #0209), shared by the kqueue and
+/// epoll backends and the QUIC engines.
 ///
 /// A job enqueued **on the loop's own thread** (a continuation resumed by a readiness event,
 /// a task the connection itself starts, a connection task its loop's acceptor starts, a
 /// timer of the loop's own wheel) goes on a thread-confined list: no lock, no atomic, no
-/// wake-up. Only a job enqueued from **another thread** (an accept task starting, a shutdown
-/// signal, a task resumed from outside the loop) takes the remote list's lock and may wake the
-/// loop. Since #0206 a new connection starts on the loop that accepted it, so nothing per
-/// request or per connection takes that lock: it is a plain per-loop `Mutex`.
+/// wake-up.
 ///
-/// Waking uses a store/load pair on two flags (`sleeping`, `remotePending`): the loop sets
-/// `sleeping` and then checks `remotePending` before it blocks; an enqueuer sets
-/// `remotePending` and then clears `sleeping`, waking the loop if it was set. With sequentially
-/// consistent ordering one of the two sees the other, so no job is left behind a blocked wait.
-/// The loop thread reads the flags only once per round and takes the lock only when
-/// `remotePending` is set.
+/// A job enqueued from **another thread that has a producer slot** (``HandoffProducer``: the
+/// other loops and engines, and ``BlockingPool``'s threads, whose completions resume
+/// connection tasks that ran blocking work) goes on that producer's own single-producer,
+/// single-consumer ring in this loop (``InboundRings``, #0209): no producer shares a lock, an
+/// atomic or a cache line with another, and the loop reads each ring's cursor once per round.
+///
+/// Only a thread **without a slot** (the global executor's pool, Network.framework's queues,
+/// a signal: shutdown, a cancellation, a server's accept tasks starting) or a full ring takes
+/// the `remote` list's lock. Nothing per request or per connection does.
+///
+/// Waking: the loop stores `sleeping` and then looks at `remotePending` and every ring before
+/// it blocks; a producer publishes its job (a ring's tail, or `remotePending`) and then reads
+/// `sleeping`, and the one that finds it set clears it and wakes the loop. With sequentially
+/// consistent ordering one side always sees the other, so no job is left behind a blocked
+/// wait. `sleeping` is the loop's own flag: producers only read it while the loop is awake.
 final class LoopRunQueue: @unchecked Sendable {
     // @unchecked: `local`, `running` and `closedLocally` are touched only by the loop thread
-    // (`index`); `remote` and `remoteClosed` are under `remote`'s lock; the flags are atomics.
+    // (`index`); `remote` and `remoteClosed` are under `remote`'s lock; the rest is atomic or
+    // owned by ``InboundRings``.
     let index: Int
     private var local: [UnownedJob] = []
     private var running: [UnownedJob] = []
+    /// One ring per producer slot, made on a producer's first hand-off to this loop.
+    private let rings = InboundRings<UnownedJob>(producers: HandoffProducer.capacity, ringCapacity: 512)
     private let remote = Mutex<[UnownedJob]>([])
     private let remotePending = Atomic<Bool>(false)
     private let sleeping = Atomic<Bool>(false)
+    /// Set by ``close()``, once: producers check it before and after they push to a ring.
+    private let closed = Atomic<Bool>(false)
     /// Set by ``close()``: on the loop thread (confined) and under `remote`'s lock.
     private var closedLocally = false
     private var remoteClosed = false
@@ -98,6 +112,28 @@ final class LoopRunQueue: @unchecked Sendable {
             local.append(job)
             return .queued
         }
+        if let producer = HandoffProducer.current, producer != index {
+            return enqueue(job, from: producer)
+        }
+        return enqueueRemote(job)
+    }
+
+    /// Another thread's job, on that producer's ring (#0209).
+    @inline(__always)
+    private func enqueue(_ job: UnownedJob, from producer: Int) -> Enqueued {
+        if closed.load(ordering: .sequentiallyConsistent) { return .closed }
+        let ring = rings.ring(for: producer)
+        guard ring.push(job) == nil else { return enqueueRemote(job) }   // full: the locked list
+        if closed.load(ordering: .sequentiallyConsistent) {
+            // The loop ended while this job went in: its last drain may have missed the ring.
+            // Whichever side drains first runs what is left on the global executor.
+            ring.drainAfterStop { globalConcurrentExecutor.enqueue(ExecutorJob($0)) }
+            return .queued
+        }
+        return wakeNeeded() ? .wake : .queued
+    }
+
+    private func enqueueRemote(_ job: UnownedJob) -> Enqueued {
         let accepted = remote.withLock { state -> Bool in
             if remoteClosed { return false }
             state.append(job)
@@ -105,13 +141,22 @@ final class LoopRunQueue: @unchecked Sendable {
         }
         guard accepted else { return .closed }
         remotePending.store(true, ordering: .sequentiallyConsistent)
-        return sleeping.exchange(false, ordering: .sequentiallyConsistent) ? .wake : .queued
+        return wakeNeeded() ? .wake : .queued
+    }
+
+    /// A producer, after it published work the loop polls for (a job, or a QUIC engine's
+    /// forwarded datagram): true when the loop was about to block and the caller must wake it.
+    /// Reads the loop's flag; only the producer that finds it set writes it.
+    @inline(__always)
+    func wakeNeeded() -> Bool {
+        sleeping.load(ordering: .sequentiallyConsistent) && sleeping.exchange(false, ordering: .sequentiallyConsistent)
     }
 
     /// Loop thread, when the loop ends for good: refuses every later job and returns the ones
     /// still queued, for the caller to run elsewhere.
     func close() -> [UnownedJob] {
         closedLocally = true
+        closed.store(true, ordering: .sequentiallyConsistent)
         var jobs = local
         local.removeAll()
         remote.withLock { remote in
@@ -119,15 +164,18 @@ final class LoopRunQueue: @unchecked Sendable {
             jobs.append(contentsOf: remote)
             remote.removeAll()
         }
+        rings.drainAfterStop { jobs.append($0) }
         return jobs
     }
 
     /// Loop thread, before it waits for events: whether it may block. False when jobs are
-    /// queued (the wait then only collects events that are already ready).
-    func prepareToBlock() -> Bool {
+    /// queued, or `otherWork` (checked after the loop announced it would sleep) finds work
+    /// that producers publish with ``wakeNeeded()`` (the wait then only collects events that
+    /// are already ready).
+    func prepareToBlock(otherWork: () -> Bool = { false }) -> Bool {
         guard local.isEmpty else { return false }
         sleeping.store(true, ordering: .sequentiallyConsistent)
-        guard !remotePending.load(ordering: .sequentiallyConsistent) else {
+        guard !remotePending.load(ordering: .sequentiallyConsistent), !rings.hasItems, !otherWork() else {
             sleeping.store(false, ordering: .relaxed)
             return false
         }
@@ -143,6 +191,7 @@ final class LoopRunQueue: @unchecked Sendable {
     /// another look for events.
     func runJobs(on executor: UnownedTaskExecutor) {
         swap(&local, &running)
+        rings.popAll { running.append($0) }
         if remotePending.load(ordering: .relaxed),
            remotePending.exchange(false, ordering: .acquiringAndReleasing) {
             remote.withLock { jobs in
@@ -165,7 +214,31 @@ private let loops: [BSDEventLoop] = {
     #endif
     return (0..<WorkerIndices.loopCount).map { BSDEventLoop(index: $0) }
 }()
-private let nextLoopIndex = Atomic<Int>(0)
+
+/// Round-robin position of each thread that picks loops from outside them (#0209): a thread's
+/// own counter (thread-specific data, no lock or atomic shared with other threads), starting
+/// at a point derived from the thread so threads do not all start at loop 0.
+private enum LoopPicker {
+    static let key: pthread_key_t = {
+        var key = pthread_key_t()
+        precondition(pthread_key_create(&key, nil) == 0, "pthread_key_create failed")
+        return key
+    }()
+
+    /// The next loop index for the calling thread, below `count`.
+    static func next(count: Int) -> Int {
+        var position = Int(bitPattern: pthread_getspecific(key))
+        if position == 0 {
+            // First pick on this thread: start from a hash of the thread's stack address.
+            var hasher = Hasher()
+            hasher.combine(withUnsafePointer(to: &position) { Int(bitPattern: $0) })
+            position = Int(truncatingIfNeeded: UInt(bitPattern: hasher.finalize()) >> 2) | 1
+        }
+        let next = position &+ 1 == 0 ? 1 : position &+ 1
+        pthread_setspecific(key, UnsafeRawPointer(bitPattern: next))
+        return Int(UInt(bitPattern: position) % UInt(count))
+    }
+}
 
 /// Who owns which ``WorkerThread`` index: the socket loops take `0..<loopCount`; QUIC engine
 /// threads (#0191), which come and go with their listeners, borrow one of the rest while they
@@ -199,11 +272,11 @@ enum WorkerIndices {
 extension BSDEventLoop {
     /// The owner of a new socket: the calling loop when called on a loop thread (an outbound
     /// connection a connection task opens stays on its loop, so its events resume that task
-    /// without a cross-thread enqueue), otherwise the next loop, round-robin.
+    /// without a cross-thread enqueue), otherwise the next loop in the calling thread's own
+    /// round-robin (#0209: no counter shared between threads).
     static func next() -> BSDEventLoop {
         if let worker = WorkerThread.current, worker < loops.count { return loops[worker] }
-        let index = nextLoopIndex.add(1, ordering: .relaxed).oldValue
-        return loops[index % loops.count]
+        return loops[LoopPicker.next(count: loops.count)]
     }
 
     /// Every loop, by index (a per-loop listener has one acceptor on each, #0206).
@@ -342,10 +415,12 @@ private enum Epoll {
     #if canImport(Glibc)
     static let in_ = EPOLLIN.rawValue, out = EPOLLOUT.rawValue, rdhup = EPOLLRDHUP.rawValue
     static let hup = EPOLLHUP.rawValue, err = EPOLLERR.rawValue, et = EPOLLET.rawValue
+    static let exclusive = UInt32(1) << 28   // EPOLLEXCLUSIVE (Linux 4.5)
     #else
     static let in_ = UInt32(truncatingIfNeeded: EPOLLIN), out = UInt32(truncatingIfNeeded: EPOLLOUT)
     static let rdhup = UInt32(truncatingIfNeeded: EPOLLRDHUP), hup = UInt32(truncatingIfNeeded: EPOLLHUP)
     static let err = UInt32(truncatingIfNeeded: EPOLLERR), et = UInt32(truncatingIfNeeded: EPOLLET)
+    static let exclusive = UInt32(1) << 28   // EPOLLEXCLUSIVE (Linux 4.5)
     #endif
 }
 
@@ -473,7 +548,10 @@ final class BSDEventLoop: TaskExecutor, Sendable {
             return 0
         }
         var event = epoll_event()
-        event.events = Epoll.in_ | Epoll.out | Epoll.rdhup | Epoll.et
+        // An exclusive registration (a listening socket every loop's acceptor waits on, #0209)
+        // takes only the flags `EPOLLEXCLUSIVE` allows.
+        event.events = target.wakesExclusively ? Epoll.in_ | Epoll.et | Epoll.exclusive
+                                               : Epoll.in_ | Epoll.out | Epoll.rdhup | Epoll.et
         event.data.ptr = Unmanaged.passRetained(target).toOpaque()
         while epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) != 0 {
             let code = errno
