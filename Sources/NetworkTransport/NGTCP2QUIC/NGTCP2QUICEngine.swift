@@ -418,11 +418,11 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                 #endif
                 var remote = datagram.remote
                 var local = datagram.local
-                datagram.bytes.withUnsafeBytes { packet in
-                    // `.route`: another engine asks shard 0 to choose the path's engine (#0217).
-                    dispatch(packet, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
-                             localLength: datagram.localLength, forwarded: datagram.kind == .datagram)
-                }
+                // `.route`: another engine asks shard 0 to choose the path's engine (#0217).
+                // The bytes are the ring slot's (#0226): used only inside this body.
+                guard datagram.bytes.count > 0 else { return }
+                dispatch(datagram.bytes, remote: &remote, remoteLength: datagram.remoteLength, local: &local,
+                         localLength: datagram.localLength, forwarded: datagram.kind == .datagram)
             }
             runDeferred()
             // Tasks the last pass resumed (and jobs other threads queued); they call ngtcp2
@@ -668,15 +668,19 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     }
 
     /// Copies a datagram to the engine that owns its connection, on this engine's own ring in
-    /// the target (#0209). Rare (address changes only), so the copy's allocation is not on the
-    /// common path. If the target has ended, the datagram is never read (its connections are
-    /// gone anyway).
+    /// the target (#0209). The copy goes into the ring slot's own buffer (#0226), which the
+    /// ring reuses lap after lap: on macOS shard 0 forwards the first two Initials of every
+    /// connection it hands off, so this allocates nothing once each slot has been used. If the
+    /// target has ended, the datagram is never read (its connections are gone anyway).
     private func forward(_ packet: UnsafeRawBufferPointer, to target: NGTCP2QUICEngine, kind: ForwardedDatagram.Kind,
                          remote: sockaddr_storage, remoteLength: socklen_t, local: sockaddr_storage, localLength: socklen_t) {
-        let datagram = ForwardedDatagram(kind: kind, source: shard, bytes: [UInt8](packet), remote: remote,
-                                         remoteLength: remoteLength, local: local, localLength: localLength)
         guard Int(shard) < target.forwarded.producers else { return }
-        guard target.forwarded.ring(for: Int(shard)).push(datagram) == nil else { return }   // full: dropped
+        let source = shard
+        let pushed = target.forwarded.ring(for: Int(shard)).push(copying: packet) { bytes in
+            ForwardedDatagram(kind: kind, source: source, bytes: bytes, remote: remote, remoteLength: remoteLength,
+                              local: local, localLength: localLength)
+        }
+        guard pushed else { return }   // full: dropped
         if target.runQueue.wakeNeeded() { target.wake() }
     }
 
@@ -982,13 +986,15 @@ struct ForwardedDatagram: @unchecked Sendable {
     let kind: Kind
     /// The engine that sent it.
     let source: UInt8
-    let bytes: [UInt8]
+    /// The datagram, in the ring slot's own buffer (``HandoffRing/push(copying:_:)``, #0226):
+    /// valid only inside the `popAll` body that receives it. Empty for `.busy`.
+    let bytes: UnsafeRawBufferPointer
     let remote: sockaddr_storage
     let remoteLength: socklen_t
     let local: sockaddr_storage
     let localLength: socklen_t
 
-    init(kind: Kind = .datagram, source: UInt8 = 0, bytes: [UInt8], remote: sockaddr_storage, remoteLength: socklen_t,
+    init(kind: Kind = .datagram, source: UInt8 = 0, bytes: UnsafeRawBufferPointer, remote: sockaddr_storage, remoteLength: socklen_t,
          local: sockaddr_storage, localLength: socklen_t) {
         self.kind = kind
         self.source = source
@@ -1001,7 +1007,7 @@ struct ForwardedDatagram: @unchecked Sendable {
 
     /// The note that engine `source` is busy: shard 0 holds it for `hold` ns.
     init(busyFrom source: UInt8, hold: UInt64) {
-        self.init(kind: .busy(hold: hold), source: source, bytes: [], remote: sockaddr_storage(), remoteLength: 0,
+        self.init(kind: .busy(hold: hold), source: source, bytes: UnsafeRawBufferPointer(start: nil, count: 0), remote: sockaddr_storage(), remoteLength: 0,
                   local: sockaddr_storage(), localLength: 0)
     }
 }

@@ -147,4 +147,86 @@ import Testing
         #expect(slots.values.allSatisfy { $0 >= WorkerThread.capacity && $0 < HandoffProducer.capacity })
         #expect(HandoffProducer.current == nil || WorkerThread.current != nil, "an unregistered thread has no slot")
     }
+
+    /// #0226: bytes pushed with `push(copying:)` live in the slot's own buffer, which later laps
+    /// reuse (same address, no allocation) and only a larger item grows.
+    @Test func copiedBytesReuseTheSlotBuffers() {
+        struct Item { let tag: Int; let bytes: UnsafeRawBufferPointer }
+        let ring = HandoffRing<Item>(capacity: 4)
+        #expect(ring.slotStorageForTesting.isEmpty, "no storage before the first copy")
+        var firstLap: [UnsafeMutableRawBufferPointer] = []
+        for lap in 0..<50 {
+            for slot in 0..<4 {
+                let tag = lap * 4 + slot
+                let payload = [UInt8](repeating: UInt8(truncatingIfNeeded: tag), count: 1_200 + slot)
+                let pushed = payload.withUnsafeBytes { ring.push(copying: $0) { Item(tag: tag, bytes: $0) } }
+                #expect(pushed)
+            }
+            let full = [UInt8](repeating: 0, count: 8).withUnsafeBytes { ring.push(copying: $0) { Item(tag: -1, bytes: $0) } }
+            #expect(!full, "a full ring takes nothing")
+            var seen: [Int] = []
+            ring.popAll { item in
+                #expect(item.bytes.count == 1_200 + item.tag % 4)
+                #expect(item.bytes.allSatisfy { $0 == UInt8(truncatingIfNeeded: item.tag) })
+                seen.append(item.tag)
+            }
+            #expect(seen == Array(lap * 4..<lap * 4 + 4))
+            if lap == 0 { firstLap = ring.slotStorageForTesting }
+            let now = ring.slotStorageForTesting
+            #expect(now.map(\.baseAddress) == firstLap.map(\.baseAddress), "later laps reuse every slot's buffer")
+        }
+        #expect(firstLap.allSatisfy { $0.count == HandoffRing<Item>.slotBytesMinimum })
+        // A datagram larger than the slot's buffer grows that slot only, once.
+        let big = [UInt8](repeating: 7, count: 9_000)
+        #expect(big.withUnsafeBytes { ring.push(copying: $0) { Item(tag: 7, bytes: $0) } })
+        ring.popAll { item in #expect(item.bytes.count == 9_000 && item.bytes.allSatisfy { $0 == 7 }) }
+        let grown = ring.slotStorageForTesting
+        #expect(grown.filter { $0.count >= 9_000 }.count == 1)
+        #expect(Array(grown.map(\.baseAddress).dropFirst()) == Array(firstLap.map(\.baseAddress).dropFirst()))
+        // An empty item needs no bytes.
+        #expect([UInt8]().withUnsafeBytes { ring.push(copying: $0) { Item(tag: 0, bytes: $0) } })
+        ring.popAll { item in #expect(item.bytes.count == 0) }
+    }
+
+    /// #0226: a producer thread and a consumer thread pass 40,000 copied datagrams through a
+    /// small ring; each arrives intact although the producer rewrites the slots lap after lap.
+    @Test(.timeLimit(.minutes(1)))
+    func copiedBytesSurviveConcurrentLaps() async {
+        struct Item { let tag: Int; let bytes: UnsafeRawBufferPointer }
+        let ring = HandoffRing<Item>(capacity: 8)
+        let total = 40_000
+        let received = Box()
+        let corrupt = Counter()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let consumer = Thread {
+                while received.values.count < total {
+                    ring.popAll { item in
+                        let expected = UInt8(truncatingIfNeeded: item.tag)
+                        if item.bytes.count != 64 + item.tag % 1_400 || !item.bytes.allSatisfy({ $0 == expected }) {
+                            corrupt.value.add(1, ordering: .relaxed)
+                        }
+                        received.values.append(item.tag)
+                    }
+                }
+                done.resume()
+            }
+            let producer = Thread {
+                var payload = [UInt8](repeating: 0, count: 1_464)
+                var next = 0
+                while next < total {
+                    let count = 64 + next % 1_400
+                    for index in 0..<count { payload[index] = UInt8(truncatingIfNeeded: next) }
+                    let tag = next
+                    let pushed = payload.withUnsafeBytes { raw in
+                        ring.push(copying: UnsafeRawBufferPointer(rebasing: raw[0..<count])) { Item(tag: tag, bytes: $0) }
+                    }
+                    if pushed { next += 1 }
+                }
+            }
+            consumer.start()
+            producer.start()
+        }
+        #expect(received.values == Array(0..<total))
+        #expect(corrupt.value.load(ordering: .relaxed) == 0)
+    }
 }
