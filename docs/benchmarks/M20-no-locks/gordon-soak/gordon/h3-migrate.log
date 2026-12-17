@@ -1,0 +1,36 @@
+19:45:17 6002 20 errors 1 {"migrate-validation-failed": 1} handshakes 2 resumed 0 rebinds 237 p99ms 28.35 maxms 82.6 slow 0 statuses {"200": 6002}
+19:50:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 30.34 maxms 48.7 slow 0 statuses {"200": 6002}
+19:55:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 240 p99ms 4.28 maxms 9.7 slow 0 statuses {"200": 6002}
+20:00:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 5.94 maxms 26.4 slow 0 statuses {"200": 6002}
+20:05:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 6.06 maxms 21.7 slow 0 statuses {"200": 6002}
+20:10:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 34.51 maxms 91.6 slow 0 statuses {"200": 6002}
+20:15:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 3.49 maxms 36.6 slow 0 statuses {"200": 6002}
+20:20:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 17.23 maxms 114.6 slow 0 statuses {"200": 6002}
+20:25:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 13.29 maxms 52.9 slow 0 statuses {"200": 6002}
+20:30:18 6002 20 errors 1 {"migrate-validation-failed": 1} handshakes 2 resumed 0 rebinds 237 p99ms 33.34 maxms 198.8 slow 0 statuses {"200": 6002}
+20:35:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 34.09 maxms 114.3 slow 0 statuses {"200": 6002}
+20:40:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 240 p99ms 32.6 maxms 189.7 slow 0 statuses {"200": 6002}
+20:45:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 27.17 maxms 89.0 slow 0 statuses {"200": 6002}
+20:50:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 10.69 maxms 67.2 slow 0 statuses {"200": 6002}
+20:55:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 6.7 maxms 36.8 slow 0 statuses {"200": 6002}
+21:00:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 35.32 maxms 90.1 slow 0 statuses {"200": 6002}
+21:05:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 19.35 maxms 104.5 slow 0 statuses {"200": 6002}
+21:10:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 28.27 maxms 33.1 slow 0 statuses {"200": 6002}
+21:15:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 37.16 maxms 67.9 slow 0 statuses {"200": 6002}
+21:20:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 35.62 maxms 124.3 slow 0 statuses {"200": 6002}
+21:25:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 7.1 maxms 28.2 slow 0 statuses {"200": 6002}
+21:30:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 30.64 maxms 82.1 slow 0 statuses {"200": 6002}
+21:35:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 10.48 maxms 34.8 slow 0 statuses {"200": 6002}
+21:40:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 29.3 maxms 99.3 slow 0 statuses {"200": 6002}
+21:45:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 3.41 maxms 17.4 slow 0 statuses {"200": 6002}
+21:50:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 31.7 maxms 109.7 slow 0 statuses {"200": 6002}
+21:55:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 52.54 maxms 75.4 slow 0 statuses {"200": 6002}
+22:00:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 6.86 maxms 27.9 slow 0 statuses {"200": 6002}
+22:05:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 27.59 maxms 41.0 slow 0 statuses {"200": 6002}
+22:10:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 11.99 maxms 48.3 slow 0 statuses {"200": 6002}
+22:15:18 6002 20 errors 1 {"migrate-validation-failed": 1} handshakes 2 resumed 0 rebinds 237 p99ms 31.97 maxms 91.1 slow 0 statuses {"200": 6002}
+22:20:18 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 7.2 maxms 15.7 slow 0 statuses {"200": 6002}
+22:25:19 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 7.72 maxms 16.3 slow 0 statuses {"200": 6002}
+22:30:19 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 240 p99ms 32.28 maxms 103.1 slow 0 statuses {"200": 6002}
+22:35:19 6002 20 errors 0 {} handshakes 2 resumed 0 rebinds 239 p99ms 10.89 maxms 37.5 slow 0 statuses {"200": 6002}
+22:40:17 5962 20 errors 0 {} handshakes 2 resumed 0 rebinds 237 p99ms 50.91 maxms 69.8 slow 0 statuses {"200": 5962}

@@ -1,0 +1,10 @@
+{
+  "host": "0.0.0.0", "port": 9440, "root": "/Users/brennan/Services/photon-h3test/root",
+  "compression": true,
+  "http2": { "enabled": true, "cleartext": true },
+  "tls": { "identity": "/Users/brennan/Services/photon-h3test/server.p12", "passwordEnv": "SWS_P12_PASSWORD", "port": 9441 },
+  "http3": { "engine": "ngtcp2" },
+  "proxy": [ { "path": "/echo", "upstream": "http://127.0.0.1:9450", "timeouts": { "connect": 2, "response": 60 } } ],
+  "maxBodySize": 209715200,
+  "reload": false
+}
