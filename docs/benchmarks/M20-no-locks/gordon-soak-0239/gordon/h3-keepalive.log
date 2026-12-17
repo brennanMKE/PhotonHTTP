@@ -1,0 +1,12 @@
+02:23:24 449879 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 1.01 maxms 15.1 slow 0 statuses {"200": 449879}
+02:28:24 449900 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 1.48 maxms 16.3 slow 0 statuses {"200": 449900}
+02:33:24 449907 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 0.46 maxms 7.5 slow 0 statuses {"200": 449907}
+02:38:24 449874 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 0.63 maxms 6.4 slow 0 statuses {"200": 449874}
+02:43:25 449774 1499 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 0.63 maxms 56.9 slow 0 statuses {"200": 449774}
+02:48:25 449877 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 0.67 maxms 11.1 slow 0 statuses {"200": 449877}
+02:53:25 449870 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 9.81 maxms 29.5 slow 0 statuses {"200": 449870}
+02:58:25 449920 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 2.45 maxms 13.6 slow 0 statuses {"200": 449920}
+03:03:25 449903 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 5.17 maxms 11.5 slow 0 statuses {"200": 449903}
+03:08:25 449623 1499 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 4.14 maxms 192.2 slow 0 statuses {"200": 449623}
+03:13:25 449583 1499 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 3.29 maxms 150.8 slow 0 statuses {"200": 449583}
+03:18:24 448382 1500 errors 0 {} handshakes 8 resumed 0 rebinds 0 p99ms 0.66 maxms 11.6 slow 0 statuses {"200": 448382}
