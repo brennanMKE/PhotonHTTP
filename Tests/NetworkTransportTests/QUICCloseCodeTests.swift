@@ -79,8 +79,10 @@ struct QUICCloseCodeTests {
         for close in observation.decryptedCloses where !(close.type == 0x1d && close.code == code) {
             #expect(close.type == 0x1c && close.code == 0, "\(observation)")
         }
-        for close in observation.received {
-            #expect(close.space == "application" && close.code == code, "\(observation)")
+        // The same holds for the closes curl reports: ours, or Network.framework's transport
+        // NO_ERROR, which curl 8.24 reports in groupOnly mode now and then (#0242).
+        for close in observation.received where !(close.space == "application" && close.code == code) {
+            #expect(close.space == "transport" && close.code == 0, "\(observation)")
         }
         // The known limitation: our code does not reach the peer. If this is reported as
         // passing, Network.framework now sends CONNECTION_CLOSE; update docs/notes/nw-transport.md.
