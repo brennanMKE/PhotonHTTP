@@ -1,0 +1,40 @@
+scripts/bench-servers.sh: command substitution: line 390: syntax error near unexpected token `newline'
+scripts/bench-servers.sh: command substitution: line 390: `case " $SERVERS " in *" caddy "*'
+Error: unknown command "v2.11.1 ;; esac)" for "caddy"
+Run 'caddy --help' for usage.
+23:01:45 small p1 c=16 photon run 1
+23:01:54 small p1 c=16 nginx run 1
+23:02:02 small p1 c=16 caddy run 1
+23:02:10 small p1 c=16 photon run 2
+23:02:18 small p1 c=16 nginx run 2
+23:02:26 small p1 c=16 caddy run 2
+23:02:34 small p1 c=16 photon run 3
+23:02:43 small p1 c=16 nginx run 3
+23:02:51 small p1 c=16 caddy run 3
+23:02:59 small p1 c=64 photon run 1
+23:03:07 small p1 c=64 nginx run 1
+23:03:15 small p1 c=64 caddy run 1
+23:03:24 small p1 c=64 photon run 2
+23:03:32 small p1 c=64 nginx run 2
+23:03:40 small p1 c=64 caddy run 2
+23:03:48 small p1 c=64 photon run 3
+23:03:56 small p1 c=64 nginx run 3
+23:04:04 small p1 c=64 caddy run 3
+23:04:13 small close c=16 photon run 1
+23:04:22 small close c=16 nginx run 1
+23:04:31 small close c=16 caddy run 1
+23:04:40 small close c=16 photon run 2
+23:04:49 small close c=16 nginx run 2
+23:04:59 small close c=16 caddy run 2
+23:05:08 small close c=16 photon run 3
+23:05:17 small close c=16 nginx run 3
+23:05:26 small close c=16 caddy run 3
+23:05:36 small close c=64 photon run 1
+23:05:45 small close c=64 nginx run 1
+23:05:54 small close c=64 caddy run 1
+23:06:03 small close c=64 photon run 2
+23:06:12 small close c=64 nginx run 2
+23:06:21 small close c=64 caddy run 2
+23:06:31 small close c=64 photon run 3
+23:06:40 small close c=64 nginx run 3
+23:06:49 small close c=64 caddy run 3

@@ -71,10 +71,10 @@
 <li><a href="#http2">HTTP/2</a></li>
 <li><a href="#http3-on-the-mac">HTTP/3 on the Mac</a></li>
 <li><a href="#linux">Linux</a></li>
-<li><a href="#caddy-coming-soon">Caddy (coming soon)</a></li>
+<li><a href="#caddy">Caddy</a></li>
 <li><a href="#method">Method</a></li>
 </ul></details>
-<p>How PhotonHTTP compares with nginx, Apache 2.4 and Vapor 4 and 5, on a Mac and on Linux. Every
+<p>How PhotonHTTP compares with nginx, Caddy, Apache 2.4 and Vapor 4 and 5, on a Mac and on Linux. Every
 number on this page was measured and recorded before this page was written. Each table names
 its source and the date of the run. Nothing here is estimated or extrapolated.</p>
 <p>The short version:</p>
@@ -85,6 +85,9 @@ CPU for each.</li>
 <li><strong>Mac, HTTP/1.1 and HTTP/2:</strong> Photon leads nginx, Apache and both Vapors on HTTP/1.1
 keep-alive and new connections, and nginx and Apache on cleartext HTTP/2. At 16 connections
 it uses a quarter to half of nginx's CPU per request.</li>
+<li><strong>Mac, Caddy:</strong> Photon serves 1.6–3.0× Caddy 2.11.1's requests a second on HTTP/1.1, HTTP/2
+and reused HTTP/3 connections at 4–15× less CPU per request, and is ahead on HTTP/3
+handshakes at less than half Caddy's CPU. Caddy is ahead of nginx only on HTTP/3 handshakes.</li>
 <li><strong>Linux:</strong> nginx is still ahead on HTTP/3 and on HTTP/1.1 new connections, and on a
 Raspberry Pi on keep-alive too. Photon is ahead of Apache and both Vapors on keep-alive.</li>
 </ul>
@@ -210,13 +213,40 @@ and the <a href="https://gist.github.com/brennanMKE/095e54b39c0250a46e0923aa322b
 3.4× Photon's HTTP/2 on small files (61k against 18k); on the droplet they are even (about
 21k), and Photon leads with 8 streams per connection (41.5k against 27.8k). Those runs predate
 the HTTP/3 engine work: nginx's HTTP/3 was 6.5× Photon's on the Pi and 2.2× on the droplet.</p>
-<h2 id="caddy-coming-soon"><a class="anchor" href="#caddy-coming-soon" aria-hidden="true">#</a>Caddy (coming soon)</h2>
-<blockquote>
-<p><strong>Placeholder.</strong> Caddy numbers measured with the same method are being added. Until then
-this section is intentionally empty.</p>
-</blockquote>
+<h2 id="caddy"><a class="anchor" href="#caddy" aria-hidden="true">#</a>Caddy</h2>
+<p><a href="https://caddyserver.com" rel="noopener">Caddy</a> 2.11.1 (Homebrew) against Photon and nginx 1.31.11 on the Mac,
+all three protocols, with the contention cases: <code>CONTENTION=1 SERVERS="photon nginx caddy"
+scripts/bench-servers.sh 7 3</code>, small file (14 bytes), 7 s × 3 runs interleaved, median.
+HTTP/1.1 and HTTP/2 use <code>oha</code> 1.17; HTTP/3 uses <code>sws-bench h3load</code>. Photon is the exp build at
+8ce9e8e with <code>--traits default,NGTCP2</code> and <code>"http3": {"engine": "ngtcp2"}</code>. Each cell is
+requests (or new connections) a second, then server µs of CPU per request. Source:
+<a href="https://github.com/brennanMKE/PhotonHTTP/tree/main/docs/benchmarks/caddy-mac" rel="noopener">caddy-mac</a>, 2026-12-16.</p>
+<p><strong>Load:</strong> a virtual machine was using 2–3 of the 12 cores during these runs, so the load
+average was 3.6–16.5. That costs all three servers alike, so the ranking holds, but every
+number is lower than on an idle Mac (compare Photon's 147.5k HTTP/3 requests a second at c=64
+above).</p>
+<p>Caddy runs with its admin API, config persistence and automatic HTTPS off, <code>file_server</code> on the
+same folder, bound to 127.0.0.1, with no access log. For HTTP/3 it uses the same test
+certificate as the others; for HTTP/2 it is set to <code>protocols h1 h2c</code>. Go's runtime uses every
+core. Nothing else is tuned.</p>
+<div class="table-wrap"><table><thead><tr><th>Case</th><th>Photon</th><th>nginx</th><th>Caddy</th></tr></thead><tbody><tr><td>HTTP/1.1 keep-alive, c=16</td><td><strong>86,473</strong>, 11.0</td><td>60,154, 51.8</td><td>44,997, 169.3</td></tr><tr><td>HTTP/1.1 keep-alive, c=64</td><td><strong>87,215</strong>, 17.2</td><td>62,645, 51.0</td><td>48,275, 163.7</td></tr><tr><td>HTTP/1.1 new connection per request, c=16</td><td><strong>23,914</strong>, 35.5</td><td>17,900, 140.1</td><td>9,687, 152.9 (2,285 client errors)</td></tr><tr><td>HTTP/1.1 new connection per request, c=64</td><td><strong>24,946</strong>, 29.3</td><td>17,142, 146.2</td><td>8,233, 160.5 (3,160 client errors)</td></tr><tr><td>HTTP/2 cleartext, 1 stream per connection, c=16</td><td><strong>72,824</strong>, 26.6</td><td>49,337, 54.7</td><td>39,622, 180.9</td></tr><tr><td>HTTP/2 cleartext, 1 stream per connection, c=64</td><td><strong>70,852</strong>, 43.8</td><td>50,665, 54.5</td><td>42,996, 179.0</td></tr><tr><td>HTTP/3, connections reused, c=16</td><td><strong>90,813</strong>, 29.0</td><td>38,538, 25.8</td><td>33,776, 184.6</td></tr><tr><td>HTTP/3, connections reused, c=64</td><td><strong>99,695</strong>, 29.2</td><td>33,723, 29.4</td><td>33,244, 173.7</td></tr><tr><td>HTTP/3, new connection per request, c=16</td><td><strong>4,854</strong>, 324.6</td><td>2,952, 317.0</td><td>4,503, 842.3 (44 slow)</td></tr><tr><td>HTTP/3, new connection per request, c=64</td><td><strong>6,173</strong>, 419.6</td><td>2,497, 370.7</td><td>3,471, 1,033.1 (236 slow)</td></tr><tr><td>HTTP/3, resumed TLS session, c=16</td><td><strong>4,273</strong>, 353.1</td><td>2,551, 354.5</td><td>3,951, 745.8 (41 slow)</td></tr><tr><td>HTTP/3, resumed TLS session, c=64</td><td><strong>6,411</strong>, 377.0</td><td>2,662, 351.6</td><td>3,727, 803.5 (278 slow)</td></tr></tbody></table></div>
+<p>"Slow" counts requests that took 900 ms or more (a lost first datagram and its retransmit);
+Photon and nginx had none. The run's HTTP/2 "new connection per request" rows are left out:
+they match the 1-stream rows within 4%, so oha 1.17 was not opening a connection per request
+over HTTP/2.</p>
+<ul>
+<li>Photon serves 1.6–3.0× Caddy's requests a second in every case except HTTP/3 new connections
+and resumption at c=16, where it is 8% ahead. Caddy uses 4–15× Photon's CPU per request on
+open connections and 2.1–2.6× on HTTP/3 handshakes.</li>
+<li>Caddy is ahead of nginx on HTTP/3 handshakes (1.4–1.55× the rate at 2.1–2.8× the CPU), level
+with it on reused HTTP/3 connections at c=64, and behind it everywhere else. With a new
+HTTP/1.1 connection per request Caddy served about half of nginx's rate and the load client reported thousands of errors.</li>
+<li>Memory: Photon stayed at 13–40 MB and nginx at 18–67 MB. Caddy used 66–88 MB on reused
+connections, but under HTTP/3 new connections it grew to 4.6 GB at c=16, 9.3 GB at c=64 and
+16.1 GB by the end of the resumption runs (resident memory after each case, one process).</li>
+</ul>
 <h2 id="method"><a class="anchor" href="#method" aria-hidden="true">#</a>Method</h2>
-<div class="table-wrap"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Mac</td><td>Mac mini, Apple M4 Pro, 12 cores, 64 GB, macOS 27.0. The owner's workstation: each run's load average is given above</td></tr><tr><td>Raspberry Pi 5</td><td>4 × Cortex-A76, aarch64, Debian 13 (host name yoyo)</td></tr><tr><td>Droplet</td><td>DigitalOcean, 1 vCPU, 458 MB, Ubuntu 24.04</td></tr><tr><td>HTTP/1.1 and HTTP/2 client</td><td><a href="https://github.com/hatoo/oha" rel="noopener">oha</a> 1.17.0 on the same machine</td></tr><tr><td>HTTP/3 client</td><td>oha 1.17 built with <code>--features http3</code> (steady state only: it reuses QUIC connections), and <code>sws-bench h3load</code>, Photon's ngtcp2 load client, for new connections and resumption</td></tr><tr><td>Servers</td><td>nginx 1.31.9–1.31.11 (Mac, Homebrew), 1.26.3 (Pi); Apache 2.4.71–2.4.72, event MPM; Vapor 4.122.4 and 5.0.0-beta.5, production environment, FileMiddleware</td></tr><tr><td>Files</td><td><code>hello.txt</code> (14 bytes), <code>index.html</code> (626 bytes), <code>large.bin</code> (100 KiB), served from disk by every server</td></tr><tr><td>Dates</td><td>2026-12-03 (five servers, three machines), 2026-12-15 (HTTP/1.1 update, M20 Mac and Pi), 2026-12-16 (Mac HTTP/3)</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Mac</td><td>Mac mini, Apple M4 Pro, 12 cores, 64 GB, macOS 27.0. The owner's workstation: each run's load average is given above</td></tr><tr><td>Raspberry Pi 5</td><td>4 × Cortex-A76, aarch64, Debian 13 (host name yoyo)</td></tr><tr><td>Droplet</td><td>DigitalOcean, 1 vCPU, 458 MB, Ubuntu 24.04</td></tr><tr><td>HTTP/1.1 and HTTP/2 client</td><td><a href="https://github.com/hatoo/oha" rel="noopener">oha</a> 1.17.0 on the same machine</td></tr><tr><td>HTTP/3 client</td><td>oha 1.17 built with <code>--features http3</code> (steady state only: it reuses QUIC connections), and <code>sws-bench h3load</code>, Photon's ngtcp2 load client, for new connections and resumption</td></tr><tr><td>Servers</td><td>nginx 1.31.9–1.31.11 (Mac, Homebrew), 1.26.3 (Pi); Caddy 2.11.1 (Mac, Homebrew); Apache 2.4.71–2.4.72, event MPM; Vapor 4.122.4 and 5.0.0-beta.5, production environment, FileMiddleware</td></tr><tr><td>Files</td><td><code>hello.txt</code> (14 bytes), <code>index.html</code> (626 bytes), <code>large.bin</code> (100 KiB), served from disk by every server</td></tr><tr><td>Dates</td><td>2026-12-03 (five servers, three machines), 2026-12-15 (HTTP/1.1 update, M20 Mac and Pi), 2026-12-16 (Mac HTTP/3, Caddy)</td></tr></tbody></table></div>
 <ul>
 <li>Every server binds 127.0.0.1 and logs no requests. nginx and Apache have their keep-alive
 request limits lifted; nothing else is tuned.</li>

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compare Photon, Vapor 4, Vapor 5, nginx and Apache serving the same files on loopback, on macOS
+# Compare Photon, Vapor 4, Vapor 5, nginx, Apache and Caddy serving the same files on loopback, on macOS
 # or Linux. Prints one TSV row per server and case (medians), plus a header of machine facts.
 #
 #   scripts/bench-servers.sh [duration_seconds] [repeats] > result.tsv
@@ -9,6 +9,7 @@
 #   PHOTON   photon executable              VAPOR4 / VAPOR5  VaporBench executables
 #   NGINX    nginx executable               APACHE           httpd / apache2 executable
 #   APACHE_MODULES  directory of Apache's mod_*.so          OHA  oha executable
+#   CADDY    caddy executable (only when SERVERS names caddy; it serves h1, h2c and h3)
 #   INDEX_HTML  the 626-byte page (Root/Public/index.html)
 #   SERVERS  subset to run (default: photon vapor4 vapor5 nginx apache)
 #   CASES    default "small:keepalive:16 small:keepalive:64 page:keepalive:16 large:keepalive:16 page:close:16"
@@ -243,6 +244,39 @@ EOF
   PIDS+=($!); PID_apache=$!
 }
 
+# Caddy: admin API, config persistence and automatic HTTPS off, its data and config under $WORK
+# (HOME and XDG_* point there), and skip_install_trust so it never touches the system trust
+# store. h3 uses the test identity's PEM files. Go's runtime runs on every core.
+start_caddy() {
+  local p=$1 d="$WORK/caddy" site protos tls=""; mkdir -p "$d"
+  case $PROTO in
+    h1) protos="h1"; site="http://127.0.0.1:$p" ;;
+    h2c) protos="h1 h2c"; site="http://127.0.0.1:$p" ;;
+    h3) protos="h1 h2 h3"; site="https://127.0.0.1:$p"; tls="tls $IDENTITY/cert.pem $IDENTITY/key.pem" ;;
+  esac
+  cat > "$d/Caddyfile" <<CADDYFILE
+{
+  admin off
+  persist_config off
+  auto_https off
+  skip_install_trust
+  storage file_system $d/data
+  servers {
+    protocols $protos
+  }
+}
+$site {
+  bind 127.0.0.1
+  $tls
+  root * $ROOT
+  file_server
+}
+CADDYFILE
+  HOME="$d" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/config" \
+    "$CADDY" run --config "$d/Caddyfile" --adapter caddyfile > "$WORK/logs/caddy.log" 2>&1 &
+  PIDS+=($!); PID_caddy=$!
+}
+
 NGINX_VERSION="$("$NGINX" -v 2>&1 | sed 's/.*nginx\///; s/ .*//')"
 NGINX_REUSEPORT=""; [ "$OS" = Darwin ] || NGINX_REUSEPORT=reuseport
 # Without reuseport (Linux only) the kernel spreads a QUIC connection's packets over all workers,
@@ -256,6 +290,7 @@ for s in $SERVERS; do
     vapor5) start_vapor 5 "$p" ;;
     nginx) start_nginx "$p" ;;
     apache) start_apache "$p" ;;
+    caddy) start_caddy "$p" ;;
   esac
 done
 for s in $SERVERS; do
@@ -352,7 +387,8 @@ else
   MEM=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo); OSV="$(. /etc/os-release; echo "$PRETTY_NAME")"
 fi
 echo "# machine	$(uname -m) | $CPU | $CORES cores | $MEM GB | $OSV"
-echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$APACHE" -v | head -1 | sed 's/.*Apache\///; s/ .*//') | oha $("$OHA" --version 2>/dev/null | awk '{print $2}') | h3client $H3CLIENT"
+CADDY_VERSION=""; case " $SERVERS " in *" caddy "*) CADDY_VERSION=" | caddy $("$CADDY" version | awk '{print $1}')" ;; esac
+echo "# versions	nginx $("$NGINX" -v 2>&1 | sed 's/.*nginx\///') | apache $("$APACHE" -v | head -1 | sed 's/.*Apache\///; s/ .*//') | oha $("$OHA" --version 2>/dev/null | awk '{print $2}') | h3client $H3CLIENT$CADDY_VERSION"
 echo "# load_before	$(uptime | sed 's/.*load averages*: //')"
 echo "# run	${DUR}s x ${REPS}"
 echo "# proto	$PROTO"

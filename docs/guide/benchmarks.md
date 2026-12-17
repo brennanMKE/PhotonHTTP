@@ -1,6 +1,6 @@
 # Benchmarks
 
-How PhotonHTTP compares with nginx, Apache 2.4 and Vapor 4 and 5, on a Mac and on Linux. Every
+How PhotonHTTP compares with nginx, Caddy, Apache 2.4 and Vapor 4 and 5, on a Mac and on Linux. Every
 number on this page was measured and recorded before this page was written. Each table names
 its source and the date of the run. Nothing here is estimated or extrapolated.
 
@@ -12,6 +12,9 @@ The short version:
 - **Mac, HTTP/1.1 and HTTP/2:** Photon leads nginx, Apache and both Vapors on HTTP/1.1
   keep-alive and new connections, and nginx and Apache on cleartext HTTP/2. At 16 connections
   it uses a quarter to half of nginx's CPU per request.
+- **Mac, Caddy:** Photon serves 1.6–3.0× Caddy 2.11.1's requests a second on HTTP/1.1, HTTP/2
+  and reused HTTP/3 connections at 4–15× less CPU per request, and is ahead on HTTP/3
+  handshakes at less than half Caddy's CPU. Caddy is ahead of nginx only on HTTP/3 handshakes.
 - **Linux:** nginx is still ahead on HTTP/3 and on HTTP/1.1 new connections, and on a
   Raspberry Pi on keep-alive too. Photon is ahead of Apache and both Vapors on keep-alive.
 
@@ -247,10 +250,55 @@ HTTP/2 and HTTP/3 on Linux, from the same 2026-12-03 runs
 21k), and Photon leads with 8 streams per connection (41.5k against 27.8k). Those runs predate
 the HTTP/3 engine work: nginx's HTTP/3 was 6.5× Photon's on the Pi and 2.2× on the droplet.
 
-## Caddy (coming soon)
+## Caddy
 
-> **Placeholder.** Caddy numbers measured with the same method are being added. Until then
-> this section is intentionally empty.
+[Caddy](https://caddyserver.com) 2.11.1 (Homebrew) against Photon and nginx 1.31.11 on the Mac,
+all three protocols, with the contention cases: `CONTENTION=1 SERVERS="photon nginx caddy"
+scripts/bench-servers.sh 7 3`, small file (14 bytes), 7 s × 3 runs interleaved, median.
+HTTP/1.1 and HTTP/2 use `oha` 1.17; HTTP/3 uses `sws-bench h3load`. Photon is the exp build at
+8ce9e8e with `--traits default,NGTCP2` and `"http3": {"engine": "ngtcp2"}`. Each cell is
+requests (or new connections) a second, then server µs of CPU per request. Source:
+[caddy-mac](../benchmarks/caddy-mac/), 2026-12-16.
+
+**Load:** a virtual machine was using 2–3 of the 12 cores during these runs, so the load
+average was 3.6–16.5. That costs all three servers alike, so the ranking holds, but every
+number is lower than on an idle Mac (compare Photon's 147.5k HTTP/3 requests a second at c=64
+above).
+
+Caddy runs with its admin API, config persistence and automatic HTTPS off, `file_server` on the
+same folder, bound to 127.0.0.1, with no access log. For HTTP/3 it uses the same test
+certificate as the others; for HTTP/2 it is set to `protocols h1 h2c`. Go's runtime uses every
+core. Nothing else is tuned.
+
+| Case | Photon | nginx | Caddy |
+|---|---|---|---|
+| HTTP/1.1 keep-alive, c=16 | **86,473**, 11.0 | 60,154, 51.8 | 44,997, 169.3 |
+| HTTP/1.1 keep-alive, c=64 | **87,215**, 17.2 | 62,645, 51.0 | 48,275, 163.7 |
+| HTTP/1.1 new connection per request, c=16 | **23,914**, 35.5 | 17,900, 140.1 | 9,687, 152.9 (2,285 client errors) |
+| HTTP/1.1 new connection per request, c=64 | **24,946**, 29.3 | 17,142, 146.2 | 8,233, 160.5 (3,160 client errors) |
+| HTTP/2 cleartext, 1 stream per connection, c=16 | **72,824**, 26.6 | 49,337, 54.7 | 39,622, 180.9 |
+| HTTP/2 cleartext, 1 stream per connection, c=64 | **70,852**, 43.8 | 50,665, 54.5 | 42,996, 179.0 |
+| HTTP/3, connections reused, c=16 | **90,813**, 29.0 | 38,538, 25.8 | 33,776, 184.6 |
+| HTTP/3, connections reused, c=64 | **99,695**, 29.2 | 33,723, 29.4 | 33,244, 173.7 |
+| HTTP/3, new connection per request, c=16 | **4,854**, 324.6 | 2,952, 317.0 | 4,503, 842.3 (44 slow) |
+| HTTP/3, new connection per request, c=64 | **6,173**, 419.6 | 2,497, 370.7 | 3,471, 1,033.1 (236 slow) |
+| HTTP/3, resumed TLS session, c=16 | **4,273**, 353.1 | 2,551, 354.5 | 3,951, 745.8 (41 slow) |
+| HTTP/3, resumed TLS session, c=64 | **6,411**, 377.0 | 2,662, 351.6 | 3,727, 803.5 (278 slow) |
+
+"Slow" counts requests that took 900 ms or more (a lost first datagram and its retransmit);
+Photon and nginx had none. The run's HTTP/2 "new connection per request" rows are left out:
+they match the 1-stream rows within 4%, so oha 1.17 was not opening a connection per request
+over HTTP/2.
+
+- Photon serves 1.6–3.0× Caddy's requests a second in every case except HTTP/3 new connections
+  and resumption at c=16, where it is 8% ahead. Caddy uses 4–15× Photon's CPU per request on
+  open connections and 2.1–2.6× on HTTP/3 handshakes.
+- Caddy is ahead of nginx on HTTP/3 handshakes (1.4–1.55× the rate at 2.1–2.8× the CPU), level
+  with it on reused HTTP/3 connections at c=64, and behind it everywhere else. With a new
+  HTTP/1.1 connection per request Caddy served about half of nginx's rate and the load client reported thousands of errors.
+- Memory: Photon stayed at 13–40 MB and nginx at 18–67 MB. Caddy used 66–88 MB on reused
+  connections, but under HTTP/3 new connections it grew to 4.6 GB at c=16, 9.3 GB at c=64 and
+  16.1 GB by the end of the resumption runs (resident memory after each case, one process).
 
 ## Method
 
@@ -261,9 +309,9 @@ the HTTP/3 engine work: nginx's HTTP/3 was 6.5× Photon's on the Pi and 2.2× on
 | Droplet | DigitalOcean, 1 vCPU, 458 MB, Ubuntu 24.04 |
 | HTTP/1.1 and HTTP/2 client | [oha](https://github.com/hatoo/oha) 1.17.0 on the same machine |
 | HTTP/3 client | oha 1.17 built with `--features http3` (steady state only: it reuses QUIC connections), and `sws-bench h3load`, Photon's ngtcp2 load client, for new connections and resumption |
-| Servers | nginx 1.31.9–1.31.11 (Mac, Homebrew), 1.26.3 (Pi); Apache 2.4.71–2.4.72, event MPM; Vapor 4.122.4 and 5.0.0-beta.5, production environment, FileMiddleware |
+| Servers | nginx 1.31.9–1.31.11 (Mac, Homebrew), 1.26.3 (Pi); Caddy 2.11.1 (Mac, Homebrew); Apache 2.4.71–2.4.72, event MPM; Vapor 4.122.4 and 5.0.0-beta.5, production environment, FileMiddleware |
 | Files | `hello.txt` (14 bytes), `index.html` (626 bytes), `large.bin` (100 KiB), served from disk by every server |
-| Dates | 2026-12-03 (five servers, three machines), 2026-12-15 (HTTP/1.1 update, M20 Mac and Pi), 2026-12-16 (Mac HTTP/3) |
+| Dates | 2026-12-03 (five servers, three machines), 2026-12-15 (HTTP/1.1 update, M20 Mac and Pi), 2026-12-16 (Mac HTTP/3, Caddy) |
 
 - Every server binds 127.0.0.1 and logs no requests. nginx and Apache have their keep-alive
   request limits lifted; nothing else is tuned.

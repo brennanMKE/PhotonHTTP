@@ -1,0 +1,19 @@
+# machine	arm64 | Apple M4 Pro | 12 cores | 64 GB | macOS 27.0
+# versions	nginx 1.31.11 | caddy v2.11.1 | oha 1.17.0 | h3client oha (recorded after the run: the script's versions line failed)
+# load_before	8.04 8.08 6.87
+# run	7s x 3
+# proto	h1
+server	case	conn	c	rps	p50_ms	p99_ms	p999_ms	spread_pct	errors	rss_mb	procs	cpu_us_req	load1	client_us_req	slow
+photon	small	keepalive	16	86473	0.185	0.291	0.460	2	9	12.7	1	11.0	9.50	24.0	-
+nginx	small	keepalive	16	60154	0.255	0.445	0.578	21	15	56.0	13	51.8	9.82	34.4	-
+caddy	small	keepalive	16	44997	0.314	1.052	2.982	1	13	66.2	1	169.3	10.63	33.5	-
+photon	small	keepalive	64	87215	0.695	0.972	1.774	5	62	15.5	1	17.2	11.61	26.1	-
+nginx	small	keepalive	64	62645	0.998	1.331	2.450	4	64	57.6	13	51.0	10.72	31.8	-
+caddy	small	keepalive	64	48275	1.080	5.620	11.659	3	64	66.5	1	163.7	12.18	28.9	-
+photon	small	close	16	23914	0.563	1.690	6.638	10	14	15.6	1	35.5	23.60	68.7	-
+nginx	small	close	16	17900	0.845	1.077	5.095	10	16	57.6	13	140.1	8.08	67.4	-
+caddy	small	close	16	9687	0.749	1.964	14.321	16	2285	66.6	1	152.9	24.47	140.3	-
+photon	small	close	64	24946	2.299	3.599	71.978	10	62	15.8	1	29.3	4.97	61.0	-
+nginx	small	close	64	17142	3.482	5.147	52.702	4	64	57.7	13	146.2	5.90	75.0	-
+caddy	small	close	64	8233	3.148	9.341	410.740	8	3160	66.7	1	160.5	7.98	160.9	-
+# load_after	3.61 7.38 8.42
