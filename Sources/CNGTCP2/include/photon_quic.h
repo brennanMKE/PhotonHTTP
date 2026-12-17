@@ -182,11 +182,19 @@ int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_le
 int photon_udp_reconnect(int fd, const struct sockaddr *local, socklen_t local_length,
                          const struct sockaddr *remote, socklen_t remote_length);
 
+/// Turns the destination address of each datagram (IP_PKTINFO / IPV6_RECVPKTINFO) on or off
+/// for a socket from photon_udp_connected_socket (#0230): on while it is disconnected and
+/// receives for every sender, off once it is connected again. 0, or -1 (errno).
+int photon_udp_set_pktinfo(int fd, int on);
+
 /// Receives one datagram on a socket from photon_udp_connected_socket. `*from_length` is 0 when
 /// it came from `peer`; otherwise `from` holds its real source (in `peer`'s family): a datagram
-/// queued between the socket's bind() and connect(), when it briefly received for every sender.
+/// queued between the socket's bind() and connect(), or while it was disconnected, when it
+/// received for every sender. Then `to` holds the address it was sent to (in `peer`'s family,
+/// port `local_port`) when the kernel gave one (photon_udp_set_pktinfo), else `*to_length` is 0.
 ssize_t photon_udp_recv_connected(int fd, uint8_t *buffer, size_t length, const struct sockaddr_storage *peer,
-                                  struct sockaddr_storage *from, socklen_t *from_length);
+                                  struct sockaddr_storage *from, socklen_t *from_length,
+                                  struct sockaddr_storage *to, socklen_t *to_length, uint16_t local_port);
 #endif
 
 /// Whether two socket addresses have the same family, address and port.

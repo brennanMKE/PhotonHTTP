@@ -942,17 +942,75 @@ int photon_udp_reconnect(int fd, const struct sockaddr *local, socklen_t local_l
     return 0;
 }
 
+int photon_udp_set_pktinfo(int fd, int on) {
+    struct sockaddr_storage bound;
+    socklen_t bl = sizeof bound;
+    if (getsockname(fd, (struct sockaddr *)&bound, &bl) != 0) return -1;
+    if (bound.ss_family == AF_INET6) return setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof on);
+    return setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof on);
+}
+
 ssize_t photon_udp_recv_connected(int fd, uint8_t *buffer, size_t length, const struct sockaddr_storage *peer,
-                                  struct sockaddr_storage *from, socklen_t *from_length) {
+                                  struct sockaddr_storage *from, socklen_t *from_length,
+                                  struct sockaddr_storage *to, socklen_t *to_length, uint16_t local_port) {
     struct sockaddr_storage source;
-    socklen_t source_length = sizeof source;
-    ssize_t n = recvfrom(fd, buffer, length, MSG_DONTWAIT, (struct sockaddr *)&source, &source_length);
+    struct iovec iov = {.iov_base = buffer, .iov_len = length};
+    union {
+        char buffer[CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(struct in_pktinfo))];
+        struct cmsghdr align;
+    } control;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_name = &source;
+    msg.msg_namelen = sizeof source;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buffer;
+    msg.msg_controllen = sizeof control.buffer;
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT);
     if (n < 0) return n;
+    socklen_t source_length = msg.msg_namelen;
+    *to_length = 0;
     struct sockaddr_storage unmapped_peer;
     photon_unmap((const struct sockaddr *)peer, sizeof *peer, &unmapped_peer);
     if (source_length == 0 || photon_sockaddr_equal((const struct sockaddr *)&source, (const struct sockaddr *)&unmapped_peer)) {
         *from_length = 0;   // from the peer
         return n;
+    }
+    // From another sender (#0230): the address it was sent to, when the kernel gave it. A
+    // disconnected socket is bound to the wildcard address, so its own address says nothing.
+    memset(to, 0, sizeof *to);
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) {
+            struct in6_pktinfo info;
+            memcpy(&info, CMSG_DATA(c), sizeof info);
+            struct sockaddr_in6 *a = (struct sockaddr_in6 *)to;
+            a->sin6_len = sizeof *a;
+            a->sin6_family = AF_INET6;
+            a->sin6_addr = info.ipi6_addr;
+            a->sin6_port = htons(local_port);
+            *to_length = sizeof *a;
+        } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo info;
+            memcpy(&info, CMSG_DATA(c), sizeof info);
+            if (peer->ss_family == AF_INET6) {   // the path's addresses are IPv4-mapped
+                struct sockaddr_in6 *a = (struct sockaddr_in6 *)to;
+                a->sin6_len = sizeof *a;
+                a->sin6_family = AF_INET6;
+                a->sin6_addr.s6_addr[10] = 0xff;
+                a->sin6_addr.s6_addr[11] = 0xff;
+                memcpy(&a->sin6_addr.s6_addr[12], &info.ipi_addr, 4);
+                a->sin6_port = htons(local_port);
+                *to_length = sizeof *a;
+            } else {
+                struct sockaddr_in *a = (struct sockaddr_in *)to;
+                a->sin_len = sizeof *a;
+                a->sin_family = AF_INET;
+                a->sin_addr = info.ipi_addr;
+                a->sin_port = htons(local_port);
+                *to_length = sizeof *a;
+            }
+        }
     }
     // Queued between bind() and connect(), when the socket briefly matched every sender.
     if (peer->ss_family == AF_INET6 && source.ss_family == AF_INET) {

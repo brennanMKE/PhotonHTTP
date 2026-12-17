@@ -105,7 +105,8 @@ extension NGTCP2QUICEngine {
         let peerLength = Self.length(of: peer)
         let localLength = Self.length(of: local)
         for _ in 0..<64 {
-            let (count, source) = Self.receivePathDatagram(socket.fd, into: receiveBuffer, peer: peer)
+            let (count, source, destination) = Self.receivePathDatagram(socket.fd, into: receiveBuffer, peer: peer,
+                                                                        localPort: Self.port(of: socket.local))
             if count < 0 {
                 if errno == EAGAIN || errno == EWOULDBLOCK { return }   // drained
                 // EINTR, or an ICMP error for an earlier send (ECONNREFUSED: the client's port
@@ -117,7 +118,14 @@ extension NGTCP2QUICEngine {
             let packet = UnsafeRawBufferPointer(rebasing: receiveBuffer[0..<count])
             if var (other, otherLength) = source {
                 // Never treated as this path's: routed (or forwarded) by its own address and ID.
-                dispatch(packet, remote: &other, remoteLength: otherLength, local: &local, localLength: localLength)
+                // A free socket is bound to the wildcard address and receives for every client
+                // of the port, on any of the host's addresses: the address the datagram was sent
+                // to, not the one the socket's last path used (#0230).
+                if var (to, toLength) = destination {
+                    dispatch(packet, remote: &other, remoteLength: otherLength, local: &to, localLength: toLength)
+                } else {
+                    dispatch(packet, remote: &other, remoteLength: otherLength, local: &local, localLength: localLength)
+                }
             } else {
                 // From the path's client, on the socket this engine holds for the path: a new
                 // connection of the path starts here (#0221).
@@ -128,16 +136,28 @@ extension NGTCP2QUICEngine {
         }
     }
 
-    /// One datagram from a path socket: its length (-1 and `errno` on failure), and its real
-    /// source when that is not `peer` (one queued between the socket's `bind` and `connect`).
+    /// One datagram from a path socket: its length (-1 and `errno` on failure), its real
+    /// source when that is not `peer` (one queued between the socket's `bind` and `connect`, or
+    /// one a free socket received), and then the address it was sent to, when the kernel gave
+    /// it (free sockets ask for it, #0230).
     static func receivePathDatagram(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer,
-                                    peer: sockaddr_storage) -> (count: Int, source: (sockaddr_storage, socklen_t)?) {
+                                    peer: sockaddr_storage, localPort: UInt16)
+        -> (count: Int, source: (sockaddr_storage, socklen_t)?, destination: (sockaddr_storage, socklen_t)?) {
         var peer = peer
         var other = sockaddr_storage()
         var otherLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        var to = sockaddr_storage()
+        var toLength = socklen_t(0)
         let count = photon_udp_recv_connected(fd, buffer.baseAddress!.assumingMemoryBound(to: UInt8.self), buffer.count,
-                                              &peer, &other, &otherLength)
-        return (count, count >= 0 && otherLength > 0 ? (other, otherLength) : nil)
+                                              &peer, &other, &otherLength, &to, &toLength, localPort)
+        guard count >= 0, otherLength > 0 else { return (count, nil, nil) }
+        return (count, (other, otherLength), toLength > 0 ? (to, toLength) : nil)
+    }
+
+    /// The port of `address` (IPv4 or IPv6), in host order.
+    static func port(of address: sockaddr_storage) -> UInt16 {
+        var address = address
+        return withUnsafeBytes(of: &address) { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 2, as: UInt16.self)) }
     }
 
     /// The engine that owns a datagram that no route of the receiving engine matched, and
@@ -295,6 +315,7 @@ extension NGTCP2QUICEngine {
             }
             if result == 0 {
                 freeSockets.remove(at: index)
+                _ = photon_udp_set_pktinfo(socket.fd, 0)   // connected: its datagrams are its path's
                 return socket
             }
             if result == -1 && errno == EAFNOSUPPORT {   // another family: try an older one
@@ -353,6 +374,9 @@ extension NGTCP2QUICEngine {
                 guard socket.users == 0 else { continue }   // a new connection of the path took it
                 if pathSockets[socket.key] === socket { pathSockets.removeValue(forKey: socket.key) }
                 if reading {
+                    // Before the disconnect: Darwin then binds it to the wildcard address, and it
+                    // receives new clients' datagrams to any of the host's addresses (#0230).
+                    _ = photon_udp_set_pktinfo(socket.fd, 1)
                     var unspecified = sockaddr()
                     unspecified.sa_len = UInt8(MemoryLayout<sockaddr>.size)
                     unspecified.sa_family = sa_family_t(AF_UNSPEC)
