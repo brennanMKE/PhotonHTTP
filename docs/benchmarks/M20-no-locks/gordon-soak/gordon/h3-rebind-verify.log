@@ -1,0 +1,36 @@
+19:45:17 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 6.13 maxms 31.5 slow 0 statuses {"200": 12002}
+19:50:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 49.38 maxms 990.9 slow 1 statuses {"200": 12002}
+19:55:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 10.82 maxms 22.1 slow 0 statuses {"200": 12002}
+20:00:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 480 p99ms 13.2 maxms 51.1 slow 0 statuses {"200": 12002}
+20:05:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 13.09 maxms 46.4 slow 0 statuses {"200": 12002}
+20:10:18 12001 40 errors 1 {"idle-timeout": 1} handshakes 3 resumed 0 rebinds 479 p99ms 37.61 maxms 1099.1 slow 5 statuses {"200": 12001}
+20:15:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 10.86 maxms 1012.0 slow 4 statuses {"200": 12002}
+20:20:18 11985 40 errors 0 {} handshakes 2 resumed 0 rebinds 478 p99ms 26.24 maxms 189.9 slow 0 statuses {"200": 11985}
+20:25:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 21.02 maxms 77.3 slow 0 statuses {"200": 12002}
+20:30:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 39.21 maxms 1130.0 slow 5 statuses {"200": 12002}
+20:35:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 25.38 maxms 1040.6 slow 5 statuses {"200": 12002}
+20:40:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 17.39 maxms 1039.0 slow 6 statuses {"200": 12002}
+20:45:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 19.43 maxms 1019.2 slow 4 statuses {"200": 12002}
+20:50:18 11996 40 errors 0 {} handshakes 2 resumed 0 rebinds 478 p99ms 73.91 maxms 1093.6 slow 2 statuses {"200": 11996}
+20:55:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 10.94 maxms 71.1 slow 0 statuses {"200": 12002}
+21:00:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 16.07 maxms 1041.9 slow 1 statuses {"200": 12002}
+21:05:18 11921 40 errors 0 {} handshakes 2 resumed 0 rebinds 476 p99ms 86.48 maxms 1077.8 slow 6 statuses {"200": 11921}
+21:10:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 37.45 maxms 1031.9 slow 6 statuses {"200": 12002}
+21:15:18 11725 39 errors 0 {} handshakes 2 resumed 0 rebinds 468 p99ms 106.49 maxms 1147.2 slow 4 statuses {"200": 11725}
+21:20:18 11930 40 errors 0 {} handshakes 2 resumed 0 rebinds 476 p99ms 86.34 maxms 1096.5 slow 4 statuses {"200": 11930}
+21:25:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 20.27 maxms 45.6 slow 0 statuses {"200": 12002}
+21:30:18 11609 39 errors 0 {} handshakes 2 resumed 0 rebinds 463 p99ms 116.24 maxms 1172.3 slow 6 statuses {"200": 11609}
+21:35:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 15.18 maxms 47.9 slow 0 statuses {"200": 12002}
+21:40:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 37.98 maxms 1033.7 slow 2 statuses {"200": 12002}
+21:45:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 480 p99ms 15.62 maxms 43.0 slow 0 statuses {"200": 12002}
+21:50:18 12001 40 errors 1 {"idle-timeout": 1} handshakes 3 resumed 0 rebinds 480 p99ms 24.92 maxms 1015.3 slow 2 statuses {"200": 12001}
+21:55:18 11292 38 errors 0 {} handshakes 2 resumed 0 rebinds 451 p99ms 137.78 maxms 1149.6 slow 4 statuses {"200": 11292}
+22:00:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 16.24 maxms 57.8 slow 0 statuses {"200": 12002}
+22:05:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 29.08 maxms 989.2 slow 1 statuses {"200": 12002}
+22:10:18 11975 40 errors 0 {} handshakes 2 resumed 0 rebinds 478 p99ms 76.1 maxms 1061.2 slow 5 statuses {"200": 11975}
+22:15:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 37.25 maxms 1044.5 slow 9 statuses {"200": 12002}
+22:20:18 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 480 p99ms 10.33 maxms 39.1 slow 0 statuses {"200": 12002}
+22:25:19 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 15.96 maxms 41.8 slow 0 statuses {"200": 12002}
+22:30:19 11999 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 54.71 maxms 1066.1 slow 1 statuses {"200": 11999}
+22:35:19 12002 40 errors 0 {} handshakes 2 resumed 0 rebinds 479 p99ms 16.71 maxms 63.1 slow 0 statuses {"200": 12002}
+22:40:17 11026 37 errors 0 {} handshakes 2 resumed 0 rebinds 440 p99ms 141.51 maxms 1170.0 slow 4 statuses {"200": 11026}
