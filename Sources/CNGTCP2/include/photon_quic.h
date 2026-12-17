@@ -121,6 +121,13 @@ photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, 
                                          const unsigned char *alpn, unsigned int alpn_length,
                                          void *user_data, int *error);
 
+/// Writes a client's Initial datagram that carries only PING and PADDING (1200 bytes), for
+/// `dcid` and `scid`, protected with the client's Initial keys: what OpenSSL's QUIC client
+/// sends as its probe when its first flight got no answer (#0237). For tests. The length, or -1.
+ngtcp2_ssize photon_quic_write_client_probe_initial(uint8_t *dest, size_t destlen, uint32_t version,
+                                                    const ngtcp2_cid *dcid, const ngtcp2_cid *scid,
+                                                    int64_t pkt_num);
+
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn);
 SSL *photon_quic_conn_ssl(photon_quic_conn *conn);
 void photon_quic_conn_free(photon_quic_conn *conn);

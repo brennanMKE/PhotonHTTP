@@ -267,12 +267,23 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         return true
     }
 
-    func receive(_ bytes: UnsafePointer<UInt8>, count: Int, path: inout ngtcp2_path) {
+    /// `accepting`: the datagram the connection was accepted for, its first.
+    func receive(_ bytes: UnsafePointer<UInt8>, count: Int, path: inout ngtcp2_path, accepting: Bool = false) {
         guard let conn else { return }
         var info = ngtcp2_pkt_info()
         let rv = photon_conn_read_pkt(conn, &path, &info, bytes, count, photon_quic_now())
         if rv != 0 {
             switch rv {
+            case NGTCP2_ERR_DROP_CONN where accepting:
+                // #0237: a client Initial without CRYPTO data, the probe a client whose first
+                // flight was lost sends when its PTO fires. OpenSSL's QUIC client (curl) probes
+                // with PING only and resends its ClientHello only once a packet sent after it is
+                // acknowledged; dropped here, every probe was dropped the same way and the
+                // client never connected. Its acknowledgement makes the client declare the
+                // first flight lost and send it again (ngtcp2 processed the packet before it
+                // returned DROP_CONN, so the connection can answer it). A first Initial that
+                // could not be decrypted leaves nothing to acknowledge: dropped.
+                if flush() == 0 { terminate(nil) }
             case NGTCP2_ERR_DRAINING, NGTCP2_ERR_CLOSING, NGTCP2_ERR_DROP_CONN, NGTCP2_ERR_RETRY:
                 // The peer closed, or the connection cannot continue. RETRY: a later Initial of a
                 // split ClientHello came first; drop the state (no Retry support) and let the
@@ -314,8 +325,10 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
 
     /// Writes every packet ngtcp2 has ready: stream data round-robin, then acknowledgements and
     /// control frames. Stops when ngtcp2 has nothing more (or congestion control says wait).
-    func flush() {
-        guard let conn else { return }
+    /// The number of datagrams sent.
+    @discardableResult
+    func flush() -> Int {
+        guard let conn else { return 0 }
         if pendingConnectionCredit > 0 {
             for stream in creditStreams {
                 _ = ngtcp2_conn_extend_max_stream_offset(conn, stream.id, stream.pendingCredit)
@@ -357,7 +370,8 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
                         skipped.insert(candidate.id)
                         continue
                     default:
-                        return failWrite(Int32(written))
+                        failWrite(Int32(written))
+                        return packets
                     }
                 }
                 if dataLength >= 0 {
@@ -373,7 +387,10 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
             } else {
                 written = photon_conn_writev_stream(conn, &path.pointee.path, &info, buffer, capacity, &dataLength,
                                                     0, -1, nil, 0, now)
-                if written < 0 { return failWrite(Int32(written)) }
+                if written < 0 {
+                    failWrite(Int32(written))
+                    return packets
+                }
             }
             if written == 0 {
                 if candidate != nil {
@@ -390,6 +407,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         // The pacing timer only when it holds packets back (#0222).
         expiry = photon_conn_flushed(conn, now, heldBack || packets >= 256 ? 1 : 0)
         engine.expiries.update(self)
+        return packets
     }
 
     private func failWrite(_ rv: Int32) {

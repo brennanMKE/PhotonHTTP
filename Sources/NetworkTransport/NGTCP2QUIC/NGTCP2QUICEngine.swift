@@ -841,7 +841,7 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
         handshaking += 1
         connection.countsAsHandshaking = true
         connection.addInitialRoutes(original: QUICConnectionID(header.dcid))
-        connection.receive(bytes, count: count, path: &path)
+        connection.receive(bytes, count: count, path: &path, accepting: true)
         #if !os(Linux)
         reportLoadAfterAccepting()
         #endif

@@ -1,0 +1,9 @@
+before r1 keepalive64 106466 req/s errors {} | newconn16 3956 req/s errors {} | load { 4.02 3.00 2.73 }
+before r2 keepalive64 107046 req/s errors {} | newconn16 3929 req/s errors {} | load { 4.98 3.29 2.84 }
+after r1 keepalive64 103487 req/s errors {} | newconn16 3959 req/s errors {} | load { 6.15 3.69 3.00 }
+after r2 keepalive64 109562 req/s errors {} | newconn16 3879 req/s errors {} | load { 6.70 3.98 3.12 }
+before r1 keepalive64 106689 req/s errors {} | newconn16 3964 req/s errors {} | load { 6.33 4.11 3.19 }
+before r2 keepalive64 107812 req/s errors {} | newconn16 3871 req/s errors {} | load { 6.73 4.34 3.29 }
+after r1 keepalive64 102995 req/s errors {} | newconn16 3943 req/s errors {} | load { 6.66 4.51 3.38 }
+after r2 keepalive64 107217 req/s errors {} | newconn16 3910 req/s errors {} | load { 6.85 4.70 3.48 }
+
