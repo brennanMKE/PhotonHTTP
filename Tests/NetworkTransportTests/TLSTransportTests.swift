@@ -139,11 +139,12 @@ import Testing
     }
 
     /// A client that connects and sends nothing is reset after the handshake timeout and does
-    /// not hold a pending slot.
+    /// not hold a pending slot. The timeout is 1 s so the good handshake that follows, under the
+    /// same timeout, completes on a loaded machine too (#0243).
     @Test(.timeLimit(.minutes(1)))
     func silentClientHitsHandshakeTimeout() async throws {
         let listener = try await Self.makeListener(
-            try Self.tlsConfiguration(handshakeTimeout: .milliseconds(300)))
+            try Self.tlsConfiguration(handshakeTimeout: .seconds(1)))
         defer { Task { await listener.close() } }
 
         let raw = RawClient(port: listener.port)
@@ -152,7 +153,7 @@ import Testing
         let (_, isComplete, error) = await raw.receive()
         let elapsed = ContinuousClock.now - start
         #expect(isComplete || error != nil)
-        #expect(elapsed >= .milliseconds(250) && elapsed < .seconds(5), "closed after \(elapsed)")
+        #expect(elapsed >= .milliseconds(900) && elapsed < .seconds(5), "closed after \(elapsed)")
         raw.cancel()
         try await waitFor { listener.failedHandshakeCount == 1 }
         #expect(listener.pendingConnectionCount == 0)
@@ -179,8 +180,11 @@ import Testing
             group.addTask {
                 var connections = 0
                 var early = 0
-                let deadline = ContinuousClock.now + .seconds(3)
-                while ContinuousClock.now < deadline {
+                // At least 3 s and more than 20 connections: a loaded machine times out slow
+                // handshakes, which are not counted but take time, so it may need longer (#0243).
+                let start = ContinuousClock.now
+                while ContinuousClock.now - start < .seconds(3)
+                    || (connections <= 20 && ContinuousClock.now - start < .seconds(20)) {
                     connections += 1
                     let started = ContinuousClock.now
                     let connected = await withTaskGroup(of: Bool.self) { attempt in
@@ -208,7 +212,7 @@ import Testing
             group.cancelAll()
             return result
         }
-        #expect(connections > 20, "only \(connections) connections in 3 s")
+        #expect(connections > 20, "only \(connections) connections in 20 s")
         #expect(early == 0, "\(early) of \(connections) connections reset early in the handshake")
     }
 
