@@ -177,6 +177,8 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
 
     // Engine-confined.
     var connections: [ObjectIdentifier: NGTCP2QUICConnection] = [:]
+    /// Handshakes replaced by one on the client's new path (#0235, tests).
+    var handshakesRestarted = 0
     /// Connection timers that fell due and were handled (tests, #0222).
     var expiriesHandled = 0
     var routes: [QUICConnectionID: NGTCP2QUICConnection] = [:]
@@ -661,7 +663,26 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                                                remote: ngtcp2_addr(addr: remoteAddress, addrlen: ngtcp2_socklen(remoteLength)),
                                                user_data: nil)
                         if let connection = routes[key] {
-                            connection.receive(bytes, count: packet.count, path: &path)
+                            if bytes[0] & 0x80 != 0, connection.countsAsHandshaking, connection.originalDestination == key,
+                               Self.isInitial(bytes[0], version: versionCID.version),
+                               !connection.isOnAcceptedPath(remote: remotePointer, local: localPointer),
+                               ngtcp2_accept(nil, bytes, packet.count) == 0 {
+                                // #0235: the client's Initial again, still to the destination ID it
+                                // chose, so it has heard nothing from the connection, and from
+                                // another path than the one the connection was accepted on.
+                                // ngtcp2 ignores packets from another path during the handshake,
+                                // so that connection could only wait out its idle timeout (30 s)
+                                // while the client's retransmissions went to it unanswered: it
+                                // was accepted on a path the client cannot be reached on (its NAT
+                                // rebound, or the first datagram's address was recorded wrong).
+                                // A new connection on this path replaces it, if this datagram can
+                                // start one (a client's Initial datagram of full size).
+                                connection.terminate(nil)
+                                handshakesRestarted &+= 1
+                                accept(bytes, count: packet.count, path: &path, remote: remotePointer.pointee, local: localPointer.pointee)
+                            } else {
+                                connection.receive(bytes, count: packet.count, path: &path)
+                            }
                         } else {
                             accept(bytes, count: packet.count, path: &path, remote: remotePointer.pointee, local: localPointer.pointee)
                         }
@@ -669,6 +690,12 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Whether a long-header packet is an Initial (QUIC v1 type 0, v2 type 1, RFC 9369).
+    static func isInitial(_ first: UInt8, version: UInt32) -> Bool {
+        let type = (first & 0x30) >> 4
+        return version == 0x6b33_43cf ? type == 1 : type == 0
     }
 
     /// Copies a datagram to the engine that owns its connection, on this engine's own ring in

@@ -135,6 +135,12 @@ extension NGTCP2QUICEngine {
                     dispatch(packet, remote: &other, remoteLength: otherLength, local: &local, localLength: localLength)
                 }
             } else {
+                // A socket reused from the free ones reports each datagram's destination until
+                // its client's first datagram (#0235): see ``reconnectFreeSocket``.
+                if socket.reportsDestination {
+                    socket.reportsDestination = false
+                    _ = photon_udp_set_pktinfo(socket.fd, 0)
+                }
                 // From the path's client, on the socket this engine holds for the path: a new
                 // connection of the path starts here (#0221).
                 dispatch(packet, remote: &peer, remoteLength: peerLength, local: &local, localLength: localLength,
@@ -358,8 +364,15 @@ extension NGTCP2QUICEngine {
                 }
             }
             if result == 0 {
+                // Connected: its datagrams are its path's, and it needs no destination address.
+                // It is turned off at the client's first datagram (``receive(on:available:)``),
+                // not now (#0235): a datagram from another client that the kernel matched to the
+                // socket while it was still free, but queued only once the connect let go of the
+                // socket, would then come without one and be taken as sent to this path's local
+                // address. With clients on two of the host's addresses (loopback and a tailnet),
+                // a connection accepted so never answered the client from the address it used,
+                // and the client's retransmitted Initials went to it until its idle timeout.
                 freeSockets.remove(at: index)
-                _ = photon_udp_set_pktinfo(socket.fd, 0)   // connected: its datagrams are its path's
                 return socket
             }
             if result == -1 && errno == EAFNOSUPPORT {   // another family: try an older one
@@ -421,6 +434,7 @@ extension NGTCP2QUICEngine {
                     // Before the disconnect: Darwin then binds it to the wildcard address, and it
                     // receives new clients' datagrams to any of the host's addresses (#0230).
                     _ = photon_udp_set_pktinfo(socket.fd, 1)
+                    socket.reportsDestination = true
                     var unspecified = sockaddr()
                     unspecified.sa_len = UInt8(MemoryLayout<sockaddr>.size)
                     unspecified.sa_family = sa_family_t(AF_UNSPEC)
@@ -658,6 +672,9 @@ final class QUICPathSocket {
     var isFree = false
     /// Closed, not kept, once its last connection ended (#0221).
     var closesForGood = false
+    /// The kernel adds each datagram's destination address (IP_PKTINFO): while it is free
+    /// (#0230), and once reused until its client's first datagram (#0235).
+    var reportsDestination = false
     var isClosed = false
 
     init(fd: Int32, key: QUICPathKey, remote: sockaddr_storage, local: sockaddr_storage) {

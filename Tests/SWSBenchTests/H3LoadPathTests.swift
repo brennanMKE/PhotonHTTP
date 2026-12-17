@@ -7,6 +7,7 @@ import HTTP3
 import HTTPCore
 import HTTPTestSupport
 @testable import NetworkTransport
+import Synchronization
 import Testing
 
 /// A client that moves to a new UDP port (NAT rebinding: the server only sees packets from a
@@ -98,6 +99,46 @@ struct H3LoadPathTests {
             // socket sent every later packet of every rebound connection (about 30 per response).
             #expect(moves >= result.client.rebinds / 2, "moves \(moves), rebinds \(result.client.rebinds)")
             #expect(listenerSends <= 8 * result.client.rebinds, "listener sends \(listenerSends), rebinds \(result.client.rebinds)")
+            #endif
+        }
+    }
+
+    /// #0235: a connection accepted on a path the client cannot be reached on (here the
+    /// client's NAT rebinds before the server's first answer arrives; in the #0231 soak, likely
+    /// a first Initial taken as sent to another of the server's addresses) got the client's
+    /// retransmitted Initials from the client's real path. ngtcp2 ignores packets from another
+    /// path during the handshake, so the client heard nothing until the connection's idle
+    /// timeout (curl: `000` after 30 s). Now a new connection on the new path replaces it: the
+    /// handshake completes after one retransmission. With and without a ClientHello split over
+    /// two Initial datagrams (the default groups include ML-KEM).
+    @Test(arguments: [nil, "X25519"])
+    func aHandshakeWhoseClientMovedBeforeTheFirstAnswerCompletesOnTheNewPath(groups: String?) async throws {
+        try await Self.withServer(engines: 1) { port, listener in
+            let relay = try RebindingRelay(serverPort: port)
+            let thread = Thread { relay.run() }
+            thread.start()
+            defer { relay.stop() }
+            var options = H3LoadOptions()
+            options.port = relay.port
+            options.connections = 1
+            options.threads = 1
+            options.newConnection = true
+            options.tlsGroups = groups
+            options.requests = 3
+            options.duration = 30
+            options.grace = 20
+            let result = try await Self.load(options)
+            #expect(relay.rebound, "the relay never moved the client")
+            #expect(result.errorDistribution.isEmpty, "\(result.errorDistribution)")
+            #expect(result.client.requests == 3)
+            // One retransmission (about 1 s), not the server's idle timeout.
+            #expect((result.latencyPercentiles?.max ?? 99) < 4, "\(String(describing: result.latencyPercentiles))")
+            #if !os(Linux)
+            let engine = try #require(listener.engines.withLock { $0.first })
+            let restarted = await withCheckedContinuation { continuation in
+                engine.perform { continuation.resume(returning: engine.handshakesRestarted) }
+            }
+            #expect(restarted >= 1)
             #endif
         }
     }
@@ -199,6 +240,124 @@ struct H3LoadPathTests {
             await listener.close()
             try await group.waitForAll()
         }
+    }
+}
+/// A loopback UDP relay between a client and the server (#0235) that moves the client to a new
+/// port as the server sees it, as a NAT that rebinds: the server's first datagram, and every later
+/// one to the client's first port, is lost, and the client's datagrams from then on reach the
+/// server from a second port, whose answers are relayed. 127.0.0.1 only (AGENTS.md).
+final class RebindingRelay: @unchecked Sendable {
+    // @unchecked: the sockets are immutable; `state` is behind a Mutex.
+    let port: UInt16
+    private let front: Int32
+    private let first: Int32
+    private let second: Int32
+    private let serverPort: UInt16
+    private let state = Mutex((stopped: false, rebound: false))
+
+    init(serverPort: UInt16) throws {
+        self.serverPort = serverPort
+        let front = try Self.bindLoopback()
+        self.front = front
+        first = try Self.bindLoopback()
+        second = try Self.bindLoopback()
+        var address = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(front, $0, &length) }
+        }
+        port = UInt16(bigEndian: address.sin_port)
+    }
+
+    deinit {
+        for fd in [front, first, second] { _ = close(fd) }
+    }
+
+    var rebound: Bool { state.withLock { $0.rebound } }
+    func stop() { state.withLock { $0.stopped = true } }
+
+    /// Relays until ``stop()`` (polls every 20 ms). On its own thread.
+    func run() {
+        var client = sockaddr_in()
+        var haveClient = false
+        var server = Self.loopback(port: serverPort)
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var fds = [front, first, second].map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+        var hasRebound = false
+        while !state.withLock({ $0.stopped }) {
+            guard poll(&fds, 3, 20) > 0 else { continue }
+            if fds[0].revents & Int16(POLLIN) != 0 {
+                var from = sockaddr_in()
+                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = buffer.withUnsafeMutableBytes { raw in
+                    withUnsafeMutablePointer(to: &from) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(front, raw.baseAddress, raw.count, 0, $0, &length) }
+                    }
+                }
+                if n > 0 {
+                    client = from
+                    haveClient = true
+                    let out = hasRebound ? second : first
+                    _ = buffer.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &server) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                sendto(out, raw.baseAddress, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+            }
+            for index in 1...2 where fds[index].revents & Int16(POLLIN) != 0 {
+                let n = buffer.withUnsafeMutableBytes { recv(fds[index].fd, $0.baseAddress, $0.count, 0) }
+                guard n > 0 else { continue }
+                if index == 1 {
+                    // Lost: the client's first port no longer reaches it.
+                    if !hasRebound {
+                        hasRebound = true
+                        state.withLock { $0.rebound = true }
+                    }
+                } else if haveClient {
+                    _ = buffer.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &client) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                sendto(front, raw.baseAddress, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+            }
+            for index in fds.indices { fds[index].revents = 0 }
+        }
+    }
+
+    private static func loopback(port: UInt16) -> sockaddr_in {
+        var address = sockaddr_in()
+        #if !os(Linux)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+        return address
+    }
+
+    private static func bindLoopback() throws -> Int32 {
+        #if os(Linux)
+        let fd = socket(AF_INET, Int32(SOCK_DGRAM.rawValue), 0)
+        #else
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        #endif
+        guard fd >= 0 else { throw TransportError(errno: errno) }
+        var address = loopback(port: 0)
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard result == 0 else {
+            let code = errno
+            _ = close(fd)
+            throw TransportError(errno: code)
+        }
+        return fd
     }
 }
 #endif
