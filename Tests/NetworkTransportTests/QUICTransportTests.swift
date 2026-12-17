@@ -244,13 +244,18 @@ import Testing
             group.addTask {
                 let connection = try await accept(listener)
                 // Control stream (SETTINGS QPACK_MAX_TABLE_CAPACITY=0, QPACK_BLOCKED_STREAMS=0),
-                // then the QPACK encoder and decoder streams, as in the spike.
-                let control = try await connection.openUnidirectionalStream()
-                try await control.send(ByteBuffer(bytes: [0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00]), endOfStream: false)
-                let encoder = try await connection.openUnidirectionalStream()
-                try await encoder.send(ByteBuffer(bytes: [0x02]), endOfStream: false)
-                let decoder = try await connection.openUnidirectionalStream()
-                try await decoder.send(ByteBuffer(bytes: [0x03]), endOfStream: false)
+                // then the QPACK encoder and decoder streams, as in the spike. They open in a
+                // child task while the loop below accepts curl's streams, as HTTP3 does: opening
+                // them first deadlocks with curl 8.24, whose own streams arrive before ours open.
+                async let opened: [QUICStreamTransport] = {
+                    let control = try await connection.openUnidirectionalStream()
+                    try await control.send(ByteBuffer(bytes: [0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00]), endOfStream: false)
+                    let encoder = try await connection.openUnidirectionalStream()
+                    try await encoder.send(ByteBuffer(bytes: [0x02]), endOfStream: false)
+                    let decoder = try await connection.openUnidirectionalStream()
+                    try await decoder.send(ByteBuffer(bytes: [0x03]), endOfStream: false)
+                    return [control, encoder, decoder]
+                }()
                 var critical: [QUICStreamTransport] = []   // curl's control and QPACK streams stay open
                 for try await stream in connection.inboundStreams {
                     if stream.isUnidirectional {
@@ -265,9 +270,11 @@ import Testing
                     try await stream.send(ByteBuffer(bytes: response), endOfStream: true)
                     break
                 }
+                // curl may close the connection before our streams are all open.
+                let local = try? await opened
                 try await Task.sleep(for: .milliseconds(200))
                 await connection.close(applicationError: 0x100)
-                _ = critical
+                _ = (critical, local)
             }
             group.addTask {
                 let result = (try? await runProcess(Self.curlPath, [
