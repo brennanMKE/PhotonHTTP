@@ -169,8 +169,16 @@ struct H3ResponseParser {
     private var headWanted = 0
     private(set) var status = 0
     private(set) var bodyBytes = 0
+    /// `h3load --verify` (#0227): the body every response must have; `mismatch` once a DATA
+    /// byte differs from it (or the body runs past it).
+    var expected: UnsafeBufferPointer<UInt8>?
+    private(set) var mismatch = false
 
-    mutating func reset() { self = H3ResponseParser() }
+    mutating func reset() {
+        let expected = self.expected
+        self = H3ResponseParser()
+        self.expected = expected
+    }
 
     mutating func consume(_ data: UnsafePointer<UInt8>, count: Int) {
         var at = 0
@@ -202,6 +210,16 @@ struct H3ResponseParser {
             case .payload:
                 let take = Int(min(UInt64(count - at), remaining))
                 if frameType == 0x00 {
+                    if let expected, !mismatch {
+                        if bodyBytes + take > expected.count {
+                            mismatch = true
+                        } else {
+                            for offset in 0..<take where expected[bodyBytes + offset] != data[at + offset] {
+                                mismatch = true
+                                break
+                            }
+                        }
+                    }
                     bodyBytes += take
                 } else if frameType == 0x01 && headCount < headWanted {
                     let copy = min(take, headWanted - headCount)

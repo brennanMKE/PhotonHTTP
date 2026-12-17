@@ -30,6 +30,25 @@ struct H3LoadOptions: Sendable {
     /// client port, when the first datagram from the server arrived, datagrams sent and
     /// received, failed sends. For matching a stall against a server-side trace.
     var logSlow = false
+    /// NAT rebinding (#0227): after every this many responses on a connection, the client moves
+    /// it to a new UDP socket (a new client port) and tells only its own ngtcp2 connection
+    /// (`ngtcp2_conn_set_local_addr`), as a NAT that rebinds would. 0: never. Reuse mode only.
+    var rebindEvery = 0
+    /// Active migration (#0227): after every this many responses, the connection moves to a new
+    /// client port with path validation (`ngtcp2_conn_initiate_migration`). 0: never.
+    var migrateEvery = 0
+    /// Percent of datagrams dropped on send and on receive (#0227): loss without netem.
+    var dropPercent = 0.0
+    /// Percent of sent datagrams held back and sent after the next one of the same flush.
+    var reorderPercent = 0.0
+    /// Every response body must equal these bytes, with status 200 (#0227), or counts as the
+    /// error `body-mismatch`.
+    var expectedBody: [UInt8]?
+    /// Linux only: a server address that is not loopback (#0227).
+    var allowRemote = false
+    /// Requests per second over all threads (#0227: soak runs at a moderate rate); 0: as fast
+    /// as the connections allow.
+    var rate = 0.0
 
     var effectiveThreads: Int { max(1, min(connections, threads > 0 ? threads : 4)) }
 }
@@ -48,6 +67,15 @@ struct H3WorkerStats: Sendable {
     /// Datagrams the client sent and received (#0223: what the server's syscalls answer).
     var datagramsSent = 0
     var datagramsReceived = 0
+    /// `--drop-percent` / `--reorder-percent` (#0227).
+    var datagramsDropped = 0
+    var datagramsReordered = 0
+    /// Connections moved to a new client port (`--rebind-every`, `--migrate-every`).
+    var rebinds = 0
+    /// Idle keep-alive connections closed without a request in flight (not errors).
+    var idleCloses = 0
+    /// `--migrate-every`: moves put off, the server had no spare connection ID for the client.
+    var migrationsBlocked = 0
     var statusCounts: [Int: Int] = [:]
     var errors: [String: Int] = [:]
     var inFlightAtEnd = 0
@@ -61,6 +89,11 @@ struct H3WorkerStats: Sendable {
         resumed += other.resumed
         datagramsSent += other.datagramsSent
         datagramsReceived += other.datagramsReceived
+        datagramsDropped += other.datagramsDropped
+        datagramsReordered += other.datagramsReordered
+        rebinds += other.rebinds
+        migrationsBlocked += other.migrationsBlocked
+        idleCloses += other.idleCloses
         statusCounts.merge(other.statusCounts, uniquingKeysWith: +)
         errors.merge(other.errors, uniquingKeysWith: +)
         inFlightAtEnd += other.inFlightAtEnd
@@ -108,6 +141,12 @@ struct H3LoadResult: Codable, Sendable {
         /// Datagrams the client sent and received over the run.
         var datagramsSent: Int
         var datagramsReceived: Int
+        /// `--drop-percent` / `--reorder-percent`, and connection moves (#0227).
+        var datagramsDropped: Int = 0
+        var datagramsReordered: Int = 0
+        var rebinds: Int = 0
+        var migrationsBlocked: Int = 0
+        var idleCloses: Int = 0
         var inFlightAtEnd: Int
         /// getrusage(RUSAGE_SELF) over the run: every client thread.
         var cpuUserSeconds: Double
@@ -161,6 +200,9 @@ enum H3LoadClient {
                           connectionsOpened: stats.connectionsOpened, handshakes: stats.handshakes,
                           resumed: stats.resumed, datagramsSent: stats.datagramsSent,
                           datagramsReceived: stats.datagramsReceived,
+                          datagramsDropped: stats.datagramsDropped, datagramsReordered: stats.datagramsReordered,
+                          rebinds: stats.rebinds, migrationsBlocked: stats.migrationsBlocked,
+                          idleCloses: stats.idleCloses,
                           inFlightAtEnd: stats.inFlightAtEnd,
                           cpuUserSeconds: user, cpuSystemSeconds: system,
                           cpuMicrosPerRequest: stats.requests > 0 ? (user + system) * 1e6 / Double(stats.requests) : 0))
@@ -184,6 +226,7 @@ extension H3LoadClient {
             switch self {
             case .unavailable(let reason): reason
             case .address(let host): "'\(host)' is not a numeric loopback address (127.0.0.0/8 or ::1)"
+                + (H3LoadClient.remoteAllowed ? "; add --remote for another host" : "")
             }
         }
     }
@@ -192,7 +235,8 @@ extension H3LoadClient {
     /// poll loop; nothing is shared between workers until their stats are merged at the end.
     static func run(_ options: H3LoadOptions) throws -> H3LoadResult {
         guard photon_quic_global_init() == 0 else { throw Failure.unavailable("ngtcp2/OpenSSL 3.5 QUIC is unavailable") }
-        guard let remote = loopbackAddress(options.host, port: options.port) else { throw Failure.address(options.host) }
+        guard let remote = loopbackAddress(options.host, port: options.port, allowRemote: options.allowRemote && remoteAllowed)
+        else { throw Failure.address(options.host) }
         let threads = options.effectiveThreads
         let authority = (options.host.contains(":") ? "[\(options.host)]" : options.host) + ":\(options.port)"
         let request = H3LoadWire.request(authority: authority, path: options.path)
@@ -273,13 +317,23 @@ extension H3LoadClient {
         return (seconds(usage.ru_utime), seconds(usage.ru_stime))
     }
 
+    /// Whether `--remote` may reach another host: Linux only. On macOS the client stays on
+    /// loopback (no Local Network prompt, AGENTS.md).
+    static var remoteAllowed: Bool {
+        #if os(Linux)
+        true
+        #else
+        false
+        #endif
+    }
+
     /// The server's address, if `host` is numeric loopback (the client never leaves it: no
-    /// Local Network prompt, AGENTS.md).
-    static func loopbackAddress(_ host: String, port: UInt16) -> sockaddr_storage? {
+    /// Local Network prompt, AGENTS.md), or any numeric address with `allowRemote` (#0227).
+    static func loopbackAddress(_ host: String, port: UInt16, allowRemote: Bool = false) -> sockaddr_storage? {
         var storage = sockaddr_storage()
         var v4 = in_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
-            guard UInt32(bigEndian: v4.s_addr) >> 24 == 127 else { return nil }
+            guard allowRemote || UInt32(bigEndian: v4.s_addr) >> 24 == 127 else { return nil }
             withUnsafeMutableBytes(of: &storage) { raw in
                 let address = raw.baseAddress!.assumingMemoryBound(to: sockaddr_in.self)
                 #if !canImport(Glibc)
@@ -294,7 +348,7 @@ extension H3LoadClient {
         var v6 = in6_addr()
         if inet_pton(AF_INET6, host, &v6) == 1 {
             let loopback = withUnsafeBytes(of: &v6) { $0.elementsEqual([UInt8](repeating: 0, count: 15) + [1]) }
-            guard loopback else { return nil }
+            guard loopback || allowRemote else { return nil }
             withUnsafeMutableBytes(of: &storage) { raw in
                 let address = raw.baseAddress!.assumingMemoryBound(to: sockaddr_in6.self)
                 #if !canImport(Glibc)
@@ -350,6 +404,21 @@ final class H3Slot {
     var lastSendError: Int32 = 0
     var firstReceived: UInt64 = 0
     var handshakeAt: UInt64 = 0
+    /// Responses completed on this connection (`--rebind-every`, `--migrate-every`, #0227).
+    var responses = 0
+    /// A move to a new client port is due (made in `process`, outside ngtcp2's callbacks).
+    var moveDue = false
+    /// `--migrate-every`: the socket of the path being validated, and its address; the old
+    /// socket stays open (and read) until validation ends.
+    var migratingFD: Int32 = -1
+    let migratingLocal = UnsafeMutablePointer<sockaddr_storage>.allocate(capacity: 1)
+    /// `--reorder-percent`: a datagram held back until the next one of the flush was sent.
+    var held: UnsafeMutableBufferPointer<UInt8>?
+    var heldCount = 0
+    /// The packet being sent is for the path being validated (`--migrate-every`).
+    var sendOnMigrating = false
+    /// ngtcp2 reported the migrating path's validation failed: drop that socket.
+    var migrationFailed = false
     fileprivate var streams: [H3RequestStream]
 
     init(worker: H3Worker, parallel: Int) {
@@ -360,6 +429,8 @@ final class H3Slot {
     deinit {
         local.deallocate()
         remote.deallocate()
+        migratingLocal.deallocate()
+        held?.deallocate()
     }
 
     var activeRequests: Int {
@@ -387,6 +458,20 @@ final class H3Worker {
     let deadline: UInt64
     let hardStop: UInt64
     var now: UInt64 = 0
+    /// `--drop-percent` / `--reorder-percent` (#0227): thresholds out of 2^32 and a private
+    /// xorshift generator (per worker: nothing shared).
+    let dropThreshold: UInt64
+    let reorderThreshold: UInt64
+    var random: UInt64
+    let expected: UnsafeMutableBufferPointer<UInt8>?
+    /// `--rate`: nanoseconds between this worker's requests (0: no limit), and when the next
+    /// one may start.
+    let interval: UInt64
+    var nextStart: UInt64 = 0
+    /// The slot `process` starts from on this pass (rotates).
+    var firstSlot = 0
+    /// The path ngtcp2 wrote each packet for (`--migrate-every`: probes of the new path).
+    let written = UnsafeMutablePointer<ngtcp2_path_storage>.allocate(capacity: 1)
 
     static let alpn: [UInt8] = [2, 0x68, 0x33]   // "h3"
 
@@ -407,6 +492,19 @@ final class H3Worker {
         self.budget = budget
         self.deadline = deadline
         self.hardStop = hardStop
+        ngtcp2_path_storage_zero(written)
+        interval = options.rate > 0 ? UInt64(1e9 * Double(options.effectiveThreads) / options.rate) : 0
+        dropThreshold = UInt64(options.dropPercent / 100 * 4_294_967_296)
+        reorderThreshold = UInt64(options.reorderPercent / 100 * 4_294_967_296)
+        random = 0x9E37_79B9_7F4A_7C15 ^ UInt64(UInt(bitPattern: ObjectIdentifier(H3Worker.self).hashValue)) ^ photon_quic_now()
+        if random == 0 { random = 1 }
+        if let body = options.expectedBody {
+            let copy = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: max(body.count, 1))
+            _ = copy.initialize(from: body)
+            expected = UnsafeMutableBufferPointer(rebasing: copy[0..<body.count])
+        } else {
+            expected = nil
+        }
         let parallel = options.newConnection ? 1 : max(1, min(options.parallel, 64))
         for _ in 0..<count { slots.append(H3Slot(worker: self, parallel: parallel)) }
         stats.latencies.reserveCapacity(options.requests.map { min($0, 1 << 20) } ?? 1 << 20)
@@ -418,6 +516,17 @@ final class H3Worker {
         control.deallocate()
         receiveBuffer.deallocate()
         sendBuffer.deallocate()
+        written.deallocate()
+        if let expected { UnsafeMutableBufferPointer(start: expected.baseAddress, count: max(expected.count, 1)).deallocate() }
+    }
+
+    /// Whether this datagram is chosen, with probability `threshold` / 2^32.
+    private func chance(_ threshold: UInt64) -> Bool {
+        guard threshold > 0 else { return false }
+        random ^= random << 13
+        random ^= random >> 7
+        random ^= random << 17
+        return (random >> 32) < threshold
     }
 
     // MARK: Loop
@@ -426,7 +535,8 @@ final class H3Worker {
         signal(SIGPIPE, SIG_IGN)
         now = photon_quic_now()
         for slot in slots { open(slot) }
-        var fds = [pollfd](repeating: pollfd(fd: -1, events: Int16(POLLIN), revents: 0), count: slots.count)
+        // Each slot's socket, then (at `slots.count + index`) the socket of a path it migrates to.
+        var fds = [pollfd](repeating: pollfd(fd: -1, events: Int16(POLLIN), revents: 0), count: 2 * slots.count)
         let durationMode = options.requests == nil
         while true {
             now = photon_quic_now()
@@ -440,19 +550,28 @@ final class H3Worker {
             for slot in slots {
                 if slot.conn != nil { next = min(next, slot.expiry) } else if issuing { next = min(next, slot.retryAt) }
             }
+            if interval > 0 && issuing { next = min(next, max(nextStart, now)) }
             let timeout: Int32 = next <= now ? 0 : Int32(min((next - now + 999_999) / 1_000_000, 1_000))
             for index in slots.indices {
                 fds[index].fd = slots[index].fd
                 fds[index].revents = 0
+                fds[slots.count + index].fd = slots[index].migratingFD
+                fds[slots.count + index].revents = 0
             }
             _ = poll(&fds, nfds_t(fds.count), timeout)
             now = photon_quic_now()
             for index in slots.indices {
                 let slot = slots[index]
-                if fds[index].revents != 0 && slot.conn != nil { receive(slot) }
+                if fds[index].revents != 0 && slot.conn != nil { receive(slot, on: slot.fd) }
+                if fds[slots.count + index].revents != 0 && slot.conn != nil && slot.migratingFD >= 0 {
+                    receive(slot, on: slot.migratingFD)
+                }
                 if slot.conn != nil && slot.expiry <= now { expire(slot) }
-                process(slot)
             }
+            // Requests start from a rotating slot (#0227): with --rate, the first slots would
+            // otherwise take every start, and the others sit idle until the server closes them.
+            for offset in slots.indices { process(slots[(offset + firstSlot) % slots.count]) }
+            firstSlot = (firstSlot + 1) % slots.count
         }
         finish()
     }
@@ -471,6 +590,11 @@ final class H3Worker {
     /// Takes one request from the budget.
     private func reserve() -> Bool {
         guard issuing, budget > 0 else { return false }
+        if interval > 0 {
+            guard now >= nextStart else { return false }
+            // A late start does not bank credit for a burst.
+            nextStart = max(nextStart &+ interval, now &- interval)
+        }
         if budget != Int.max { budget -= 1 }
         inFlight += 1
         return true
@@ -481,7 +605,10 @@ final class H3Worker {
     func open(_ slot: H3Slot) {
         guard issuing else { return }
         if options.newConnection {
-            guard reserve() else { return }
+            guard reserve() else {
+                if interval > 0 { slot.retryAt = nextStart }   // --rate: wait for the next start
+                return
+            }
             slot.reserved = true
         }
         var remote = remoteAddress
@@ -557,6 +684,13 @@ final class H3Worker {
         slot.conn = nil
         if slot.fd >= 0 { H3Worker.closeSocket(slot.fd) }
         slot.fd = -1
+        if slot.migratingFD >= 0 { H3Worker.closeSocket(slot.migratingFD) }
+        slot.migratingFD = -1
+        slot.moveDue = false
+        slot.responses = 0
+        slot.heldCount = 0
+        slot.sendOnMigrating = false
+        slot.migrationFailed = false
         slot.expiry = .max
         slot.reserved = false
         slot.finished = false
@@ -567,25 +701,50 @@ final class H3Worker {
     /// The connection failed: its requests count as errors of `kind`, and it reopens.
     private func fail(_ slot: H3Slot, _ kind: String) {
         let lost = slot.reserved ? 1 : slot.activeRequests
-        stats.errors[kind, default: 0] += max(lost, 1)
+        if lost == 0 && slot.handshakeDone && !options.newConnection
+            && (kind == "idle-timeout" || kind == "closed-by-server-h3-0x100") {
+            // An idle keep-alive connection the server (or the idle timer) closed: no request
+            // lost; it reopens (#0227).
+            stats.idleCloses += 1
+        } else {
+            stats.errors[kind, default: 0] += max(lost, 1)
+        }
         inFlight -= lost
         close(slot, notifyPeer: slot.handshakeDone)
         slot.retryAt = now + 10_000_000   // don't spin on a refused port
     }
 
-    private func receive(_ slot: H3Slot) {
+    private func receive(_ slot: H3Slot, on fd: Int32) {
         guard let conn = slot.conn else { return }
         var info = ngtcp2_pkt_info()
+        // A datagram on the socket of a path being validated arrives on that path (#0227).
+        var path = slot.path
+        var migratingLocal = slot.migratingLocal.pointee
         while true {
-            let count = recv(slot.fd, receiveBuffer.baseAddress, receiveBuffer.count, 0)
+            let count = recv(fd, receiveBuffer.baseAddress, receiveBuffer.count, 0)
             if count < 0 {
                 if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return }
+                if errno == ECONNREFUSED { return }   // an ICMP error for an earlier send
                 return fail(slot, "recv")
             }
             slot.datagramsReceived += 1
             stats.datagramsReceived += 1
+            if chance(dropThreshold) {
+                stats.datagramsDropped += 1
+                continue
+            }
             if slot.firstReceived == 0 { slot.firstReceived = now }
-            let rv = photon_conn_read_pkt(conn, &slot.path, &info, receiveBuffer.baseAddress, count, now)
+            let rv: Int32
+            if fd == slot.migratingFD {
+                rv = withUnsafeMutablePointer(to: &migratingLocal) { local in
+                    path.local.addr = UnsafeMutableRawPointer(local).assumingMemoryBound(to: sockaddr.self)
+                    return photon_conn_read_pkt(conn, &path, &info, receiveBuffer.baseAddress, count, now)
+                }
+                if slot.conn == nil { return }
+                if rv == 0 { finishMigrationIfValidated(slot) }
+            } else {
+                rv = photon_conn_read_pkt(conn, &slot.path, &info, receiveBuffer.baseAddress, count, now)
+            }
             if rv != 0 {
                 switch rv {
                 case NGTCP2_ERR_DRAINING, NGTCP2_ERR_CLOSING:
@@ -629,6 +788,17 @@ final class H3Worker {
             if slot.needsFlush { flush(slot) }
             return
         }
+        if slot.migrationFailed {
+            slot.migrationFailed = false
+            if slot.migratingFD >= 0 { H3Worker.closeSocket(slot.migratingFD) }
+            slot.migratingFD = -1
+            stats.errors["migrate-validation-failed", default: 0] += 1
+        }
+        if slot.moveDue {
+            slot.moveDue = false
+            if !move(slot) { return }
+            guard slot.conn != nil else { return }
+        }
         var changed = false
         if slot.controlID < 0 {
             var id: Int64 = -1
@@ -657,6 +827,7 @@ final class H3Worker {
             slot.streams[index].started = options.newConnection ? slot.opened : now
             slot.streams[index].sent = 0
             slot.streams[index].parser.reset()
+            if let expected { slot.streams[index].parser.expected = UnsafeBufferPointer(expected) }
             changed = true
         }
         if changed || slot.needsFlush { flush(slot) }
@@ -669,6 +840,8 @@ final class H3Worker {
         guard let conn = slot.conn else { return }
         slot.needsFlush = false
         let capacity = min(Int(ngtcp2_conn_get_max_tx_udp_payload_size(conn)), sendBuffer.count)
+        let writtenPath: UnsafeMutablePointer<ngtcp2_path>? = slot.migratingFD >= 0
+            ? UnsafeMutableRawPointer(written).assumingMemoryBound(to: ngtcp2_path.self) : nil
         let buffer = sendBuffer.baseAddress!
         var skipped: UInt64 = 0
         var controlSkipped = false
@@ -696,7 +869,7 @@ final class H3Worker {
             if streamID >= 0 {
                 // A request ends with FIN; the control stream must stay open (RFC 9114 §6.2.1).
                 let flags = UInt32(NGTCP2_WRITE_STREAM_FLAG_MORE) | (index < 0 ? 0 : UInt32(NGTCP2_WRITE_STREAM_FLAG_FIN))
-                written = photon_conn_writev_stream(conn, nil, nil, buffer, capacity, &dataLength, flags, streamID,
+                written = photon_conn_writev_stream(conn, writtenPath, nil, buffer, capacity, &dataLength, flags, streamID,
                                                     &vec, 1, now)
                 if dataLength >= 0 {
                     if index < 0 { slot.controlSent += Int(dataLength) } else { slot.streams[index].sent += Int(dataLength) }
@@ -717,20 +890,141 @@ final class H3Worker {
                     continue
                 }
             } else {
-                written = photon_conn_writev_stream(conn, nil, nil, buffer, capacity, &dataLength, 0, -1, nil, 0, now)
+                written = photon_conn_writev_stream(conn, writtenPath, nil, buffer, capacity, &dataLength, 0, -1, nil, 0, now)
                 if written < 0 { return fail(slot, "write") }
                 if written == 0 { break }
             }
-            if send(slot.fd, buffer, Int(written), 0) < 0 {
-                slot.sendsFailed += 1
-                slot.lastSendError = errno
-            }
-            slot.datagramsSent += 1
-            stats.datagramsSent += 1
+            slot.sendOnMigrating = slot.migratingFD >= 0 && writesOnMigratingPath(slot)
+            transmit(slot, buffer, Int(written))
             packets += 1
         }
+        if slot.heldCount > 0 { sendNow(slot, slot.held!.baseAddress!, slot.heldCount) }
+        slot.heldCount = 0
+        slot.sendOnMigrating = false
         ngtcp2_conn_update_pkt_tx_time(conn, now)
         slot.expiry = ngtcp2_conn_get_expiry(conn)
+    }
+
+    /// Sends one datagram, or drops or holds it back (`--drop-percent`, `--reorder-percent`).
+    private func transmit(_ slot: H3Slot, _ buffer: UnsafeMutablePointer<UInt8>, _ count: Int) {
+        slot.datagramsSent += 1
+        stats.datagramsSent += 1
+        if chance(dropThreshold) {
+            stats.datagramsDropped += 1
+            return
+        }
+        if slot.heldCount == 0 && chance(reorderThreshold) && count <= 2048 {
+            if slot.held == nil { slot.held = .allocate(capacity: 2048) }
+            slot.held!.baseAddress!.update(from: buffer, count: count)
+            slot.heldCount = count
+            stats.datagramsReordered += 1
+            return
+        }
+        sendNow(slot, buffer, count)
+        if slot.heldCount > 0 {
+            sendNow(slot, slot.held!.baseAddress!, slot.heldCount)
+            slot.heldCount = 0
+        }
+    }
+
+    private func sendNow(_ slot: H3Slot, _ buffer: UnsafeMutablePointer<UInt8>, _ count: Int) {
+        // While a path is validated (#0227), ngtcp2 writes its probes for that path: they leave on
+        // its socket. `lastPathMigrating` is set by `flush` for the packet being sent.
+        let fd = slot.sendOnMigrating && slot.migratingFD >= 0 ? slot.migratingFD : slot.fd
+        if send(fd, buffer, count, 0) < 0 {
+            slot.sendsFailed += 1
+            slot.lastSendError = errno
+        }
+    }
+
+    // MARK: Moving to a new client port (#0227)
+
+    /// A new UDP socket connected to the server, and its local address, or -1.
+    private func newSocket(_ slot: H3Slot, local: UnsafeMutablePointer<sockaddr_storage>) -> Int32 {
+        var remote = slot.remote.pointee
+        let family = Int32(remote.ss_family)
+        let length = socklen_t(family == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
+        #if canImport(Glibc)
+        let fd = socket(family, Int32(SOCK_DGRAM.rawValue), 0)
+        #else
+        let fd = socket(family, SOCK_DGRAM, 0)
+        #endif
+        guard fd >= 0 else { return -1 }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var localLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let connected = withUnsafePointer(to: &remote) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { H3Worker.connectSocket(fd, $0, length) }
+        }
+        guard connected == 0, local.withMemoryRebound(to: sockaddr.self, capacity: 1, { getsockname(fd, $0, &localLength) }) == 0 else {
+            H3Worker.closeSocket(fd)
+            return -1
+        }
+        return fd
+    }
+
+    /// Moves the slot's connection to a new client port. NAT rebinding (`--rebind-every`): the
+    /// old socket closes at once and the connection only learns its new local address, as the
+    /// server sees a NAT rebind. Active migration (`--migrate-every`): the new path is validated
+    /// first; the old socket stays until then. False if the connection failed.
+    private func move(_ slot: H3Slot) -> Bool {
+        guard let conn = slot.conn, slot.migratingFD < 0 else { return true }
+        if options.rebindEvery > 0 {
+            var local = sockaddr_storage()
+            let fd = newSocket(slot, local: &local)
+            guard fd >= 0 else { fail(slot, "rebind-socket"); return false }
+            H3Worker.closeSocket(slot.fd)
+            slot.fd = fd
+            slot.local.pointee = local
+            var address = ngtcp2_addr(addr: UnsafeMutableRawPointer(slot.local).assumingMemoryBound(to: sockaddr.self),
+                                      addrlen: slot.path.local.addrlen)
+            ngtcp2_conn_set_local_addr(conn, &address)
+            stats.rebinds += 1
+            slot.needsFlush = true
+            // Nothing tells the server: the next packet (an ACK or a request) shows the new port.
+            return true
+        }
+        let fd = newSocket(slot, local: slot.migratingLocal)
+        guard fd >= 0 else { fail(slot, "migrate-socket"); return false }
+        var path = ngtcp2_path(
+            local: ngtcp2_addr(addr: UnsafeMutableRawPointer(slot.migratingLocal).assumingMemoryBound(to: sockaddr.self),
+                               addrlen: slot.path.local.addrlen),
+            remote: slot.path.remote, user_data: nil)
+        let rv = ngtcp2_conn_initiate_migration(conn, &path, now)
+        guard rv == 0 else {
+            H3Worker.closeSocket(fd)
+            // No spare connection ID from the server yet: try again after the next response.
+            if rv == NGTCP2_ERR_CONN_ID_BLOCKED {
+                stats.migrationsBlocked += 1
+                return true
+            }
+            fail(slot, "migrate-\(rv)")
+            return false
+        }
+        slot.migratingFD = fd
+        slot.needsFlush = true
+        return true
+    }
+
+    /// Whether the packet just written is for the path being validated.
+    private func writesOnMigratingPath(_ slot: H3Slot) -> Bool {
+        guard let address = written.pointee.path.local.addr else { return false }
+        return photon_sockaddr_equal(address, UnsafeRawPointer(slot.migratingLocal).assumingMemoryBound(to: sockaddr.self)) != 0
+    }
+
+    /// After a packet on the migrating path: once ngtcp2's current path is the new one (its
+    /// validation succeeded), the new socket becomes the slot's and the old one closes.
+    private func finishMigrationIfValidated(_ slot: H3Slot) {
+        guard let conn = slot.conn, slot.migratingFD >= 0 else { return }
+        let current = ngtcp2_conn_get_path(conn)!.pointee
+        guard let address = current.local.addr,
+              photon_sockaddr_equal(address, UnsafeRawPointer(slot.migratingLocal).assumingMemoryBound(to: sockaddr.self)) != 0
+        else { return }
+        H3Worker.closeSocket(slot.fd)
+        slot.fd = slot.migratingFD
+        slot.migratingFD = -1
+        slot.local.pointee = slot.migratingLocal.pointee
+        stats.rebinds += 1
     }
 
     // MARK: Callback work
@@ -756,6 +1050,8 @@ final class H3Worker {
         if options.logSlow && now &- stream.started >= 900_000_000 { logSlow(slot, started: stream.started) }
         if status == 0 {
             stats.errors["no-status", default: 0] += 1
+        } else if let expected, status != 200 || stream.parser.mismatch || stream.parser.bodyBytes != expected.count {
+            stats.errors["body-mismatch", default: 0] += 1
         } else {
             stats.requests += 1
             stats.bodyBytes += stream.parser.bodyBytes
@@ -767,6 +1063,10 @@ final class H3Worker {
             slot.reserved = false
             slot.finished = true
             slot.streams[index].started = 1   // this connection's one request is done
+        } else {
+            slot.responses += 1
+            let every = options.rebindEvery > 0 ? options.rebindEvery : options.migrateEvery
+            if every > 0 && slot.responses % every == 0 { slot.moveDue = true }
         }
     }
 
@@ -837,6 +1137,14 @@ final class H3Worker {
         callbacks.stream_close = { _, _, streamID, _, userData, _ in
             let slot = H3Worker.slot(userData)
             slot.worker.closed(slot, stream: streamID)
+            return 0
+        }
+        callbacks.path_validation = { _, _, path, _, result, userData in
+            let slot = H3Worker.slot(userData)
+            guard slot.migratingFD >= 0, let address = path?.pointee.local.addr,
+                  photon_sockaddr_equal(address, UnsafeRawPointer(slot.migratingLocal).assumingMemoryBound(to: sockaddr.self)) != 0
+            else { return 0 }
+            if result != NGTCP2_PATH_VALIDATION_RESULT_SUCCESS { slot.migrationFailed = true }
             return 0
         }
         callbacks.extend_max_local_streams_bidi = { _, _, userData in
