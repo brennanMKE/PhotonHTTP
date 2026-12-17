@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ "$(uname -s)" == "Darwin" ]] || fail "PhotonHTTP runs on macOS only"
+[[ "$(uname -s)" == "Darwin" ]] || fail "this installer supports macOS only; for Linux see https://photon-http.sstools.co/docs/linux.html"
 major="$(sw_vers -productVersion | cut -d. -f1)"
 (( major >= 15 )) || fail "macOS 15 or later is required (this Mac runs $(sw_vers -productVersion))"
 command -v swift >/dev/null 2>&1 || fail "the Swift toolchain was not found: install Xcode or the toolchain from https://swift.org/install"

@@ -1,9 +1,10 @@
 # PhotonHTTP
 
-> PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 and later and Linux, written in Swift 6 with Swift Concurrency and no package dependencies. Run it as the `photon` command, configured by one JSON file, or compose its components into your own Swift server.
+> PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 and later and Linux, written in Swift 6 with Swift Concurrency. The default macOS build has no package dependencies; HTTP/3 on Photon's own QUIC engines uses vendored ngtcp2 and OpenSSL 3.5 (on Linux always, on macOS with the NGTCP2 package trait). Run it as the `photon` command, configured by one JSON file, or compose its components into your own Swift server.
 
-- Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org). Not built or tested on Linux.
-- Install (builds from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): `curl -fsSL https://photon-http.sstools.co/install.sh | bash` (options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).
+- Platforms: macOS 15 or later and Linux (tested on a Raspberry Pi 5, aarch64, Debian 13, and Ubuntu 24.04 x86_64). Building needs a Swift 6.4 toolchain (Xcode or swift.org).
+- Dependencies: the default macOS build has no package dependencies (system frameworks only; HTTP/3 on Network.framework's QUIC, one core). HTTP/3 on Photon's own QUIC engines (one per core, faster than nginx on the Mac) uses ngtcp2, vendored as C in the repository, and OpenSSL 3.5's QUIC TLS API: on macOS opt in with `swift build --traits default,NGTCP2` and Homebrew `openssl@3`; on Linux it is how HTTP/3 works, over the system OpenSSL 3.5 (Debian 13) or one linked statically by `scripts/linux/build-ubuntu.sh` (Ubuntu 24.04). TLS on Linux uses the system OpenSSL 3.
+- Install on macOS (builds the default configuration from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): `curl -fsSL https://photon-http.sstools.co/install.sh | bash` (options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).
 - Serve a folder as a static website: `photon serve [DIR] [--port PORT] [--host HOST]` (defaults: current directory, port 8080, host 127.0.0.1; prints `listening 127.0.0.1:8080`).
 - Everything else (TLS, HTTP/2, HTTP/3, compression, logs, virtual hosts, auth, reverse proxy) is configured in `http-config.json` and run with `photon --config http-config.json`.
 - Source code: https://github.com/brennanMKE/PhotonHTTP
@@ -25,17 +26,22 @@
 ## Protocols
 
 - [HTTP/1.1](https://photon-http.sstools.co/docs/http1.md): The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.
-- [HTTP/3](https://photon-http.sstools.co/docs/http3.md): QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.
+- [HTTP/3](https://photon-http.sstools.co/docs/http3.md): QUIC from Network.framework or Photon's ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.
 - [WebSockets](https://photon-http.sstools.co/docs/websockets.md): In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.
 
 ## Build your own server
 
 - [Choosing components](https://photon-http.sstools.co/docs/choosing-components.md): Every target and library product, what it depends on and when to include it; building your own server as a Swift package.
-- [Performance notes](https://photon-http.sstools.co/docs/performance.md): Benchmark results against nginx, lighttpd, h2o, Apache and Caddy, per-request costs, and what they mean for configuration.
+
+## Performance
+
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md): Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.
+- [Performance notes](https://photon-http.sstools.co/docs/performance.md): Per-request costs, component costs and earlier records against nginx, lighttpd, h2o, Apache and Caddy, and what they mean for configuration.
 
 ## Optional
 
 - [Full text of the documentation](https://photon-http.sstools.co/llms-full.txt): every page above in one file
 - [Documentation index](https://photon-http.sstools.co/docs/index.md): the pages above, grouped
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md): measured comparisons with nginx, Apache and Vapor, each with its source and date
 - [README](https://github.com/brennanMKE/PhotonHTTP/blob/main/README.md): the repository's front page
 - [ROADMAP](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md): the design and milestone plan (authoritative)

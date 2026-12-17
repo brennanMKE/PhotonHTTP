@@ -9,6 +9,10 @@ compression, logs or more than one site.
   and HTTP/3); see [Running on Linux](https://photon-http.sstools.co/docs/linux.md) for building and deploying there.
 - A Swift 6.4 toolchain, from Xcode or [swift.org](https://www.swift.org/install/macos/). The
   installer builds from source.
+- Nothing else. The installer builds the default configuration, which has no package
+  dependencies and serves HTTP/3 with Network.framework's QUIC. For Photon's own, faster
+  HTTP/3 engines (one per core), build with the `NGTCP2` package trait and Homebrew's
+  `openssl@3` instead: see [HTTP/3](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos).
 
 ## Install
 

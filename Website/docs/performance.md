@@ -1,6 +1,7 @@
 # Performance notes
 
-A summary of what has been measured, with links to the records. All runs are on the owner's
+A summary of what has been measured, with links to the records. For comparisons with nginx,
+Apache and Vapor on the Mac and on Linux, see [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md). All runs are on the owner's
 Apple M4 Pro (12 cores) over loopback, with the load client on the same machine and often
 other builds running, so treat the numbers as relative, not absolute. Each record lists its
 load average and method; the rules for recording are in
@@ -18,7 +19,8 @@ load average and method; the rules for recording are in
 | Compression | Level 4 gzip compresses HTML to about Brotli's size at about half level 6's CPU; static variants are compressed once | [M6-compression](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-compression.md) |
 | Reverse proxy | Adds about 18 µs per request over a warm pool; on par with Apache `mod_proxy` one request at a time (11.6k vs 11.1k req/s), 10–20% behind Apache and nginx under concurrency | [M17-proxy](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M17-proxy.md) |
 | WebSockets | permessage-deflate ratio and CPU per message | [M15-websockets](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M15-websockets.md) |
-| HTTP/3 | Priorities and the QPACK dynamic table measured; throughput is bounded by Network.framework's per-stream cost (about 590 allocations and 0.4–0.8 ms per stream) | [M10-priorities](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-priorities.md), [M10-qpack-dynamic](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-qpack-dynamic.md), [QUIC spike](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/spikes/quic-spike.md) |
+| HTTP/3, Network.framework | Bounded by Network.framework's single thread and per-stream cost (about 590 allocations and 0.4–0.8 ms per stream): about 8k req/s on open connections | [M10-priorities](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-priorities.md), [M10-qpack-dynamic](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-qpack-dynamic.md), [QUIC spike](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/spikes/quic-spike.md), [M20-no-locks](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M20-no-locks.md) |
+| HTTP/3, ngtcp2 engines (macOS `NGTCP2` build) | 130–148k req/s on open connections at 20–23 µs of CPU each, against nginx's 37–38k at 26 µs; 5.3–7.5k new connections a second against nginx's 2.7–3.3k (2026-12-16) | [M20-no-locks](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M20-no-locks.md), [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac) |
 
 ## What this means for configuration
 

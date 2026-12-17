@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html">Docs</a>
       <a href="getting-started.html" aria-current="page">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -79,6 +81,10 @@ compression, logs or more than one site.</p>
 and HTTP/3); see <a href="linux.html">Running on Linux</a> for building and deploying there.</li>
 <li>A Swift 6.4 toolchain, from Xcode or <a href="https://www.swift.org/install/macos/" rel="noopener">swift.org</a>. The
 installer builds from source.</li>
+<li>Nothing else. The installer builds the default configuration, which has no package
+dependencies and serves HTTP/3 with Network.framework's QUIC. For Photon's own, faster
+HTTP/3 engines (one per core), build with the <code>NGTCP2</code> package trait and Homebrew's
+<code>openssl@3</code> instead: see <a href="http3.html#quic-engines-on-macos" rel="noopener">HTTP/3</a>.</li>
 </ul>
 <h2 id="install"><a class="anchor" href="#install" aria-hidden="true">#</a>Install</h2>
 <p>One command clones <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">the repository</a>, builds a
@@ -153,7 +159,7 @@ the parts you need.</li>
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

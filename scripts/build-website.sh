@@ -10,6 +10,8 @@
 #   Website/sitemap.xml, Website/robots.txt
 # Never touches the hand-written home page (Website/index.html), Website/assets/,
 # Website/images/ or Website/install.sh. Python 3 standard library only, no packages.
+# A guide may show an image from Website/images/ as ![alt](../../Website/images/NAME.png): it
+# renders on GitHub, and the site gets ../images/NAME.png (the .md copy an absolute URL).
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,7 +30,9 @@ OUT = os.path.join(WEB, "docs")
 GITHUB = "https://github.com/brennanMKE/PhotonHTTP"
 SITE = "https://photon-http.sstools.co"
 SUMMARY = ("PhotonHTTP is a fast, modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS 15 "
-           "and later and Linux, written in Swift 6 with Swift Concurrency and no package dependencies. "
+           "and later and Linux, written in Swift 6 with Swift Concurrency. The default macOS build has "
+           "no package dependencies; HTTP/3 on Photon's own QUIC engines uses vendored ngtcp2 and "
+           "OpenSSL 3.5 (on Linux always, on macOS with the NGTCP2 package trait). "
            "Run it as the `photon` command, configured by one JSON file, or compose its "
            "components into your own Swift server.")
 
@@ -45,13 +49,14 @@ PAGES = [
     ("tls", "TLS", "PKCS#12 identities loaded in memory (never the keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely.", "Run a site", "guide"),
     ("acme", "Let's Encrypt certificates", "The built-in ACME client: tls.acme, port 80, staging first, rate limits, the state folder, startup modes, redirect, ARI renewal, photon cert status and renew, troubleshooting.", "Run a site", "guide"),
     ("http1", "HTTP/1.1", "The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.", "Protocols", "guide"),
-    ("http3", "HTTP/3", "QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.", "Protocols", "guide"),
+    ("http3", "HTTP/3", "QUIC from Network.framework or Photon's ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.", "Protocols", "guide"),
     ("websockets", "WebSockets", "In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.", "Protocols", "guide"),
     ("choosing-components", "Choosing components", "Every target and library product, what it depends on and when to include it; building your own server as a Swift package.", "Build your own server", "guide"),
-    ("performance", "Performance notes", "Benchmark results against nginx, lighttpd, h2o, Apache and Caddy, per-request costs, and what they mean for configuration.", "Build your own server", "guide"),
+    ("benchmarks", "Benchmarks", "Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.", "Performance", "guide"),
+    ("performance", "Performance notes", "Per-request costs, component costs and earlier records against nginx, lighttpd, h2o, Apache and Caddy, and what they mean for configuration.", "Performance", "guide"),
 ]
 PAGE_NAMES = {p[0] for p in PAGES}
-GROUPS = ["Start here", "Run a site", "Protocols", "Build your own server"]
+GROUPS = ["Start here", "Run a site", "Protocols", "Build your own server", "Performance"]
 
 GETTING_STARTED = r"""# Getting started
 
@@ -64,6 +69,10 @@ compression, logs or more than one site.
   and HTTP/3); see [Running on Linux](linux.md) for building and deploying there.
 - A Swift 6.4 toolchain, from Xcode or [swift.org](https://www.swift.org/install/macos/). The
   installer builds from source.
+- Nothing else. The installer builds the default configuration, which has no package
+  dependencies and serves HTTP/3 with Network.framework's QUIC. For Photon's own, faster
+  HTTP/3 engines (one per core), build with the `NGTCP2` package trait and Homebrew's
+  `openssl@3` instead: see [HTTP/3](http3.md#quic-engines-on-macos).
 
 ## Install
 
@@ -230,6 +239,9 @@ def rewrite_link(url, absolute=False):
     target = os.path.normpath(os.path.join("docs/guide", path))
     if target.startswith(".."):
         return url
+    if target.startswith("Website/"):
+        rest = target[len("Website/"):]
+        return f"{SITE}/{rest}{frag}" if absolute else f"../{rest}{frag}"
     full = os.path.join(REPO, target)
     kind = "tree" if path.endswith("/") or os.path.isdir(full) else "blob"
     return f"{GITHUB}/{kind}/main/{target}{frag}"
@@ -290,6 +302,11 @@ def inline(text):
         ext = ' rel="noopener"' if href.startswith("http") else ""
         return f'<a href="{href}"{ext}>{label}</a>'
 
+    def image(m):
+        alt, src = m.group(1), html.escape(rewrite_link(html.unescape(m.group(2).strip())))
+        return f'<img src="{src}" alt="{alt}" loading="lazy">'
+
+    text = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", image, text)
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, text)
     text = re.sub(r"&lt;(https?://[^\s&]+)&gt;", r'<a href="\1">\1</a>', text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text, flags=re.S)
@@ -511,6 +528,7 @@ TEMPLATE = """<!doctype html>
     <nav class="top-nav" aria-label="Site">
       <a href="index.html"{docs_current}>Docs</a>
       <a href="getting-started.html"{start_current}>Get started</a>
+      <a href="benchmarks.html"{bench_current}>Benchmarks</a>
       <a href="{github}" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -531,7 +549,7 @@ TEMPLATE = """<!doctype html>
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="{github}" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>
@@ -584,8 +602,9 @@ def build_page(name, title, description, source):
     page = TEMPLATE.format(
         title=html.escape(title), description=html.escape(description), name=name, url=url,
         site=SITE, github=GITHUB, fonts=html.escape(FONTS), source=src, source_link=source_link,
-        docs_current=' aria-current="page"' if name != "getting-started" else "",
+        docs_current=' aria-current="page"' if name not in ("getting-started", "benchmarks") else "",
         start_current=' aria-current="page"' if name == "getting-started" else "",
+        bench_current=' aria-current="page"' if name == "benchmarks" else "",
         nav=nav_html(name), body=body.replace("</h1>", "</h1>\n" + toc, 1) if toc else body)
     write(os.path.join(OUT, name + ".html"), page)
     md_abs = absolutize_markdown(md).rstrip() + "\n"
@@ -633,8 +652,15 @@ for name, title, description, group, source in PAGES:
 
 # llms.txt (https://llmstxt.org/)
 llms = ["# PhotonHTTP", "", f"> {SUMMARY}", "",
-        "- Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org). Not built or tested on Linux.",
-        "- Install (builds from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): "
+        "- Platforms: macOS 15 or later and Linux (tested on a Raspberry Pi 5, aarch64, Debian 13, and Ubuntu 24.04 "
+        "x86_64). Building needs a Swift 6.4 toolchain (Xcode or swift.org).",
+        "- Dependencies: the default macOS build has no package dependencies (system frameworks only; HTTP/3 on "
+        "Network.framework's QUIC, one core). HTTP/3 on Photon's own QUIC engines (one per core, faster than nginx "
+        "on the Mac) uses ngtcp2, vendored as C in the repository, and OpenSSL 3.5's QUIC TLS API: on macOS opt in "
+        "with `swift build --traits default,NGTCP2` and Homebrew `openssl@3`; on Linux it is how HTTP/3 works, over the "
+        "system OpenSSL 3.5 (Debian 13) or one linked statically by `scripts/linux/build-ubuntu.sh` (Ubuntu 24.04). "
+        "TLS on Linux uses the system OpenSSL 3.",
+        "- Install on macOS (builds the default configuration from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): "
         "`curl -fsSL https://photon-http.sstools.co/install.sh | bash` "
         "(options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).",
         "- Serve a folder as a static website: `photon serve [DIR] [--port PORT] [--host HOST]` "
@@ -649,6 +675,7 @@ for group in GROUPS:
 llms += ["## Optional", "",
          f"- [Full text of the documentation]({SITE}/llms-full.txt): every page above in one file",
          f"- [Documentation index]({SITE}/docs/index.md): the pages above, grouped",
+         f"- [Benchmarks]({SITE}/docs/benchmarks.md): measured comparisons with nginx, Apache and Vapor, each with its source and date",
          f"- [README]({GITHUB}/blob/main/README.md): the repository's front page",
          f"- [ROADMAP]({GITHUB}/blob/main/docs/ROADMAP.md): the design and milestone plan (authoritative)", ""]
 write(os.path.join(WEB, "llms.txt"), "\n".join(llms))

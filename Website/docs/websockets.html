@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html" aria-current="page">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -74,6 +76,7 @@
 <li><a href="#limits-and-timeouts">Limits and timeouts</a></li>
 <li><a href="#protocol-violations-and-close-codes">Protocol violations and close codes</a></li>
 <li><a href="#proxying-websockets-to-a-backend">Proxying WebSockets to a backend</a></li>
+<li><a href="#a-websocket-client">A WebSocket client</a></li>
 <li><a href="#testing">Testing</a></li>
 <li><a href="#standards">Standards</a></li>
 </ul></details>
@@ -446,6 +449,40 @@ rest of the proxy (<code>upstreams</code>, <code>stripPrefix</code>, <code>hosts
 component is <code>ReverseProxy</code> with a <code>ProxyMount</code> whose <code>websocket</code> is <code>true</code>, and its
 <code>ProxyTunnelConfiguration</code> exposes the handshake, idle and half-close timeouts and
 <code>allowedUpgradeProtocols</code> for non-WebSocket upgrades.</p>
+<h2 id="a-websocket-client"><a class="anchor" href="#a-websocket-client" aria-hidden="true">#</a>A WebSocket client</h2>
+<p><code>WebSocket.connect(to:path:headers:subprotocols:configuration:httpConfiguration:_:)</code> opens a
+WebSocket from Swift over TCP, TLS (Apple platforms) or a Unix socket, the endpoints of
+<a href="choosing-components.html#calling-a-server-httpclient"><code>HTTPClient</code></a>, which <code>URLSession</code> cannot
+reach. The session is the same <code>WebSocket</code> API in the client role: frames it sends are
+masked, and <code>messages</code>, <code>send</code>, <code>ping</code>, keepalive and <code>close</code> behave as on the server.</p>
+<pre><code class="language-swift">import HTTPClient
+import WebSockets
+
+let last = try await WebSocket.connect(to: .unix(path: socketPath), path: "/events",
+                                       subprotocols: ["events.v1"]) { socket in
+    try await socket.send(text: "subscribe")
+    var last: WebSocketMessage?
+    for await message in socket.messages { last = message }   // ends when either side closes
+    return last
+}</code></pre>
+<ul>
+<li><code>connect</code> returns what the closure returns once the connection has closed. When the
+closure returns while the connection is open, the session closes it with 1000 and waits for
+the server's Close; when it throws, the session closes with 1011 and <code>connect</code> rethrows.</li>
+<li>The handshake sends a random <code>Sec-WebSocket-Key</code>, <code>Sec-WebSocket-Version: 13</code>, the offered
+<code>subprotocols</code> and your <code>headers</code> (<code>Origin</code>, <code>Authorization</code>, …), and requires <code>101</code> with
+the right <code>Sec-WebSocket-Accept</code>. Another status throws
+<code>HTTPClientError.upgradeRefused(status:)</code>; a bad <code>101</code> (wrong accept value, a subprotocol or
+extension that was not offered) throws <code>WebSocketClientError.invalidHandshakeResponse</code>.
+<code>socket.subprotocol</code> is the server's choice.</li>
+<li>permessage-deflate is not offered by the client.</li>
+<li>Over a Unix socket the server's handler sees the client's uid in
+<code>request.connection.peerCredentials</code>, and the client sees the server's in
+<code>socket.connectionInfo.peerCredentials</code>.</li>
+<li>The lower-level pieces: <code>HTTPClientConnection.upgrade(_:)</code> returns the <code>101</code> head and an
+<code>HTTPUpgradedConnection</code> (a <code>ByteStreamTransport</code>), and <code>WebSocketHandshake.makeKey()</code> /
+<code>acceptValue(forKey:)</code> compute the handshake values.</li>
+</ul>
 <h2 id="testing"><a class="anchor" href="#testing" aria-hidden="true">#</a>Testing</h2>
 <p>Follow <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> on the owner's Mac: bind tests to <code>127.0.0.1</code> port 0 and
 run servers through <code>scripts/guarded.sh</code>.</p>
@@ -513,7 +550,7 @@ URL). Do not start Docker unattended (see <a href="https://github.com/brennanMKE
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

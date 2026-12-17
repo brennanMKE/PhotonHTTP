@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -82,13 +84,17 @@
 <h2 id="protocols"><a class="anchor" href="#protocols" aria-hidden="true">#</a>Protocols</h2>
 <div class="cards">
 <a class="card" href="http1.html"><strong>HTTP/1.1</strong><span>The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.</span></a>
-<a class="card" href="http3.html"><strong>HTTP/3</strong><span>QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.</span></a>
+<a class="card" href="http3.html"><strong>HTTP/3</strong><span>QUIC from Network.framework or Photon&#x27;s ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.</span></a>
 <a class="card" href="websockets.html"><strong>WebSockets</strong><span>In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.</span></a>
 </div>
 <h2 id="build-your-own-server"><a class="anchor" href="#build-your-own-server" aria-hidden="true">#</a>Build your own server</h2>
 <div class="cards">
 <a class="card" href="choosing-components.html"><strong>Choosing components</strong><span>Every target and library product, what it depends on and when to include it; building your own server as a Swift package.</span></a>
-<a class="card" href="performance.html"><strong>Performance notes</strong><span>Benchmark results against nginx, lighttpd, h2o, Apache and Caddy, per-request costs, and what they mean for configuration.</span></a>
+</div>
+<h2 id="performance"><a class="anchor" href="#performance" aria-hidden="true">#</a>Performance</h2>
+<div class="cards">
+<a class="card" href="benchmarks.html"><strong>Benchmarks</strong><span>Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.</span></a>
+<a class="card" href="performance.html"><strong>Performance notes</strong><span>Per-request costs, component costs and earlier records against nginx, lighttpd, h2o, Apache and Caddy, and what they mean for configuration.</span></a>
 </div>
 <h2 id="more"><a class="anchor" href="#more" aria-hidden="true">#</a>More</h2>
 <p>Design and project records live in the repository: <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md" rel="noopener">ROADMAP</a> (the design, authoritative), <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/MIDDLEWARE.md" rel="noopener">MIDDLEWARE</a>, <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/SERVER-COMPARISON.md" rel="noopener">SERVER-COMPARISON</a> and <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/README.md" rel="noopener">benchmarks</a>.</p>
@@ -97,7 +103,7 @@
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

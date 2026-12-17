@@ -3,8 +3,11 @@
 [![PhotonHTTP: a fast, modular web server for macOS and Linux](docs/images/banner.png)](https://photon-http.sstools.co)
 
 A modular HTTP/1.1, HTTP/2 and HTTP/3 web server for macOS and Linux, written in Swift 6 with Swift
-Concurrency and **no package dependencies**. Use it as a ready-made server configured by one
-JSON file, or compose its components into your own Swift server.
+Concurrency and **no Swift package dependencies**: the default macOS build uses only the system.
+HTTP/3 on Photon's own QUIC engines uses ngtcp2 (vendored C) over OpenSSL 3.5, always on Linux
+and on macOS with the `NGTCP2` trait ([HTTP/3](docs/guide/http3.md#quic-engines-on-macos)). Use
+it as a ready-made server configured by one JSON file, or compose its components into your own
+Swift server.
 
 - **macOS 15 or later, and Linux.** Built on Darwin (BSD sockets, kqueue, `sendfile`) and
   Network.framework (TLS, QUIC). On Linux (epoll and the system OpenSSL; tested on a Raspberry

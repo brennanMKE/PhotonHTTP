@@ -185,7 +185,8 @@ The status file defaults to `run/status.json` next to the config, as on macOS. `
 - **zlib** comes from the system (`zlib1g-dev` for native builds; bundled in the static SDK).
 - **QUIC (HTTP/3):** `QUICListener`, `QUICConnection` and `QUICStreamTransport` have the macOS
   API, so `HTTP3` and `photon` use them unchanged. ngtcp2 does no I/O and is not thread-safe, so
-  one engine thread per listener owns the UDP socket and every `ngtcp2_conn`: it routes
+  each engine thread owns a UDP socket on the port (`SO_REUSEPORT`; one per core by default,
+  `http3.engineThreads`) and every `ngtcp2_conn` it accepted: it routes
   datagrams by connection ID (registered as ngtcp2 issues and retires them), runs the timers and
   writes packets, sleeping in `poll` on the socket and an `eventfd`. Tasks queue work on it or
   move bytes through each stream's bounded buffers; receive credit is returned only as the

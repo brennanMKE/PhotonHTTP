@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -122,13 +124,53 @@ built (<code>RouterError</code>).</li>
 <li>Stream large or slow responses with <code>.stream(length:writer:)</code>: each <code>write</code> waits for the
 client (backpressure), so memory stays bounded. <code>.file(FileRegion)</code> sends a file with
 <code>sendfile</code>.</li>
-<li>Do not block the cooperative thread pool (no synchronous network calls, <code>sleep</code>, or long CPU
-loops in a handler); offload long CPU work to your own executor or process.</li>
+<li>Never block in a handler. Handlers run on the server's event loops (one thread per core),
+so a synchronous file read, a blocking C library call, <code>sleep</code> or a synchronous network call
+stalls every connection on that loop. Wrap blocking code in <code>blocking { }</code> (from
+<code>HTTPCore</code>): it is <strong>the only supported way for handler code to block</strong>. See
+<a href="#blocking-calls-in-handlers">Blocking calls in handlers</a>. Offload long CPU work to your own
+process.</li>
 <li>Shared mutable state: a <code>Mutex</code> (Synchronization) with short, non-suspending critical
 sections. An actor works, but every request then hops to it.</li>
 <li>Protect routes with <code>Authenticator</code> in front of the router, or per route with
 <code>GET("/me", handler: auth.protect(MeHandler()))</code>; the principal is <code>context.principal</code>.</li>
 </ul>
+<h3 id="blocking-calls-in-handlers"><a class="anchor" href="#blocking-calls-in-handlers" aria-hidden="true">#</a>Blocking calls in handlers</h3>
+<pre><code class="language-swift">import HTTPCore
+
+GET("/api/report/:id") { request, context in
+    let id = context.params.decimal("id") ?? 0
+    // Runs on the blocking pool; the handler continues on its own event loop afterwards.
+    let pdf = try await blocking { try ReportRenderer.render(reportID: id) }   // synchronous, may block
+    return HTTPResponse(status: .ok, body: .bytes(ByteBuffer(bytes: pdf)))
+}</code></pre>
+<p><code>blocking { }</code> runs a synchronous closure on <code>BlockingPool</code>, a small fixed set of threads
+set aside for blocking work, while the handler waits. It never runs on an event loop or on the
+Swift concurrency pool. Rules:</p>
+<ul>
+<li>The closure is synchronous and <code>@Sendable</code>, and returns a <code>Sendable</code> value. Create and use
+non-<code>Sendable</code> objects (a database handle, an Objective-C object) entirely inside it.</li>
+<li>Its error comes back with its type intact (<code>throws(E)</code>).</li>
+<li>Call it only for work that can block: each call is a hand-off to another thread and back
+(tens of microseconds), through a queue every connection shares. Never call it for work that
+cannot block.</li>
+<li>Never wait inside the closure for other work on the same pool: once every pool thread waits,
+nothing finishes.</li>
+<li>A cancelled request sets <code>Task.isCancelled</code> inside the closure, but a blocking system call is
+not interrupted. In long jobs, check <code>Task.isCancelled</code> between steps.</li>
+<li>Task-local values are readable inside the closure.</li>
+<li>A library that can block for a long time gets a pool of its own:
+<code>let dbPool = BlockingPool(threads: 4)</code>, then <code>try await blocking(on: dbPool) { … }</code>. Its
+threads live for the whole process; create it once.</li>
+<li>Do not use <code>withTaskExecutorPreference</code> or a <code>DispatchQueue</code> for this: called from an actor
+or the main actor, the scoped form can run the closure on the caller's thread and block it.</li>
+</ul>
+<p>The shared pool's size is fixed when it is first used: <code>BlockingPool.configureShared(threads:)</code>
+at startup in your own server, or <code>PHOTON_BLOCKING_THREADS</code> in the environment of <code>photon</code>.
+The default is 4 threads; raise it when blocking calls are slow (a network file system). Photon itself uses
+the pool for StaticFiles cache misses and revalidation and for reads of large file regions
+over TLS, HTTP/2 and compression; cache hits and <code>sendfile</code> stay on the loop. Design:
+<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/BLOCKING-WORK.md" rel="noopener"><code>docs/BLOCKING-WORK.md</code></a>.</p>
 <h2 id="websockets"><a class="anchor" href="#websockets" aria-hidden="true">#</a>WebSockets</h2>
 <pre><code class="language-swift">let chat = WebSocketUpgrade(path: "/ws",
                             origin: { $0.origin == "https://example.com" },  // stop cross-site use
@@ -312,7 +354,7 @@ in-flight requests first.</li>
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

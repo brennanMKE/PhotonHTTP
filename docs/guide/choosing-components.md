@@ -56,10 +56,18 @@ default. There is no `WebSockets` trait: the executable has no in-process WebSoc
 |---|---|
 | `HTTP2` | HPACK and HTTP2 are not linked; HTTPS speaks HTTP/1.1 only. `"http2": {"cleartext": true}` then fails at startup |
 | `HTTP3` | QPACK and HTTP3 are not linked; an `http3` key fails at startup with "this build has no HTTP/3" |
+| `OpenSSL` (on by default, Linux only) | No TLS on Linux; used for static musl builds, which have no OpenSSL |
+
+One trait is off by default:
+
+| Trait | Effect when on |
+|---|---|
+| `NGTCP2` (macOS) | Adds Photon's ngtcp2 QUIC engines (vendored C in `Sources/CNGTCP2`, over OpenSSL 3.5 from Homebrew's `openssl@3`) next to Network.framework, and makes them the default `http3.engine`. Turns on `HTTP3`. See [QUIC engines on macOS](http3.md#quic-engines-on-macos) |
 
 ```bash
 swift build -c release -j 2 --product photon --disable-default-traits   # HTTP/1.1 only
 swift build -c release -j 2 --product photon --traits HTTP2              # h1 + h2, no h3
+swift build -c release -j 2 --product photon --traits default,NGTCP2     # h3 on ngtcp2 (macOS)
 ```
 
 Everything else in the executable is chosen at run time by the config file.

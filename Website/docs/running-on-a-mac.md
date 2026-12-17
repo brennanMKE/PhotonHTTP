@@ -29,7 +29,20 @@ swift build -c release -j 2 --product photon     # or scripts/build.sh
 ```
 
 The binary has no dependencies outside the system, so you can copy `.build/release/photon`
-anywhere, e.g. `/usr/local/bin` or `~/bin`.
+anywhere, e.g. `/usr/local/bin` or `~/bin`. It serves HTTP/3 with Network.framework's QUIC,
+which runs on about one core.
+
+For Photon's own HTTP/3 engines (ngtcp2, one per core, faster than nginx on a Mac), build
+with the `NGTCP2` trait over OpenSSL 3.5 from Homebrew:
+
+```bash
+brew install openssl@3
+swift build -c release -j 2 --product photon --traits default,NGTCP2
+```
+
+That binary needs Homebrew's OpenSSL at run time unless you link it statically: run
+`eval "$(scripts/macos/openssl-static.sh)"` before building. See
+[QUIC engines on macOS](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos).
 
 ## Serve a folder
 
@@ -213,6 +226,12 @@ server-sent events.
 | `http3.altSvcMaxAge` | integer seconds | `86400` | `ma` of the `Alt-Svc` header on HTTPS responses |
 | `http3.qpackMaxTableCapacity` | integer 0–1048576 | `0` | QPACK dynamic table offered to clients; `0` = static table only |
 | `http3.qpackBlockedStreams` | integer 0–1000 | `0` | Streams that may wait on QPACK inserts |
+| `http3.engineThreads` | integer 0–255 | `0` | ngtcp2 engine threads per listener; `0` = one per core. On macOS (NGTCP2 trait) the engines share the port through per-client connected UDP sockets (#0214); Network.framework ignores it |
+| `http3.packEngines` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): new clients go to the lowest-numbered engine that is less than 75% busy and has not just taken a burst of new clients, so a server runs on as few engines as its load keeps busy (#0217, #0221). `false` spreads clients over every engine by address. Linux ignores it |
+| `http3.reusePathSockets` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait): an engine keeps a client path's connected UDP socket after its last connection ended and connects it to the next new client instead of opening one (up to 32 per engine, #0221). `false` closes each one, which costs about half the new-connection rate and about 1 in 100,000 new connections a 1 s handshake stall. Linux ignores it |
+| `http3.packShortConnections` | boolean | `true` | macOS ngtcp2 (NGTCP2 trait), with `packEngines`: an engine takes new clients while its busy share averaged over the last 4 ms, not the last 1 ms, is below 75%, so short connections pack onto fewer, busier engines (#0222; on by default since #0225). On an M4 Pro with 12 engines (`sws-bench h3load`): 272–275 µs of server CPU per new connection at c=16 and 320 at c=64 (resumed: 260 / 297), at or below nginx's 275–318, at 5.3–7.3k new connections a second against nginx's 2.8–3.4k. `false` gives about 40% (c=16) and 10–25% (c=64) more new connections a second for 15–27% more CPU each. Keep-alive is unchanged. Linux ignores it |
+| `http3.burstEngines` | integer | `3` | macOS ngtcp2 (NGTCP2 trait), with `packEngines`: how many engines a burst of new clients (many connections opened at once) fills before it spreads further; each takes up to 64 / N of it, rounded up (at least 16) (#0223). With more engines than that, shard 0 (which routes new clients) takes them last (#0224). Fewer engines cost less CPU per request: on an M4 Pro (`sws-bench h3load`, 64 keep-alive connections) 3 engines served about 145k req/s at 20.6 µs of server CPU per request, 4 engines 140k at 26 µs, 2 engines 117k at 17 µs (nginx, one worker: 43k at 23 µs). 1–255. Linux ignores it |
+| `http3.engine` | `"network"` or `"ngtcp2"` | `"ngtcp2"` when built in (Linux; macOS with the `NGTCP2` trait, #0214), else `"network"` | QUIC implementation (`ngtcp2` on macOS needs the `NGTCP2` trait) |
 | `http3.enabled` | bool | `true` | `false` turns it off |
 
 ### Virtual hosts, auth, proxy and logs
