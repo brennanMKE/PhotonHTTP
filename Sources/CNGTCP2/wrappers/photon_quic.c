@@ -511,6 +511,65 @@ fail:
     return NULL;
 }
 
+// MARK: Client probe Initial (tests, #0237)
+
+#include "shared.h"
+
+ngtcp2_ssize photon_quic_write_client_probe_initial(uint8_t *dest, size_t destlen, uint32_t version,
+                                                    const ngtcp2_cid *dcid, const ngtcp2_cid *scid,
+                                                    int64_t pkt_num) {
+    enum { datagram = 1200, tag = 16 };
+    uint8_t rx_secret[NGTCP2_CRYPTO_INITIAL_SECRETLEN], tx_secret[NGTCP2_CRYPTO_INITIAL_SECRETLEN];
+    uint8_t initial_secret[NGTCP2_CRYPTO_INITIAL_SECRETLEN];
+    uint8_t key[NGTCP2_CRYPTO_INITIAL_KEYLEN], iv[NGTCP2_CRYPTO_INITIAL_IVLEN], hp_key[NGTCP2_CRYPTO_INITIAL_KEYLEN];
+    uint8_t plain[datagram], nonce[NGTCP2_CRYPTO_INITIAL_IVLEN], mask[64];   // the cipher writes a whole block
+    ngtcp2_crypto_ctx ctx;
+    ngtcp2_crypto_aead_ctx aead_ctx = {0};
+    ngtcp2_crypto_cipher_ctx hp_ctx = {0};
+    ngtcp2_ssize written = -1;
+    if (destlen < datagram || version != NGTCP2_PROTO_VER_V1) return -1;
+    ngtcp2_crypto_ctx_initial(&ctx);
+    // The client's Initial keys come from the destination ID it chose (RFC 9001 §5.2).
+    if (ngtcp2_crypto_derive_initial_secrets(rx_secret, tx_secret, initial_secret, version, dcid,
+                                             NGTCP2_CRYPTO_SIDE_CLIENT) != 0 ||
+        ngtcp2_crypto_derive_packet_protection_key(key, iv, hp_key, version, &ctx.aead, &ctx.md, tx_secret,
+                                                   NGTCP2_CRYPTO_INITIAL_SECRETLEN) != 0) {
+        return -1;
+    }
+    if (ngtcp2_crypto_aead_ctx_encrypt_init(&aead_ctx, &ctx.aead, key, NGTCP2_CRYPTO_INITIAL_IVLEN) != 0 ||
+        ngtcp2_crypto_cipher_ctx_encrypt_init(&hp_ctx, &ctx.hp, hp_key) != 0) {
+        goto end;
+    }
+    // Long header (RFC 9000 §17.2.2): Initial, 4-byte packet number, no token, 2-byte length.
+    size_t n = 0;
+    dest[n++] = 0xc0 | 0x03;
+    dest[n++] = (uint8_t)(version >> 24); dest[n++] = (uint8_t)(version >> 16);
+    dest[n++] = (uint8_t)(version >> 8); dest[n++] = (uint8_t)version;
+    dest[n++] = (uint8_t)dcid->datalen; memcpy(dest + n, dcid->data, dcid->datalen); n += dcid->datalen;
+    dest[n++] = (uint8_t)scid->datalen; memcpy(dest + n, scid->data, scid->datalen); n += scid->datalen;
+    dest[n++] = 0;   // token length
+    size_t pn_offset = n + 2;
+    size_t payload = datagram - pn_offset - 4 - tag;   // PING, then PADDING to 1200 bytes
+    size_t length = 4 + payload + tag;
+    dest[n++] = 0x40 | (uint8_t)(length >> 8); dest[n++] = (uint8_t)length;
+    for (int i = 3; i >= 0; --i) dest[n++] = (uint8_t)(pkt_num >> (8 * i));
+    memset(plain, 0, payload);
+    plain[0] = 0x01;   // PING
+    memcpy(nonce, iv, sizeof nonce);
+    for (int i = 0; i < 8; ++i) nonce[sizeof nonce - 1 - i] ^= (uint8_t)(pkt_num >> (8 * i));
+    if (ngtcp2_crypto_encrypt(dest + n, &ctx.aead, &aead_ctx, plain, payload, nonce, sizeof nonce, dest, n) != 0) {
+        goto end;
+    }
+    if (ngtcp2_crypto_hp_mask(mask, &ctx.hp, &hp_ctx, dest + pn_offset + 4) != 0) goto end;
+    dest[0] ^= mask[0] & 0x0f;
+    for (int i = 0; i < 4; ++i) dest[pn_offset + i] ^= mask[1 + i];
+    written = (ngtcp2_ssize)(n + payload + tag);
+end:
+    ngtcp2_crypto_cipher_ctx_free(&hp_ctx);
+    ngtcp2_crypto_aead_ctx_free(&aead_ctx);
+    return written;
+}
+
 // MARK: Client (sws-bench h3load, #0218)
 
 SSL_CTX *photon_quic_insecure_client_ssl_ctx_new(const char *groups) {
@@ -706,6 +765,12 @@ photon_quic_conn *photon_quic_client_new(SSL_CTX *ctx, const ngtcp2_path *path, 
     return NULL;
 }
 ngtcp2_conn *photon_quic_conn_get(photon_quic_conn *conn) { (void)conn; return NULL; }
+ngtcp2_ssize photon_quic_write_client_probe_initial(uint8_t *dest, size_t destlen, uint32_t version,
+                                                    const ngtcp2_cid *dcid, const ngtcp2_cid *scid,
+                                                    int64_t pkt_num) {
+    (void)dest; (void)destlen; (void)version; (void)dcid; (void)scid; (void)pkt_num;
+    return -1;
+}
 int photon_quic_fill_connection_id(ngtcp2_cid *cid, uint8_t *token, size_t cidlen, uint8_t shard) {
     (void)cid; (void)token; (void)cidlen; (void)shard;
     return -1;
@@ -910,6 +975,10 @@ int photon_udp_connected_socket(const struct sockaddr *local, socklen_t local_le
     endpoints.sae_dstaddrlen = rl;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || ioctl(fd, FIONBIO, &on) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) != 0 ||
+        // A send that fails with EPIPE must not raise SIGPIPE, which ends the process unless
+        // something else ignores it (#0237: sends to a LAN client fail so when macOS's Local
+        // Network privacy has not allowed the process).
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) != 0 ||
         connectx(fd, &endpoints, SAE_ASSOCID_ANY, 0, NULL, 0, NULL, NULL) != 0) {
         int saved = errno;
         close(fd);

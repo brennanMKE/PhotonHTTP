@@ -7,6 +7,7 @@ import HTTP3
 import HTTPCore
 import HTTPTestSupport
 @testable import NetworkTransport
+import CNGTCP2
 import Synchronization
 import Testing
 
@@ -140,6 +141,71 @@ struct H3LoadPathTests {
             }
             #expect(restarted >= 1)
             #endif
+        }
+    }
+
+    /// #0237: a client whose first flight was lost probes with an Initial that carries no CRYPTO
+    /// data (OpenSSL's QUIC client, curl: PING and PADDING), and resends its ClientHello only
+    /// once something sent after it is acknowledged. The server dropped such an Initial
+    /// (ngtcp2's DROP_CONN for a first packet without CRYPTO data), every probe alike, so the
+    /// client never connected (curl: `000` after its 30 s idle timeout). Now the server
+    /// acknowledges it in an Initial of its own, to the client's source ID.
+    @Test(arguments: [1, 4])
+    func aClientProbeWithoutCryptoDataIsAcknowledged(engines: Int) async throws {
+        try await Self.withServer(engines: engines) { port, _ in
+            for attempt in 0..<3 {
+                let dcid = (0..<8).map { _ in UInt8.random(in: 0 ... 255) }
+                let scid = (0..<8).map { _ in UInt8.random(in: 0 ... 255) }
+                let answer = try await Self.sendProbe(to: port, dcid: dcid, scid: scid)
+                let reply = try #require(answer, "no answer to the probe (attempt \(attempt))")
+                // A long-header Initial (QUIC v1) to the client's source ID.
+                #expect(reply.count >= 7 && reply[0] & 0xf0 == 0xc0, "\(reply.prefix(8))")
+                #expect(reply.count > 6 + scid.count && Int(reply[5]) == scid.count && Array(reply[6..<(6 + scid.count)]) == scid)
+            }
+        }
+    }
+
+    /// Sends a client probe Initial (PING only) from a new loopback socket and returns the first
+    /// datagram answered within 2 s, or `nil`. On its own thread (blocking receive).
+    static func sendProbe(to port: UInt16, dcid: [UInt8], scid: [UInt8]) async throws -> [UInt8]? {
+        var packet = [UInt8](repeating: 0, count: 1_500)
+        var d = ngtcp2_cid()
+        var s = ngtcp2_cid()
+        ngtcp2_cid_init(&d, dcid, dcid.count)
+        ngtcp2_cid_init(&s, scid, scid.count)
+        let count = photon_quic_write_client_probe_initial(&packet, packet.count, UInt32(NGTCP2_PROTO_VER_V1), &d, &s, 2)
+        guard count > 0 else { throw TransportError(errno: EINVAL) }
+        let datagram = Array(packet[0..<Int(count)])
+        return try await withCheckedThrowingContinuation { continuation in
+            Thread {
+                #if os(Linux)
+                let fd = socket(AF_INET, Int32(SOCK_DGRAM.rawValue), 0)
+                #else
+                let fd = socket(AF_INET, SOCK_DGRAM, 0)
+                #endif
+                guard fd >= 0 else { return continuation.resume(throwing: TransportError(errno: errno)) }
+                defer { _ = close(fd) }
+                var timeout = timeval(tv_sec: 2, tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                var server = sockaddr_in()
+                #if !os(Linux)
+                server.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                #endif
+                server.sin_family = sa_family_t(AF_INET)
+                server.sin_port = port.bigEndian
+                server.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+                let sent = datagram.withUnsafeBytes { raw in
+                    withUnsafePointer(to: &server) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            sendto(fd, raw.baseAddress, raw.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+                guard sent == datagram.count else { return continuation.resume(throwing: TransportError(errno: errno)) }
+                var buffer = [UInt8](repeating: 0, count: 65_536)
+                let n = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+                continuation.resume(returning: n > 0 ? Array(buffer[0..<n]) : nil)
+            }.start()
         }
     }
 
