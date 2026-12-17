@@ -54,8 +54,13 @@ import Testing
 
             // The old connection is told to drain after the grace: its next answer is its last.
             #expect(oldProbe.snapshot.finished == 0)
-            try await Task.sleep(for: .milliseconds(200))
-            #expect(await roundTrip(old, "last") == "last")
+            // The drain signal comes after the 100 ms grace; under load it can come later than
+            // any fixed sleep, so the old connection answers until it sees it (#0244).
+            let deadline = ContinuousClock.now + .seconds(10)
+            repeat {
+                try await Task.sleep(for: .milliseconds(50))
+                #expect(await roundTrip(old, "last") == "last")
+            } while oldProbe.snapshot.sawShutdown == 0 && ContinuousClock.now < deadline
             try await eventually { oldProbe.snapshot.finished == 1 }
             #expect(oldProbe.snapshot.sawShutdown == 1)
             #expect(newProbe.snapshot.sawShutdown == 0)
