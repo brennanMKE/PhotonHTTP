@@ -19,13 +19,17 @@ How PhotonHTTP is put together, how to pick the parts you need, how to run it on
 ## Protocols
 
 - [HTTP/1.1](https://photon-http.sstools.co/docs/http1.md): The request lifecycle, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences.
-- [HTTP/3](https://photon-http.sstools.co/docs/http3.md): QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.
+- [HTTP/3](https://photon-http.sstools.co/docs/http3.md): QUIC from Network.framework or Photon's ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.
 - [WebSockets](https://photon-http.sstools.co/docs/websockets.md): In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.
 
 ## Build your own server
 
 - [Choosing components](https://photon-http.sstools.co/docs/choosing-components.md): Every target and library product, what it depends on and when to include it; building your own server as a Swift package.
-- [Performance notes](https://photon-http.sstools.co/docs/performance.md): Benchmark results against nginx, lighttpd, h2o, Apache and Caddy, per-request costs, and what they mean for configuration.
+
+## Performance
+
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md): Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.
+- [Performance notes](https://photon-http.sstools.co/docs/performance.md): Per-request costs, component costs and earlier records against nginx, lighttpd, h2o, Apache and Caddy, and what they mean for configuration.
 
 ## More
 

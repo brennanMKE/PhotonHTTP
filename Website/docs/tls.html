@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -87,7 +89,7 @@ OpenSSL 3.5; ALPN, the config keys and reload behave the same. See
 <p>TLS runs entirely inside Network.framework; there is no TLS code of our own.</p>
 <pre><code>PKCS#12 file ─▶ TLSIdentity (SecPKCS12Import, memory only) ─┬─▶ TLSConfiguration ─▶ TCPListener (TLS over TCP: h2, http/1.1)
                                                              └─▶ QUICListener (TLS 1.3 inside QUIC: h3)</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Type</th><th>File</th><th>Role</th></tr></thead><tbody><tr><td><code>TLSIdentity</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TLSIdentity.swift" rel="noopener">TLSIdentity.swift</a></td><td>Certificate and private key imported from PKCS#12 in memory; <code>certificateDER</code> is the leaf</td></tr><tr><td><code>TLSIdentityError</code></td><td>same</td><td><code>fileUnreadable(path:)</code>, <code>importFailed(status:)</code>, <code>noIdentity</code>, <code>unsupportedKeyType</code>, <code>notUsableForTLS</code>; the description says what to check</td></tr><tr><td><code>TLSIdentityStore</code></td><td>same</td><td>The identity listeners present, replaceable while they run (<code>replace(with:)</code>, used by SIGHUP)</td></tr><tr><td><code>TLSConfiguration</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TLSConfiguration.swift" rel="noopener">TLSConfiguration.swift</a></td><td>Server TLS settings for a <code>TCPListener</code>: identity (or <code>identityStore</code>), version range, ALPN, client certificates, handshake timeout</td></tr><tr><td><code>TLSConfigurationError</code></td><td>same</td><td>An unsupported minimum or maximum TLS version, or an empty range</td></tr><tr><td><code>TLSClientConfiguration</code></td><td>same</td><td>Client settings for <code>TCPTransport.connect(…, tls:)</code>, used by tests and tools (ALPN, pinned certificate, SNI, versions)</td></tr><tr><td><code>TCPListener</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TCPListener.swift" rel="noopener">TCPListener.swift</a></td><td><code>TCPListener(configuration:tls:)</code>: Network.framework TCP with <code>NWProtocolTLS</code></td></tr><tr><td><code>QUICListener</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/QUICListener.swift" rel="noopener">QUICListener.swift</a></td><td><code>QUICListener(configuration:identity:)</code> or <code>(configuration:identityStore:)</code>: QUIC with the same identity</td></tr><tr><td><code>ConnectionInfo</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTPCore/Transport.swift" rel="noopener">Transport.swift</a></td><td><code>isSecure</code>, <code>negotiatedALPN</code>, <code>tlsVersion</code> of each connection, visible to handlers as <code>context.connection</code></td></tr><tr><td><code>TLSNegotiated</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTPServer/TLSNegotiated.swift" rel="noopener">TLSNegotiated.swift</a></td><td>Runs HTTP/2 when ALPN chose <code>h2</code>, HTTP/1.1 otherwise</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>File</th><th>Role</th></tr></thead><tbody><tr><td><code>TLSIdentity</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TLSIdentity.swift" rel="noopener">TLSIdentity.swift</a></td><td>Certificate and private key imported from PKCS#12 in memory; <code>certificateDER</code> is the leaf</td></tr><tr><td><code>TLSIdentityError</code></td><td>same</td><td><code>fileUnreadable(path:)</code>, <code>importFailed(status:)</code>, <code>noIdentity</code>, <code>unsupportedKeyType</code>, <code>notUsableForTLS</code>; the description says what to check</td></tr><tr><td><code>TLSIdentityStore</code></td><td>same</td><td>The identity listeners present, replaceable while they run (<code>replace(with:)</code>, used by SIGHUP)</td></tr><tr><td><code>TLSConfiguration</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TLSConfiguration.swift" rel="noopener">TLSConfiguration.swift</a></td><td>Server TLS settings for a <code>TCPListener</code>: identity (or <code>identityStore</code>), version range, ALPN, client certificates, handshake timeout</td></tr><tr><td><code>TLSConfigurationError</code></td><td>same</td><td>An unsupported minimum or maximum TLS version, or an empty range</td></tr><tr><td><code>TLSClientConfiguration</code></td><td>same</td><td>Client settings for <code>TCPTransport.connect(…, tls:)</code>, used by tests and tools (ALPN, pinned certificate, SNI, versions)</td></tr><tr><td><code>TCPListener</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/TCPListener.swift" rel="noopener">TCPListener.swift</a></td><td><code>TCPListener(configuration:tls:)</code>: Network.framework TCP with <code>NWProtocolTLS</code></td></tr><tr><td><code>QUICListener</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/QUICListener.swift" rel="noopener">QUICListener.swift</a></td><td><code>QUICListener(configuration:identity:)</code> or <code>(configuration:identityStore:)</code>: QUIC with the same identity</td></tr><tr><td><code>ConnectionInfo</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTPCore/Transport.swift" rel="noopener">Transport.swift</a></td><td><code>isSecure</code>, <code>negotiatedALPN</code>, <code>tlsVersion</code>, <code>peerCertificateChain</code> of each connection, visible to handlers as <code>context.connection</code></td></tr><tr><td><code>TLSNegotiated</code></td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTPServer/TLSNegotiated.swift" rel="noopener">TLSNegotiated.swift</a></td><td>Runs HTTP/2 when ALPN chose <code>h2</code>, HTTP/1.1 otherwise</td></tr></tbody></table></div>
 <p>Points that follow from this design:</p>
 <ul>
 <li><strong>Two listeners can use TLS</strong>: <code>TCPListener</code> with a <code>TLSConfiguration</code> (HTTPS: HTTP/1.1 and
@@ -206,13 +208,31 @@ certificate per name: there is one identity. With <a href="static-sites.html#vir
 which route by <code>Host</code> / <code>:authority</code> after the handshake, the certificate must cover every
 name as a subject alternative name (one SAN certificate, or a wildcard). Requests are routed
 by <code>Host</code>, whatever SNI the client sent.</li>
-<li><strong>Client certificates (mutual TLS)</strong> are Swift-only. <code>TLSConfiguration.ClientAuthentication</code>
+<li><p><strong>Client certificates (mutual TLS)</strong> are Swift-only. <code>TLSConfiguration.ClientAuthentication</code>
 has <code>required</code> (default <code>true</code>) and a <code>verify</code> closure that receives the client's chain as DER
-(leaf first) and returns whether to accept it. It runs on a Network.framework queue during the
-handshake, so it must not block. A required certificate that is missing fails the handshake
-(with TLS 1.3 the client may see this only as the connection ending after it thinks it is
-connected). The verified chain is not passed on to handlers; <code>ConnectionInfo</code> has no
-client-certificate field.</li>
+(leaf first) and returns whether to accept it. It runs during the handshake (on a
+Network.framework queue on macOS, on the connection's task on Linux), so it must not block.
+No CA, hostname or expiry check runs before it: a self-signed client certificate reaches
+<code>verify</code>, which alone decides, so pin clients by their public key. A required certificate that
+is missing, or one <code>verify</code> refuses, fails the handshake (with TLS 1.3 the client may see this
+only as the connection ending after it thinks it is connected). On macOS <code>required: false</code>
+does not ask the client for a certificate at all, so use <code>true</code> for mutual TLS; on Linux
+<code>required: false</code> asks, and a client may send none (its connection then has no chain). The
+chain <code>verify</code> accepted reaches handlers as
+<code>ConnectionInfo.peerCertificateChain</code> (DER, leaf first; #0177): <code>context.connection</code> in
+handlers and Router routes, <code>request.connection</code> and <code>socket.connectionInfo</code> in a
+<code>WebSocketUpgrade</code> handler. It is <code>nil</code> on cleartext and on TLS without a client certificate.
+Client certificates work on macOS TCP+TLS and on Linux TLS (OpenSSL, #0181). HTTP/3 (QUIC)
+does not ask for them, and its <code>peerCertificateChain</code> is always <code>nil</code>.</p>
+<pre><code class="language-swift">let tls = TLSConfiguration(identity: identity, clientAuthentication: .init(required: true) { chain in
+    pairedKeys.contains(publicKeyHash(chain.first))   // your pinning check
+})
+// later, in a route:
+GET("/status") { request, context in
+    guard let leaf = context.connection.peerCertificateChain?.first else { return HTTPResponse(status: .forbidden) }
+    // leaf is the certificate the verify block accepted for this connection
+    …
+}</code></pre></li>
 <li><strong>Reload.</strong> SIGHUP rereads the identity file (in memory only, like at startup), whether or
 not <code>tls</code> changed in the config, so a renewal written over the same path is picked up without
 a restart. New HTTPS and HTTP/3 handshakes present the new certificate; connections already
@@ -292,6 +312,91 @@ certificate for the machine's <code>*.ts.net</code> name and writes PEM files:</
 Encrypt, and it can fail; it has returned an HTTP 500 for us. Retry later, and keep the
 previous <code>.p12</code> in place until a new one is made. The name is reachable only on your tailnet,
 so the server can bind the Tailscale address or stay on loopback behind <code>tailscale serve</code>.</p>
+<h3 id="a-private-ca-on-your-network-step-ca"><a class="anchor" href="#a-private-ca-on-your-network-step-ca" aria-hidden="true">#</a>A private CA on your network (step-ca)</h3>
+<p>Let's Encrypt only signs public names it can reach from the internet. For a server on a
+private network (<code>nas.home.arpa</code>, <code>10.0.0.5</code>) that still needs encrypted traffic, run your own
+certificate authority and let Photon get certificates from it with the <a href="acme.html">built-in ACME
+client</a>, the same way it would from Let's Encrypt. <a href="https://smallstep.com/docs/step-ca/" rel="noopener">step-ca</a>
+from Smallstep is a small, open-source CA with an ACME endpoint.</p>
+<p>The pieces:</p>
+<div class="table-wrap"><table><thead><tr><th>Piece</th><th>Role</th></tr></thead><tbody><tr><td>step-ca</td><td>Signs certificates. Runs on one always-on machine on the network</td></tr><tr><td>Root certificate (<code>root_ca.crt</code>)</td><td>Installed once on every client device, so they trust what the CA signs. Photon gets it in <code>caCertificates</code> to trust the CA's own HTTPS</td></tr><tr><td>Root key</td><td>Signs the intermediate. Keep it offline after setup</td></tr><tr><td>Intermediate key</td><td>Signs the certificates day to day. Stays on the CA machine</td></tr><tr><td>Photon</td><td>Orders, renews and swaps its certificate over HTTP-01, with no restart</td></tr></tbody></table></div>
+<h4 id="1-run-the-ca"><a class="anchor" href="#1-run-the-ca" aria-hidden="true">#</a>1. Run the CA</h4>
+<p>Install the <code>step</code> CLI and <code>step-ca</code> (<a href="https://smallstep.com/docs/step-ca/installation/" rel="noopener">installation</a>),
+or run the <code>smallstep/step-ca</code> Docker image. On Home Assistant, the community app
+<a href="https://github.com/hobbypunk90/homeassistant-addon-step-ca" rel="noopener">homeassistant-addon-step-ca</a>
+packages it; it isn't an official app. Then create the CA and an ACME provisioner:</p>
+<pre><code class="language-bash">step ca init --name "Home CA" --dns ca.home.arpa --address :9000 --provisioner admin
+step ca provisioner add acme --type ACME
+step-ca $(step path)/config/ca.json</code></pre>
+<ul>
+<li><p><code>--dns</code> is the name clients use to reach the CA. It must resolve on your network: add it
+to your router's DNS, Pi-hole or AdGuard Home. Don't rely on <code>.local</code> (mDNS) names: the
+CA, running in a container, often can't resolve them.</p></li>
+<li><p>The ACME directory URL is <code>https://ca.home.arpa:9000/acme/acme/directory</code> (the second
+<code>acme</code> is the provisioner's name).</p></li>
+<li><p>step-ca issues 24-hour certificates by default. Photon renews at a third of the lifetime,
+so a CA outage of more than about 16 hours lets certificates expire. Unless you want very
+short lifetimes, lengthen them:</p>
+<pre><code class="language-bash">step ca provisioner update acme --x509-default-dur=720h --x509-max-dur=2160h</code></pre></li>
+<li><p>The root certificate is <code>$(step path)/certs/root_ca.crt</code>. Copy it to the machine running
+Photon, for example next to the config file as <code>home-ca.pem</code>.</p></li>
+</ul>
+<h4 id="2-point-photon-at-it"><a class="anchor" href="#2-point-photon-at-it" aria-hidden="true">#</a>2. Point Photon at it</h4>
+<pre><code class="language-json">{
+  "host": "0.0.0.0",
+  "port": 80,
+  "hosts": ["nas.home.arpa"],
+  "tls": {
+    "port": 443,
+    "acme": {
+      "directory": "https://ca.home.arpa:9000/acme/acme/directory",
+      "caCertificates": "home-ca.pem",
+      "agreeToTerms": true,
+      "redirectHTTP": true
+    }
+  }
+}</code></pre>
+<ul>
+<li><code>caCertificates</code> makes Photon trust your root for the CA's HTTPS, in memory only. Nothing
+is added to the keychain or the system's trust settings.</li>
+<li>The <a href="acme.html#requirements">requirements</a> for Let's Encrypt apply, but on your own network
+instead of the internet:
+<ul>
+<li>Each name must resolve, through your network's DNS, to the machine running Photon.</li>
+<li>The CA must reach that machine on <strong>port 80</strong>. step-ca, like every ACME CA, fetches the
+HTTP-01 challenge on port 80 only.</li>
+<li>Binding a LAN address with a freshly built, unsigned binary may raise the macOS firewall
+prompt (<a href="running-on-a-mac.html#binding-to-all-interfaces-and-the-firewall-prompt">details</a>).</li>
+</ul></li>
+<li>IP addresses work as names too (<code>"domains": ["10.0.0.5"]</code>). Photon orders them as IP
+identifiers, which step-ca supports.</li>
+<li><code>photon check</code> validates the config and reads the <code>caCertificates</code> file.</li>
+<li><code>photon cert status</code> shows the certificate and its renewal time; <code>photon cert renew</code> renews
+it now.</li>
+</ul>
+<h4 id="3-trust-the-root-on-clients"><a class="anchor" href="#3-trust-the-root-on-clients" aria-hidden="true">#</a>3. Trust the root on clients</h4>
+<p>Every device that connects must trust <code>root_ca.crt</code> once. These steps are for people setting
+up their own devices; Photon never does any of them:</p>
+<div class="table-wrap"><table><thead><tr><th>Client</th><th>How</th></tr></thead><tbody><tr><td>macOS</td><td>Open <code>root_ca.crt</code> in Keychain Access, add it to the System keychain, and set "When using this certificate" to Always Trust</td></tr><tr><td>iOS, iPadOS</td><td>Install it as a profile, then turn on full trust under Settings › General › About › Certificate Trust Settings</td></tr><tr><td>Android</td><td>Install it under Security › Encryption &amp; credentials. Apps only trust user-installed roots when they opt in, so check each app</td></tr><tr><td>Firefox</td><td>Import it in Settings › Privacy &amp; Security › Certificates, or set <code>security.enterprise_roots.enabled</code> to use the system's roots</td></tr><tr><td>Linux</td><td>Copy it to <code>/usr/local/share/ca-certificates/</code> and run <code>update-ca-certificates</code> (Debian, Ubuntu)</td></tr><tr><td><code>curl</code>, scripts</td><td><code>curl --cacert root_ca.crt https://nas.home.arpa/</code></td></tr><tr><td>Swift clients</td><td><code>URLSession</code> and Photon's <code>HTTPClient</code> (<code>TLSClientConfiguration</code>) use the system's roots, so install the root first. <code>TLSClientConfiguration</code> has no custom trust anchor yet</td></tr></tbody></table></div>
+<h4 id="protect-the-ca"><a class="anchor" href="#protect-the-ca" aria-hidden="true">#</a>Protect the CA</h4>
+<p>Anyone who holds the root or intermediate key can issue a certificate that every one of
+your devices trusts, for any name, including your bank's. Treat the CA like a password
+manager:</p>
+<ul>
+<li><strong>Take the root key offline.</strong> <code>step ca init</code> writes <code>secrets/root_ca_key</code>. step-ca only
+needs the intermediate key to run. Move the root key to encrypted storage off the CA machine,
+such as an encrypted USB drive, or a password manager attachment with its password kept
+somewhere separate. You need it again only to replace the intermediate.</li>
+<li><strong>Check where backups go.</strong> Backups of the CA machine contain the intermediate key and the
+password that unlocks it (<code>secrets/password</code> unless you supplied your own). Keep them
+encrypted and somewhere you control. On Home Assistant, every backup includes the step-ca
+app's data.</li>
+<li><strong>Limit names (optional).</strong> A <code>policy</code> in <code>ca.json</code> can restrict the CA to names under
+<code>home.arpa</code> and your subnets, so even a stolen intermediate key can't sign <code>example.com</code>.
+See <a href="https://smallstep.com/docs/step-ca/policies/" rel="noopener">step-ca's certificate issuance policies</a>.</li>
+<li><strong>Plan for downtime.</strong> Certificates keep working while the CA is down; only renewals fail,
+and Photon retries them. Choose lifetimes long enough to cover an outage of your CA machine.</li>
+</ul>
 <h3 id="converting-pem-to-pkcs12"><a class="anchor" href="#converting-pem-to-pkcs12" aria-hidden="true">#</a>Converting PEM to PKCS#12</h3>
 <pre><code class="language-bash">export SWS_P12_PASSWORD='a long random password'
 openssl pkcs12 -export \
@@ -429,7 +534,7 @@ registered, or the reverse) and that <code>HTTP2</code> is registered inside <co
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

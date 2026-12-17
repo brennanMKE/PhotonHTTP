@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HTTP/3 · PhotonHTTP</title>
-<meta name="description" content="QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.">
+<meta name="description" content="QUIC from Network.framework or Photon&#x27;s ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.">
 <link rel="canonical" href="https://photon-http.sstools.co/docs/http3.html">
 <link rel="alternate" type="text/markdown" href="http3.md" title="Markdown">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="PhotonHTTP">
 <meta property="og:title" content="HTTP/3 · PhotonHTTP">
-<meta property="og:description" content="QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.">
+<meta property="og:description" content="QUIC from Network.framework or Photon&#x27;s ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.">
 <meta property="og:url" content="https://photon-http.sstools.co/docs/http3.html">
 <meta property="og:image" content="https://photon-http.sstools.co/images/og.png">
 <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="PhotonHTTP">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="HTTP/3 · PhotonHTTP">
-<meta name="twitter:description" content="QUIC from Network.framework (ngtcp2 on Linux), Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl.">
+<meta name="twitter:description" content="QUIC from Network.framework or Photon&#x27;s ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.">
 <meta name="twitter:image" content="https://photon-http.sstools.co/images/og.png">
 <link rel="icon" type="image/png" sizes="32x32" href="../images/favicon-32.png">
 <link rel="apple-touch-icon" href="../images/apple-touch-icon.png">
@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html" aria-current="page">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -67,6 +69,7 @@
 <details class="toc"><summary>On this page</summary><ul>
 <li><a href="#how-it-fits-together">How it fits together</a></li>
 <li><a href="#requirements">Requirements</a></li>
+<li><a href="#quic-engines-on-macos">QUIC engines on macOS</a></li>
 <li><a href="#turning-it-on-in-http-configjson">Turning it on in <code>http-config.json</code></a></li>
 <li><a href="#how-clients-find-it-alt-svc">How clients find it: Alt-Svc</a></li>
 <li><a href="#streams">Streams</a></li>
@@ -78,18 +81,30 @@
 <li><a href="#performance">Performance</a></li>
 <li><a href="#standards">Standards</a></li>
 </ul></details>
-<p>PhotonHTTP serves HTTP/3 (RFC 9114) over QUIC. It has no QUIC stack of its own: QUIC,
-TLS 1.3, loss recovery and congestion control come from Network.framework (<code>NWProtocolQUIC</code>) on
-macOS, and from ngtcp2 over OpenSSL 3.5 on Linux (<a href="linux.html">Running on Linux</a>).
-HTTP/3 framing, stream handling and QPACK header compression are written in Swift in the
-<code>HTTP3</code> and <code>QPACK</code> targets. The QUIC listener runs next to the TCP listeners in the same
-<code>Server</code>, and HTTPS responses tell clients where to find it with an <code>Alt-Svc</code> header.</p>
-<p>Why Network.framework: implementing QUIC ourselves would need a TLS 1.3 server that exposes
-its handshake secrets (no public API does), packet protection, RFC 9002 recovery, migration
-and anti-amplification. ROADMAP §6 chose Option A (Network.framework) after a spike;
-Option B (our own QUIC) was rejected. The spike's findings are in
-<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/spikes/quic-spike.md" rel="noopener">quic-spike.md</a>, and the adapter's in
-<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/notes/nw-transport.md" rel="noopener">notes/nw-transport.md</a>.</p>
+<p>PhotonHTTP serves HTTP/3 (RFC 9114) over QUIC. QUIC itself (TLS 1.3, loss recovery,
+congestion control) comes from one of two engines:</p>
+<ul>
+<li><strong>Network.framework</strong> (<code>NWProtocolQUIC</code>), on macOS only. It is what the default macOS build
+uses, and it needs nothing beyond the system. It runs every QUIC connection of the process on
+one system thread, so it tops out at about one core (about 8k requests a second on an M4 Pro).</li>
+<li><strong>Photon's ngtcp2 engines</strong>: <a href="https://github.com/ngtcp2/ngtcp2" rel="noopener">ngtcp2</a> (MIT, vendored as C
+in <code>Sources/CNGTCP2</code>) over OpenSSL 3.5's QUIC TLS API, one engine thread per core. On Linux
+this is how HTTP/3 works, over the system libssl (<a href="linux.html">Running on Linux</a>). On macOS it
+is opt-in with the <code>NGTCP2</code> package trait and Homebrew's <code>openssl@3</code>
+(<a href="#quic-engines-on-macos">QUIC engines on macOS</a>); there it serves 3.4–3.9× nginx's HTTP/3
+requests a second (<a href="benchmarks.html#http3-on-the-mac">Benchmarks</a>).</li>
+</ul>
+<p>HTTP/3 framing, stream handling and QPACK header compression are written in Swift in the
+<code>HTTP3</code> and <code>QPACK</code> targets, the same for both engines. The QUIC listener runs next to the TCP
+listeners in the same <code>Server</code>, and HTTPS responses tell clients where to find it with an
+<code>Alt-Svc</code> header.</p>
+<p>Why Network.framework first: implementing QUIC ourselves would need a TLS 1.3 server that
+exposes its handshake secrets (no system API does), packet protection, RFC 9002 recovery,
+migration and anti-amplification. ROADMAP §6 chose Option A (Network.framework) after a spike.
+The spike's findings are in <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/spikes/quic-spike.md" rel="noopener">quic-spike.md</a>, and the adapter's in
+<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/notes/nw-transport.md" rel="noopener">notes/nw-transport.md</a>. ngtcp2 does that work as a library, and
+OpenSSL 3.5 exposes the TLS secrets it needs; that is the engine Linux and the <code>NGTCP2</code> build
+use.</p>
 <h2 id="how-it-fits-together"><a class="anchor" href="#how-it-fits-together" aria-hidden="true">#</a>How it fits together</h2>
 <div class="table-wrap"><table><thead><tr><th>Layer</th><th>Where</th><th>Role</th></tr></thead><tbody><tr><td>QUIC listener</td><td><code>QUICListener</code> (<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/QUICListener.swift" rel="noopener">NetworkTransport</a>)</td><td><code>NWListener</code> with <code>newConnectionGroupHandler</code>: one <code>NWConnectionGroup</code>, so one <code>QUICConnection</code>, per QUIC connection. Binds UDP with <code>requiredLocalEndpoint</code></td></tr><tr><td>QUIC connection</td><td><code>QUICConnection</code>, <code>QUICStreamTransport</code></td><td>A <code>MultiplexedTransport</code>: inbound streams as a demand-driven sequence, our own unidirectional streams, FIN, RESET_STREAM / STOP_SENDING codes, MAX_STREAMS credit</td></tr><tr><td>QUIC options</td><td><code>QUICConfiguration</code> (<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/NetworkTransport/QUICConfiguration.swift" rel="noopener">source</a>)</td><td>ALPN (<code>h3</code>), flow-control windows, stream limits, idle timeout</td></tr><tr><td>HTTP/3</td><td><code>HTTP3</code>, <code>H3Configuration</code> (<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTP3/HTTP3.swift" rel="noopener">Sources/HTTP3</a>)</td><td>Control and QPACK streams, SETTINGS, request streams to <code>HTTPHandler</code>, GOAWAY, limits</td></tr><tr><td>QPACK</td><td><code>QPACKEncoder</code>, <code>QPACKDecoder</code>, <code>QPACKDynamicDecoder</code> (<a href="https://github.com/brennanMKE/PhotonHTTP/tree/main/Sources/QPACK" rel="noopener">Sources/QPACK</a>)</td><td>Static table, Huffman, the decoder side of the dynamic table</td></tr><tr><td>Discovery</td><td><code>AltSvc</code> middleware (<a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/Sources/HTTP3/AltSvc.swift" rel="noopener">AltSvc.swift</a>)</td><td><code>Alt-Svc: h3=":PORT"; ma=SECONDS</code> on HTTPS responses</td></tr></tbody></table></div>
 <p><code>HTTP3</code> is a <code>MultiplexedConnectionProtocol</code>; a <code>ServerListener.multiplexed(...)</code> entry
@@ -105,10 +120,31 @@ HTTPS, loaded in memory only. In <code>http-config.json</code>, <code>http3</cod
 <li><strong>A UDP port.</strong> By default the TLS port number, over UDP (TCP and UDP ports do not clash;
 the spike confirmed both listen on one number). Any firewall or router in front of the Mac
 must pass UDP as well as TCP.</li>
-<li><strong>macOS 15 or later</strong>, like the rest of the package. The executable must be built with the
-<code>HTTP3</code> package trait, which is on by default; without it an <code>http3</code> key fails at startup
-("this build has no HTTP/3"). See <a href="choosing-components.html#package-traits-for-the-executable">package traits</a>.</li>
+<li><strong>macOS 15 or later</strong>, like the rest of the package, or Linux. The executable must be built
+with the <code>HTTP3</code> package trait, which is on by default; without it an <code>http3</code> key fails at
+startup ("this build has no HTTP/3"). See <a href="choosing-components.html#package-traits-for-the-executable">package traits</a>.</li>
+<li><strong>For the ngtcp2 engines, OpenSSL 3.5 or later.</strong> On macOS, Homebrew's <code>openssl@3</code> and a
+build with the <code>NGTCP2</code> trait; on Linux, the distribution's <code>libssl-dev</code> (or the Ubuntu build
+script, which links OpenSSL 3.5 statically).</li>
 </ul>
+<h2 id="quic-engines-on-macos"><a class="anchor" href="#quic-engines-on-macos" aria-hidden="true">#</a>QUIC engines on macOS</h2>
+<p>The default macOS build has no package dependencies and serves HTTP/3 on Network.framework.
+To use Photon's ngtcp2 engines instead, install OpenSSL 3.5 or later and build with the
+<code>NGTCP2</code> trait (it also turns on <code>HTTP3</code>):</p>
+<pre><code class="language-bash">brew install openssl@3
+swift build -c release -j 2 --product photon --traits default,NGTCP2</code></pre>
+<p>That binary links Homebrew's <code>libssl</code> and <code>libcrypto</code>. To link them statically, so the binary
+runs on a Mac without Homebrew, set <code>PKG_CONFIG_PATH</code> first with
+<code>eval "$(scripts/macos/openssl-static.sh)"</code>. In an <code>NGTCP2</code> build <code>http3.engine</code> defaults to
+<code>"ngtcp2"</code>; <code>"http3": {"engine": "network"}</code> picks Network.framework again.</p>
+<p>macOS's <code>SO_REUSEPORT</code> does not spread UDP datagrams over several sockets, so the engines share
+the port another way (#0214): engine 0 owns the listening socket and hands a new client's first
+packet to an engine, which opens a UDP socket on the same port <em>connected</em> to that client.
+From then on the kernel delivers that client's datagrams straight to its engine, on its own
+core, with no lock shared between engines. <code>packEngines</code>, <code>burstEngines</code> and
+<code>packShortConnections</code> decide which engine takes a new client; <code>reusePathSockets</code> keeps ended
+client sockets for the next client. Each key is in the table below; the measurements are in
+<a href="benchmarks.html#http3-on-the-mac">Benchmarks</a>.</p>
 <p>Binding rules are the same as for TCP: <code>QUICListener</code> defaults to <code>127.0.0.1</code>, and loopback
 never triggers the macOS firewall prompt. Binding <code>0.0.0.0</code> or <code>::</code> with an unsigned, freshly
 built binary can (<a href="running-on-a-mac.html#binding-to-all-interfaces-and-the-firewall-prompt">the firewall prompt</a>).
@@ -122,7 +158,7 @@ Tests and local checks therefore bind loopback and port 0.</p>
   "http3": true
 }</code></pre>
 <p><code>"http3": true</code> uses every default. The object form:</p>
-<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>http3.enabled</code></td><td>bool</td><td><code>true</code></td><td><code>false</code> turns it off (as do <code>"http3": false</code> and <code>null</code>)</td></tr><tr><td><code>http3.port</code></td><td>integer 0–65535 or <code>null</code></td><td>TLS port number</td><td>UDP port. <code>null</code> or absent takes the TLS listener's bound port, including one picked when <code>tls.port</code> is 0</td></tr><tr><td><code>http3.altSvcMaxAge</code></td><td>integer seconds</td><td><code>86400</code></td><td><code>ma</code> of the <code>Alt-Svc</code> header</td></tr><tr><td><code>http3.qpackMaxTableCapacity</code></td><td>integer 0–1048576</td><td><code>0</code></td><td>QPACK dynamic table offered to clients; <code>0</code> decodes with the static table only</td></tr><tr><td><code>http3.qpackBlockedStreams</code></td><td>integer 0–1000</td><td><code>0</code></td><td>Request streams that may wait for QPACK inserts at once (only with a table)</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>http3.enabled</code></td><td>bool</td><td><code>true</code></td><td><code>false</code> turns it off (as do <code>"http3": false</code> and <code>null</code>)</td></tr><tr><td><code>http3.port</code></td><td>integer 0–65535 or <code>null</code></td><td>TLS port number</td><td>UDP port. <code>null</code> or absent takes the TLS listener's bound port, including one picked when <code>tls.port</code> is 0</td></tr><tr><td><code>http3.altSvcMaxAge</code></td><td>integer seconds</td><td><code>86400</code></td><td><code>ma</code> of the <code>Alt-Svc</code> header</td></tr><tr><td><code>http3.qpackMaxTableCapacity</code></td><td>integer 0–1048576</td><td><code>0</code></td><td>QPACK dynamic table offered to clients; <code>0</code> decodes with the static table only</td></tr><tr><td><code>http3.qpackBlockedStreams</code></td><td>integer 0–1000</td><td><code>0</code></td><td>Request streams that may wait for QPACK inserts at once (only with a table)</td></tr><tr><td><code>http3.engineThreads</code></td><td>integer 0–255</td><td><code>0</code></td><td>ngtcp2 QUIC engine threads per listener; <code>0</code> = one per core, as many as the event loops. On Linux each engine has its own UDP socket on the port; on macOS (NGTCP2 trait) each client address gets a connected UDP socket on the engine that owns it (#0214). Network.framework ignores it</td></tr><tr><td><code>http3.packEngines</code></td><td>boolean</td><td><code>true</code></td><td>macOS ngtcp2 (NGTCP2 trait): new clients go to the lowest-numbered engine that is less than 75% busy and has not just taken a burst of new clients, so a server runs on as few engines as its load keeps busy (#0217, #0221). <code>false</code> spreads clients over every engine by address. Linux ignores it</td></tr><tr><td><code>http3.reusePathSockets</code></td><td>boolean</td><td><code>true</code></td><td>macOS ngtcp2 (NGTCP2 trait): an engine keeps a client path's connected UDP socket after its last connection ended and connects it to the next new client instead of opening one (up to 32 per engine, #0221). <code>false</code> closes each one, which costs about half the new-connection rate and about 1 in 100,000 new connections a 1 s handshake stall. Linux ignores it</td></tr><tr><td><code>http3.packShortConnections</code></td><td>boolean</td><td><code>true</code></td><td>macOS ngtcp2 (NGTCP2 trait), with <code>packEngines</code>: an engine takes new clients while its busy share averaged over the last 4 ms, not the last 1 ms, is below 75%, so short connections pack onto fewer, busier engines (#0222; on by default since #0225). On an M4 Pro with 12 engines (<code>sws-bench h3load</code>): 272–275 µs of server CPU per new connection at c=16 and 320 at c=64 (resumed: 260 / 297), at or below nginx's 275–318, at 5.3–7.3k new connections a second against nginx's 2.8–3.4k. <code>false</code> gives about 40% (c=16) and 10–25% (c=64) more new connections a second for 15–27% more CPU each. Keep-alive is unchanged. Linux ignores it</td></tr><tr><td><code>http3.burstEngines</code></td><td>integer</td><td><code>3</code></td><td>macOS ngtcp2 (NGTCP2 trait), with <code>packEngines</code>: how many engines a burst of new clients (many connections opened at once) fills before it spreads further; each takes up to 64 / N of it, rounded up (at least 16) (#0223). With more engines than that, shard 0 (which routes new clients) takes them last (#0224). Fewer engines cost less CPU per request: on an M4 Pro (<code>sws-bench h3load</code>, 64 keep-alive connections) 3 engines served about 145k req/s at 20.6 µs of server CPU per request, 4 engines 140k at 26 µs, 2 engines 117k at 17 µs (nginx, one worker: 43k at 23 µs). 1–255. Linux ignores it</td></tr><tr><td><code>http3.engine</code></td><td><code>"network"</code> or <code>"ngtcp2"</code></td><td><code>ngtcp2</code> on Linux and in macOS builds with the <code>NGTCP2</code> trait (#0214), else <code>network</code></td><td>QUIC implementation; <code>ngtcp2</code> on macOS needs a build with the <code>NGTCP2</code> trait</td></tr></tbody></table></div>
 <p>The full config reference is in <a href="running-on-a-mac.html#tls-http2-and-http3">Running on a Mac</a>.
 <code>http3</code> is a restart-only key: <code>SIGHUP</code> reports a change to it and ignores it.</p>
 <p>What else the executable sets (<code>makeListeners</code> in
@@ -355,8 +391,13 @@ application CONNECTION_CLOSE frame, so the code HTTP/3 closes with (<code>H3_NO_
 <code>H3_EXCESSIVE_LOAD</code>, <code>H3_CLOSED_CRITICAL_STREAM</code>, ...) is not on the wire. The client sees
 the connection end, not why. Per-stream codes (RESET_STREAM, STOP_SENDING) do arrive.
 Details: <a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/notes/nw-transport.md#spike-open-question-6-is-our-connection_close-code-on-the-wire-no" rel="noopener">notes/nw-transport.md</a>.</li>
-<li><strong>No 0-RTT and no session resumption.</strong> The Network.framework listener issues no session
-tickets and has no public server-side switch, so there is also no replay risk.</li>
+<li><strong>No 0-RTT; session resumption on the ngtcp2 engine only.</strong> The Network.framework listener
+issues no session tickets and has no public server-side switch. The ngtcp2 engine (Linux,
+and macOS with the NGTCP2 trait) issues TLS 1.3 session tickets that resume on any of its
+engines (#0223): one random ticket key per TLS identity, made when the identity is loaded,
+so every reload rotates it. A resumed handshake skips the certificate and its signature but
+still runs the key exchange. Neither engine accepts 0-RTT early data, so there is no replay
+risk.</li>
 <li><strong>Priorities barely change delivery.</strong> RFC 9218 priorities order only the sends that wait
 for the connection's send budget. Packet scheduling between streams belongs to
 Network.framework, which has no per-stream priority API; measured, two downloads finish
@@ -380,13 +421,14 @@ been tested with curl and the in-repo client.</li>
 <h2 id="performance"><a class="anchor" href="#performance" aria-hidden="true">#</a>Performance</h2>
 <div class="table-wrap"><table><thead><tr><th>Measurement</th><th>Result</th><th>Record</th></tr></thead><tbody><tr><td>Shipped binary, one curl process, 16 parallel requests on one QUIC connection, 626-byte file</td><td>about 8,600 req/s over HTTP/3, against about 32,300 for HTTPS from the same curl (load average about 7)</td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M5-listeners.md" rel="noopener">M5-listeners</a></td></tr><tr><td>Network.framework per-stream cost (spike)</td><td>0.4–0.8 ms per stream round trip (concurrent vs sequential), about 590 server-side allocations per stream, mostly inside Network.framework</td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/spikes/quic-spike.md" rel="noopener">quic-spike</a></td></tr><tr><td>QPACK decode of a 10-field request head</td><td>661 ns static only; 114 ns from the dynamic table</td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-qpack-dynamic.md" rel="noopener">M10-qpack-dynamic</a></td></tr><tr><td>QPACK encode, same head</td><td>955 ns</td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-qpack-dynamic.md" rel="noopener">M10-qpack-dynamic</a></td></tr><tr><td>HTTP/3 frame parse</td><td>11.87 ns per frame whole; 41.55 ns fed in 37-byte chunks</td><td><a href="https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M10-qpack-dynamic.md" rel="noopener">M10-qpack-dynamic</a></td></tr></tbody></table></div>
 <p>The M5 HTTP/3 figure is limited partly by curl (one QUIC connection on one thread) and partly
-by the per-stream cost; it is not a load benchmark. Proper HTTP/3 load numbers are #0105.
-More in <a href="performance.html">Performance notes</a>.</p>
+by the per-stream cost; it is not a load benchmark. Load numbers for both engines against
+nginx and Vapor 5 are in <a href="benchmarks.html#http3-on-the-mac">Benchmarks</a>; more in
+<a href="performance.html">Performance notes</a>.</p>
 <h2 id="standards"><a class="anchor" href="#standards" aria-hidden="true">#</a>Standards</h2>
 <ul>
 <li><a href="https://www.rfc-editor.org/rfc/rfc9114" rel="noopener">RFC 9114</a> — HTTP/3</li>
 <li><a href="https://www.rfc-editor.org/rfc/rfc9204" rel="noopener">RFC 9204</a> — QPACK: Field Compression for HTTP/3</li>
-<li><a href="https://www.rfc-editor.org/rfc/rfc9000" rel="noopener">RFC 9000</a> — QUIC: A UDP-Based Multiplexed and Secure Transport (provided by Network.framework)</li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9000" rel="noopener">RFC 9000</a> — QUIC: A UDP-Based Multiplexed and Secure Transport (provided by Network.framework or ngtcp2)</li>
 <li><a href="https://www.rfc-editor.org/rfc/rfc9220" rel="noopener">RFC 9220</a> — Bootstrapping WebSockets with HTTP/3</li>
 <li><a href="https://www.rfc-editor.org/rfc/rfc9218" rel="noopener">RFC 9218</a> — Extensible Prioritization Scheme for HTTP</li>
 <li><a href="https://www.rfc-editor.org/rfc/rfc7838" rel="noopener">RFC 7838</a> — HTTP Alternative Services</li>
@@ -396,7 +438,7 @@ More in <a href="performance.html">Performance notes</a>.</p>
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

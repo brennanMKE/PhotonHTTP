@@ -20,20 +20,21 @@ column (transitively).
 | `HTTPCore` | – | `ByteBuffer`, `HTTPFields`, `HTTPRequest`/`HTTPResponse`, `HTTPHandler`/`HTTPMiddleware`, `MiddlewareBuilder`, `RequestContext`, transport protocols, `BoundedAsyncQueue` | Always (everything uses it) |
 | `HTTP1` | HTTPCore | HTTP/1.1 parser, serializer, chunked codec, connection runner (`HTTP1`, `HTTP1Configuration`, `HTTP1Timeouts`) | Always: every TCP server speaks HTTP/1.1 |
 | `HTTPServer` | HTTPCore, HTTP1 | `Server`, `ServerConfiguration`, `ServerListener`, protocol registry, lifecycle and drain | Always |
-| `NetworkTransport` | HTTPCore | `BSDSocketListener` (POSIX + kqueue), `TCPListener` (Network.framework, optional TLS), `QUICListener`, `TLSIdentity`, `TLSConfiguration` | Always (you need a listener) |
+| `NetworkTransport` | HTTPCore | `BSDSocketListener` (POSIX + kqueue), `UnixSocketListener` (Unix-domain socket with peer credentials), `TCPListener` (Network.framework, optional TLS), `QUICListener`, `TLSIdentity`, `TLSConfiguration` | Always (you need a listener) |
 | `HeaderCompression` | – | Prefix integers and Huffman shared by HPACK and QPACK | Pulled in by HPACK/QPACK |
 | `HPACK` | HeaderCompression, HTTPCore | HTTP/2 header compression | Pulled in by HTTP2 |
 | `QPACK` | HeaderCompression, HTTPCore | HTTP/3 header compression | Pulled in by HTTP3 |
 | `HTTP2` | HPACK, HTTPCore | HTTP/2 over TLS (ALPN `h2`) or h2c prior knowledge; flow control, priorities, abuse limits | You serve HTTPS and want HTTP/2 |
 | `HTTP3` | QPACK, HTTPCore | HTTP/3 over a `QUICListener`, plus the `AltSvc` middleware | You serve HTTPS and want HTTP/3 |
-| `WebSockets` | HTTPCore, Compression | `WebSocketUpgrade` middleware and `WebSocket` sessions; permessage-deflate; over h1, h2 and h3 | In-process WebSocket endpoints |
+| `WebSockets` | HTTPCore, Compression, HTTPClient | `WebSocketUpgrade` middleware and `WebSocket` sessions; permessage-deflate; over h1, h2 and h3; the `WebSocket.connect` client over TCP, TLS and Unix sockets | In-process WebSocket endpoints, or a WebSocket client |
 | `StaticFiles` | HTTPCore, Compression | `StaticFiles` (files, index, MIME, ETags, conditional requests, Range, `sendfile`, small-file cache) and `ErrorPages` | You serve files, or want HTML error pages |
 | `Compression` | HTTPCore | `Compression` middleware: br, gzip, deflate negotiation; streamed for large bodies | Text responses over slow links |
 | `VirtualHosts` | HTTPCore | `VirtualHosts`: a handler chain per `Host` name, wildcards, default site | Several sites on one server |
 | `Auth` | HTTPCore | `Authenticator`: Basic (PBKDF2), HS256 JWT, static bearer tokens, failure limiter | Protected paths |
 | `AccessLog` | HTTPCore | `AccessLog` (Common, Combined, JSON lines; buffered, never blocks a request) and `MetricsEndpoint` (Prometheus) | Request logs or metrics |
 | `Router` | HTTPCore | `Router` with `GET`/`POST`/… route DSL, `:params`, wildcards, groups; allocation-free matching | In-process Swift endpoints |
-| `Proxy` | HTTPCore, HTTP1, NetworkTransport | `ReverseProxy` middleware: mounts, pooled upstream client, timeouts, retries, health, WebSocket tunnelling | Forwarding paths to local apps |
+| `HTTPClient` | HTTPCore, HTTP1, NetworkTransport | `HTTPClient`, `HTTPClientConnection`: HTTP/1.1 requests over TCP, TLS (Apple platforms) or a Unix socket; keep-alive, streaming bodies, timeouts, upgrades | Your code calls an HTTP server, such as a local one on a Unix socket |
+| `Proxy` | HTTPCore, HTTP1, NetworkTransport, HTTPClient | `ReverseProxy` middleware: mounts, pooled upstream client, timeouts, retries, health, WebSocket tunnelling | Forwarding paths to local apps |
 | `ConfigFile` | HTTPCore, HTTP1, HTTPServer, StaticFiles, Compression, VirtualHosts, Auth, Proxy, AccessLog | `ConfigFile.load`, `ServerSettings`, `makeHandler()`: the `http-config.json` schema | You want the JSON config in your own binary |
 | `HTTPTestSupport` | HTTPCore, HTTP1 | In-memory transports and a reference parser for tests | Your tests |
 
@@ -55,10 +56,18 @@ default. There is no `WebSockets` trait: the executable has no in-process WebSoc
 |---|---|
 | `HTTP2` | HPACK and HTTP2 are not linked; HTTPS speaks HTTP/1.1 only. `"http2": {"cleartext": true}` then fails at startup |
 | `HTTP3` | QPACK and HTTP3 are not linked; an `http3` key fails at startup with "this build has no HTTP/3" |
+| `OpenSSL` (on by default, Linux only) | No TLS on Linux; used for static musl builds, which have no OpenSSL |
+
+One trait is off by default:
+
+| Trait | Effect when on |
+|---|---|
+| `NGTCP2` (macOS) | Adds Photon's ngtcp2 QUIC engines (vendored C in `Sources/CNGTCP2`, over OpenSSL 3.5 from Homebrew's `openssl@3`) next to Network.framework, and makes them the default `http3.engine`. Turns on `HTTP3`. See [QUIC engines on macOS](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos) |
 
 ```bash
 swift build -c release -j 2 --product photon --disable-default-traits   # HTTP/1.1 only
 swift build -c release -j 2 --product photon --traits HTTP2              # h1 + h2, no h3
+swift build -c release -j 2 --product photon --traits default,NGTCP2     # h3 on ngtcp2 (macOS)
 ```
 
 Everything else in the executable is chosen at run time by the config file.
@@ -321,3 +330,104 @@ let server = Server(listeners: [listener], protocols: [HTTP1()]) {
 
 Each `VirtualHost` takes any handler, including a whole `MiddlewareBuilder` chain
 (`VirtualHost("a.test") { Compression(); filesA }`).
+
+### A local server on a Unix socket
+
+For a server that only processes of the same Mac (or Linux host) should reach, listen on a
+Unix-domain socket instead of a port. `UnixSocketListener` (NetworkTransport) is a listener
+like any other, so HTTP/1.1, the whole middleware chain and WebSocket upgrades work
+unchanged, with no port to pick, no firewall prompt and no other users on the network.
+
+```swift
+import HTTP1
+import HTTPServer
+import NetworkTransport
+import Router
+import WebSockets
+
+// The folder decides who can connect: make it yours alone (0700).
+let folder = NSHomeDirectory() + "/Library/Application Support/MyApp"
+try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+let listener = try UnixSocketListener(path: folder + "/myapp.sock")
+
+let router = try Router {
+    GET("/status") { _, context in
+        // Who is on the other end, from the kernel: getpeereid / SO_PEERCRED.
+        guard context.connection.peerCredentials?.uid == getuid() else {
+            return HTTPResponse(status: .forbidden)
+        }
+        return HTTPResponse(body: .bytes(ByteBuffer("ok")))
+    }
+}
+let server = Server(listeners: [listener], protocols: [HTTP1()]) {
+    WebSocketUpgrade(path: "/events") { socket, request in
+        guard request.connection.peerCredentials?.uid == getuid() else { return }
+        for await message in socket.messages { try await socket.send(message) }
+    }
+    router
+}
+try await server.run()
+```
+
+- `ConnectionInfo.peerCredentials` (`PeerCredentials`: `uid`, `gid`, and `pid` where the
+  platform reports it) is read once per connection when it is accepted; it is `nil` on TCP,
+  TLS and QUIC connections. The same value is `context.connection` in Router handlers,
+  `request.connection` in `WebSocketUpgrade` handlers and `socket.connectionInfo`.
+- A Unix connection's `localAddress` is `TransportAddress(unixPath:)` (`description`
+  `unix:/path`, `host` empty, `port` 0); its `remoteAddress` is `nil`.
+- `listen()` replaces a socket file left behind by a listener that exited without closing,
+  but fails with `EADDRINUSE` when a process is still accepting on it or when the path is
+  anything else (a file, a folder, a symbolic link; links are never followed). `close()`, and
+  so the end of `server.run()`, removes the socket file if it is still the one it created.
+- The path must fit `sockaddr_un`: under 104 bytes on macOS, 108 on Linux.
+- Mix it with TCP listeners through `ServerListener.byteStream(listener, name: "unix")`.
+
+### Calling a server: `HTTPClient`
+
+`HTTPClient` (its own target and product) makes HTTP/1.1 requests from Swift where
+`URLSession` cannot go, a Unix socket, and works over TCP and TLS too. It has no
+dependencies beyond Photon's own targets.
+
+```swift
+import HTTPClient
+import HTTPCore
+
+let client = HTTPClient(endpoint: .unix(path: folder + "/myapp.sock"))
+// .tcp(host: "127.0.0.1", port: 8080)
+// .tls(host: "example.com", port: 443, configuration: TLSClientConfiguration())   // Apple platforms
+
+let status = try await client.send(HTTPClientRequest(path: "/status"))
+print(status.status.code, status.body.readableBytes)
+
+var headers = HTTPFields()
+headers.append(.contentType, "application/json")
+let created = try await client.send(HTTPClientRequest(method: .post, path: "/jobs", headers: headers,
+                                                      body: .bytes(ByteBuffer(bytes: Array(json.utf8)))))
+
+// Stream a large or endless response instead of collecting it.
+try await client.stream(HTTPClientRequest(path: "/log")) { head, body in
+    for try await chunk in body { consume(chunk) }
+}
+await client.close()
+```
+
+- One `HTTPClient` serves concurrent requests: each takes an idle keep-alive connection or
+  opens one, and returns it after a complete exchange (`maxIdleConnections`, default 4). A
+  request that fails on a reused connection the server had closed is sent once more on a new
+  connection when that is safe (idempotent method, body not streamed).
+- `HTTPClientConnection.connect(to:)` gives one dedicated connection; its `info` has the
+  server's `peerCredentials` on a Unix socket, so a client can check the server's uid.
+- Request bodies: `.empty`, `.bytes(ByteBuffer)` (Content-Length) or
+  `.stream(length:writer:)` (chunked when the length is `nil`). Responses: Content-Length,
+  chunked or close-delimited, whole (`send`, up to `maxResponseBodySize`) or streamed
+  (`stream`; a body left unread closes that connection instead of reusing it).
+- `HTTPClientConfiguration` timeouts: `connectTimeout`, `responseTimeout` (sending the
+  request until the response head), `readTimeout` (each body read). Errors are
+  `HTTPClientError` (`.responseTimeout`, `.closedEarly`, `.responseTooLarge`, …) or the
+  transport's `TransportError`.
+- TCP hosts are numeric addresses or `localhost`; Apple platforms also resolve names. TLS
+  is Network.framework's (`TLSClientConfiguration`: pinned certificate, SNI, ALPN, client
+  identity) and so Apple-only for now.
+- The reverse proxy's upstream client parses responses with the same
+  `HTTPResponseHeadParser`.

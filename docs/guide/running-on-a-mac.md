@@ -29,7 +29,20 @@ swift build -c release -j 2 --product photon     # or scripts/build.sh
 ```
 
 The binary has no dependencies outside the system, so you can copy `.build/release/photon`
-anywhere, e.g. `/usr/local/bin` or `~/bin`.
+anywhere, e.g. `/usr/local/bin` or `~/bin`. It serves HTTP/3 with Network.framework's QUIC,
+which runs on about one core.
+
+For Photon's own HTTP/3 engines (ngtcp2, one per core, faster than nginx on a Mac), build
+with the `NGTCP2` trait over OpenSSL 3.5 from Homebrew:
+
+```bash
+brew install openssl@3
+swift build -c release -j 2 --product photon --traits default,NGTCP2
+```
+
+That binary needs Homebrew's OpenSSL at run time unless you link it statically: run
+`eval "$(scripts/macos/openssl-static.sh)"` before building. See
+[QUIC engines on macOS](http3.md#quic-engines-on-macos).
 
 ## Serve a folder
 

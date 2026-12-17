@@ -8,14 +8,15 @@ for static and dynamic websites, and how each protocol (HTTP/1.1, HTTP/3, WebSoc
 | [Overview and architecture](overview.md) | Core vs optional components, HTTP/1.1, HTTP/2 and HTTP/3, the transports, the handler chain and its order |
 | [Choosing components](choosing-components.md) | Every target and product, what it depends on and when to include it; building your own server as a Swift package |
 | [Running on a Mac](running-on-a-mac.md) | Release builds, the complete `http-config.json` reference, TLS certificates, public binding, the firewall prompt, ports 80/443, LaunchAgents, logs, shutdown |
-| [Running on Linux](linux.md) | What works on Linux (HTTP/1.1 today), static cross-builds from the Mac, deploying to a Raspberry Pi, native tests, a systemd unit, the epoll loop |
+| [Running on Linux](linux.md) | What works on Linux (HTTP/1.1, HTTP/2 and HTTP/3), static and Ubuntu cross-builds from the Mac, deploying to a Raspberry Pi, native tests, a systemd unit, the epoll loop |
 | [HTTP/1.1](http1.md) | The request lifecycle on a connection, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences |
-| [HTTP/3](http3.md) | QUIC from Network.framework, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl |
+| [HTTP/3](http3.md) | QUIC from Network.framework or Photon's ngtcp2 engines (the `NGTCP2` trait on macOS; always on Linux), the `http3` settings, Alt-Svc discovery, streams and QPACK, limits and abuse defences, known limitations, testing with curl |
 | [WebSockets](websockets.md) | In-process endpoints, the message API, handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits and close codes, proxying |
 | [Let's Encrypt certificates](acme.md) | The built-in ACME client (`tls.acme`): requirements, port 80, staging, rate limits, the state folder, startup, redirect, renewal, `photon cert`, troubleshooting, and when to use certbot |
 | [TLS](tls.md) | Identities in memory (no keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely, troubleshooting |
 | [Static websites](static-sites.md) | StaticFiles, error pages, compression, caching and conditional requests, Range, virtual hosts, authentication |
 | [Dynamic websites](dynamic-sites.md) | In-process Swift with Router and WebSockets; reverse proxy to local apps (Go example, Laya decision server); Apache `mod_proxy` mapping; production checklist |
+| [Benchmarks](benchmarks.md) | Photon against nginx, Apache and Vapor 4 and 5 on HTTP/1.1, HTTP/2 and HTTP/3, Mac and Linux, with sources and dates |
 | [Performance notes](performance.md) | What the benchmarks say, with links to the records |
 
 Quick start, from the repository root:

@@ -36,6 +36,7 @@
     <nav class="top-nav" aria-label="Site">
       <a href="index.html" aria-current="page">Docs</a>
       <a href="getting-started.html">Get started</a>
+      <a href="benchmarks.html">Benchmarks</a>
       <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a>
     </nav>
   </div>
@@ -58,6 +59,7 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
     </details>
@@ -242,7 +244,8 @@ the ACME account to an account with them. Copy the key ID and HMAC key they show
 of the file.</li>
 <li><strong>A private CA or Pebble.</strong> <code>"caCertificates": "ca.pem"</code> trusts the roots in that PEM file,
 in memory only, for the directory's HTTPS. Without it the system's roots are used. The
-certificate the CA issues is served as is; clients must trust that CA.</li>
+certificate the CA issues is served as is; clients must trust that CA. <a href="tls.html#a-private-ca-on-your-network-step-ca">A private CA on your network</a>
+walks through step-ca.</li>
 </ul>
 <h2 id="reference"><a class="anchor" href="#reference" aria-hidden="true">#</a>Reference</h2>
 <div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>tls.acme</code></td><td>object</td><td>–</td><td>Get the certificate over ACME. Not together with <code>tls.identity</code> / <code>tls.password</code> / <code>tls.passwordEnv</code></td></tr><tr><td><code>tls.acme.email</code></td><td>string or array</td><td>none</td><td>Contact address(es), sent as <code>mailto:</code> URLs. Optional (Let's Encrypt no longer sends expiry emails)</td></tr><tr><td><code>tls.acme.contact</code></td><td>array</td><td>none</td><td>Contact URLs (<code>mailto:</code> only), in addition to <code>email</code></td></tr><tr><td><code>tls.acme.domains</code></td><td>array of strings</td><td>names in <code>hosts</code></td><td>Names (or IP addresses) on the certificate. No wildcards</td></tr><tr><td><code>tls.acme.directory</code></td><td>string</td><td><code>"letsencrypt"</code></td><td><code>"letsencrypt"</code>, <code>"letsencrypt-staging"</code> or an <code>https://</code> directory URL</td></tr><tr><td><code>tls.acme.agreeToTerms</code></td><td>bool (required <code>true</code>)</td><td><code>false</code></td><td>Accept the CA's terms of service</td></tr><tr><td><code>tls.acme.stateDirectory</code></td><td>string</td><td><code>"acme"</code></td><td>Folder for keys, chain and metadata, relative to the config file</td></tr><tr><td><code>tls.acme.profile</code></td><td>string</td><td>none</td><td>ACME profile, e.g. <code>"shortlived"</code></td></tr><tr><td><code>tls.acme.redirectHTTP</code></td><td>bool or port</td><td><code>false</code></td><td>Redirect cleartext requests to HTTPS (<code>true</code> = port 443)</td></tr><tr><td><code>tls.acme.startup</code></td><td>string</td><td><code>"placeholder"</code></td><td><code>"placeholder"</code> or <code>"wait"</code> (<a href="#startup">Startup</a>)</td></tr><tr><td><code>tls.acme.externalAccountBinding</code></td><td>object</td><td>none</td><td><code>keyID</code> and <code>hmacKey</code> or <code>hmacKeyEnv</code></td></tr><tr><td><code>tls.acme.caCertificates</code></td><td>string</td><td>system roots</td><td>PEM roots to trust for the CA's directory</td></tr></tbody></table></div>
@@ -269,7 +272,7 @@ it, or the Mac is on a private network;</li>
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS, in Swift ·
+    <p>PhotonHTTP · a modular HTTP/1.1, HTTP/2 and HTTP/3 server for macOS and Linux, in Swift ·
     <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">GitHub</a> · <a href="index.html">Docs</a> ·
     <a href="../llms.txt">llms.txt</a></p>
   </div>

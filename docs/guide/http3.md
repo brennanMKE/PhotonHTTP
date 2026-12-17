@@ -1,18 +1,30 @@
 # HTTP/3
 
-PhotonHTTP serves HTTP/3 (RFC 9114) over QUIC. It has no QUIC stack of its own: QUIC,
-TLS 1.3, loss recovery and congestion control come from Network.framework (`NWProtocolQUIC`) on
-macOS, and from ngtcp2 over OpenSSL 3.5 on Linux ([Running on Linux](linux.md)).
-HTTP/3 framing, stream handling and QPACK header compression are written in Swift in the
-`HTTP3` and `QPACK` targets. The QUIC listener runs next to the TCP listeners in the same
-`Server`, and HTTPS responses tell clients where to find it with an `Alt-Svc` header.
+PhotonHTTP serves HTTP/3 (RFC 9114) over QUIC. QUIC itself (TLS 1.3, loss recovery,
+congestion control) comes from one of two engines:
 
-Why Network.framework: implementing QUIC ourselves would need a TLS 1.3 server that exposes
-its handshake secrets (no public API does), packet protection, RFC 9002 recovery, migration
-and anti-amplification. ROADMAP §6 chose Option A (Network.framework) after a spike;
-Option B (our own QUIC) was rejected. The spike's findings are in
-[quic-spike.md](../spikes/quic-spike.md), and the adapter's in
-[notes/nw-transport.md](../notes/nw-transport.md).
+- **Network.framework** (`NWProtocolQUIC`), on macOS only. It is what the default macOS build
+  uses, and it needs nothing beyond the system. It runs every QUIC connection of the process on
+  one system thread, so it tops out at about one core (about 8k requests a second on an M4 Pro).
+- **Photon's ngtcp2 engines**: [ngtcp2](https://github.com/ngtcp2/ngtcp2) (MIT, vendored as C
+  in `Sources/CNGTCP2`) over OpenSSL 3.5's QUIC TLS API, one engine thread per core. On Linux
+  this is how HTTP/3 works, over the system libssl ([Running on Linux](linux.md)). On macOS it
+  is opt-in with the `NGTCP2` package trait and Homebrew's `openssl@3`
+  ([QUIC engines on macOS](#quic-engines-on-macos)); there it serves 3.4–3.9× nginx's HTTP/3
+  requests a second ([Benchmarks](benchmarks.md#http3-on-the-mac)).
+
+HTTP/3 framing, stream handling and QPACK header compression are written in Swift in the
+`HTTP3` and `QPACK` targets, the same for both engines. The QUIC listener runs next to the TCP
+listeners in the same `Server`, and HTTPS responses tell clients where to find it with an
+`Alt-Svc` header.
+
+Why Network.framework first: implementing QUIC ourselves would need a TLS 1.3 server that
+exposes its handshake secrets (no system API does), packet protection, RFC 9002 recovery,
+migration and anti-amplification. ROADMAP §6 chose Option A (Network.framework) after a spike.
+The spike's findings are in [quic-spike.md](../spikes/quic-spike.md), and the adapter's in
+[notes/nw-transport.md](../notes/nw-transport.md). ngtcp2 does that work as a library, and
+OpenSSL 3.5 exposes the TLS secrets it needs; that is the engine Linux and the `NGTCP2` build
+use.
 
 ## How it fits together
 
@@ -39,9 +51,37 @@ the connection's negotiated ALPN is `h3`.
 - **A UDP port.** By default the TLS port number, over UDP (TCP and UDP ports do not clash;
   the spike confirmed both listen on one number). Any firewall or router in front of the Mac
   must pass UDP as well as TCP.
-- **macOS 15 or later**, like the rest of the package. The executable must be built with the
-  `HTTP3` package trait, which is on by default; without it an `http3` key fails at startup
-  ("this build has no HTTP/3"). See [package traits](choosing-components.md#package-traits-for-the-executable).
+- **macOS 15 or later**, like the rest of the package, or Linux. The executable must be built
+  with the `HTTP3` package trait, which is on by default; without it an `http3` key fails at
+  startup ("this build has no HTTP/3"). See [package traits](choosing-components.md#package-traits-for-the-executable).
+- **For the ngtcp2 engines, OpenSSL 3.5 or later.** On macOS, Homebrew's `openssl@3` and a
+  build with the `NGTCP2` trait; on Linux, the distribution's `libssl-dev` (or the Ubuntu build
+  script, which links OpenSSL 3.5 statically).
+
+## QUIC engines on macOS
+
+The default macOS build has no package dependencies and serves HTTP/3 on Network.framework.
+To use Photon's ngtcp2 engines instead, install OpenSSL 3.5 or later and build with the
+`NGTCP2` trait (it also turns on `HTTP3`):
+
+```bash
+brew install openssl@3
+swift build -c release -j 2 --product photon --traits default,NGTCP2
+```
+
+That binary links Homebrew's `libssl` and `libcrypto`. To link them statically, so the binary
+runs on a Mac without Homebrew, set `PKG_CONFIG_PATH` first with
+`eval "$(scripts/macos/openssl-static.sh)"`. In an `NGTCP2` build `http3.engine` defaults to
+`"ngtcp2"`; `"http3": {"engine": "network"}` picks Network.framework again.
+
+macOS's `SO_REUSEPORT` does not spread UDP datagrams over several sockets, so the engines share
+the port another way (#0214): engine 0 owns the listening socket and hands a new client's first
+packet to an engine, which opens a UDP socket on the same port *connected* to that client.
+From then on the kernel delivers that client's datagrams straight to its engine, on its own
+core, with no lock shared between engines. `packEngines`, `burstEngines` and
+`packShortConnections` decide which engine takes a new client; `reusePathSockets` keeps ended
+client sockets for the next client. Each key is in the table below; the measurements are in
+[Benchmarks](benchmarks.md#http3-on-the-mac).
 
 Binding rules are the same as for TCP: `QUICListener` defaults to `127.0.0.1`, and loopback
 never triggers the macOS firewall prompt. Binding `0.0.0.0` or `::` with an unsigned, freshly
@@ -468,14 +508,15 @@ starts sending it, the known issue stops being recorded and the test says so.
 | HTTP/3 frame parse | 11.87 ns per frame whole; 41.55 ns fed in 37-byte chunks | [M10-qpack-dynamic](../benchmarks/M10-qpack-dynamic.md) |
 
 The M5 HTTP/3 figure is limited partly by curl (one QUIC connection on one thread) and partly
-by the per-stream cost; it is not a load benchmark. Proper HTTP/3 load numbers are #0105.
-More in [Performance notes](performance.md).
+by the per-stream cost; it is not a load benchmark. Load numbers for both engines against
+nginx and Vapor 5 are in [Benchmarks](benchmarks.md#http3-on-the-mac); more in
+[Performance notes](performance.md).
 
 ## Standards
 
 - [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) — HTTP/3
 - [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) — QPACK: Field Compression for HTTP/3
-- [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) — QUIC: A UDP-Based Multiplexed and Secure Transport (provided by Network.framework)
+- [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) — QUIC: A UDP-Based Multiplexed and Secure Transport (provided by Network.framework or ngtcp2)
 - [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) — Bootstrapping WebSockets with HTTP/3
 - [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218) — Extensible Prioritization Scheme for HTTP
 - [RFC 7838](https://www.rfc-editor.org/rfc/rfc7838) — HTTP Alternative Services
