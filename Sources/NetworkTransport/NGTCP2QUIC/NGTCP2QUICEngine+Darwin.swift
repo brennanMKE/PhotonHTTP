@@ -26,6 +26,14 @@ import HTTPCore
 /// packets from an address a connection migrated to. It forwards each to its owner through that
 /// engine's single-producer ring: once or twice per path, not per request.
 ///
+/// A connection whose current path changes (the client's NAT rebound it, or it migrated) moves
+/// to a connected socket of the new path at its first packet there (#0234), like a new
+/// connection on that path: the path's datagrams then arrive on the owner's socket and its
+/// packets leave there. Only probes of other paths leave through shard 0's socket, which every
+/// engine may send on; Darwin fails a non-blocking send on a socket that another thread is
+/// sending on (EWOULDBLOCK), so a path that stayed on it lost packets whenever two engines
+/// sent at once.
+///
 /// ## Packing paths onto few engines (#0217, #0221)
 ///
 /// Shard 0 chooses the engine of each new path once (``QUICPathRouter``) and remembers it while
@@ -252,10 +260,46 @@ extension NGTCP2QUICEngine {
         return version == 0x6b33_43cf ? (type == 1 || type == 2) : (type == 0 || type == 1)
     }
 
+    /// Sends a datagram on a connected path socket. A connected socket reports an ICMP error
+    /// (the port was unreachable: a client that closed the socket this path's earlier
+    /// connection used) on its next send, and that send is not made (#0219): send once more.
+    func sendConnected(_ count: Int, on socket: Int32) {
+        if Darwin.send(socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT) < 0 {
+            if errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == EHOSTDOWN || errno == ENETUNREACH {
+                _ = Darwin.send(socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT)
+            }
+        }
+    }
+
+    /// Moves `connection` to a connected socket for `path`, its new current path (#0234): it
+    /// gives up its share of the old path's socket and takes the new path's like a new
+    /// connection on that path would (``attachSocket(_:)``). The kernel then delivers the new
+    /// path's datagrams to this engine directly instead of to the newest unconnected socket
+    /// (forwarded from there), and its packets leave on that socket. If no socket can be had
+    /// (the 4-tuple is another engine's), the path's packets go through the listener's socket,
+    /// as before. Engine thread, between ngtcp2 calls.
+    func moveSocket(_ connection: NGTCP2QUICConnection, to path: ngtcp2_path) {
+        guard let remote = path.remote.addr, let local = path.local.addr else { return }
+        detachSocket(connection)
+        connection.socketRemote = Self.storage(remote, length: path.remote.addrlen)
+        connection.socketLocal = Self.storage(local, length: path.local.addrlen)
+        attachSocket(connection)
+        pathSocketMoves += 1
+    }
+
+    /// `address` copied into a `sockaddr_storage`.
+    static func storage(_ address: UnsafePointer<ngtcp2_sockaddr>, length: ngtcp2_socklen) -> sockaddr_storage {
+        var storage = sockaddr_storage()
+        withUnsafeMutableBytes(of: &storage) { destination in
+            destination.copyMemory(from: UnsafeRawBufferPointer(start: address, count: min(Int(length), destination.count)))
+        }
+        return storage
+    }
+
     /// Gives `connection` its path's connected socket: the one another connection of the path
     /// holds, a free socket connected to the path (#0221), or a new one. Engine thread.
     func attachSocket(_ connection: NGTCP2QUICConnection) {
-        let key = QUICPathKey(remote: connection.remote, local: connection.local)
+        let key = QUICPathKey(remote: connection.socketRemote, local: connection.socketLocal)
         if let shared = pathSockets[key] {
             // Another connection of the path, or a new one on a client port that a connection
             // which just ended used: the socket may hold an ICMP error from sends to the old
@@ -267,14 +311,14 @@ extension NGTCP2QUICEngine {
             connection.socket = shared.fd
             return
         }
-        var remote = connection.remote
-        var local = connection.local
-        let remoteLength = Self.length(of: connection.remote)
-        let localLength = Self.length(of: connection.local)
+        var remote = connection.socketRemote
+        var local = connection.socketLocal
+        let remoteLength = Self.length(of: remote)
+        let localLength = Self.length(of: local)
         let socket: QUICPathSocket
         if let reused = reconnectFreeSocket(local: &local, localLength: localLength, remote: &remote, remoteLength: remoteLength) {
             socket = reused
-            socket.reuse(key: key, remote: connection.remote, local: connection.local)
+            socket.reuse(key: key, remote: connection.socketRemote, local: connection.socketLocal)
             pathSocketsReused += 1
         } else {
             let fd = withUnsafePointer(to: &local) { localPointer in
@@ -288,7 +332,7 @@ extension NGTCP2QUICEngine {
             }
             guard fd >= 0 else { return }   // stays on the listener's socket
             guard watch(fd) else { return Self.closeDescriptor(fd) }
-            socket = QUICPathSocket(fd: fd, key: key, remote: connection.remote, local: connection.local)
+            socket = QUICPathSocket(fd: fd, key: key, remote: connection.socketRemote, local: connection.socketLocal)
             sockets[fd] = socket
             pathSocketsOpened += 1
         }
@@ -695,15 +739,28 @@ struct QUICPathKey: Hashable {
 }
 
 extension NGTCP2QUICConnection {
-    /// Whether a packet on `path` goes to the client its path socket is connected to.
+    /// Whether a packet on `path` goes to the client its path socket is connected to (or would
+    /// be: the path the connection's socket was opened for, #0234).
     func sendsOnSocket(_ path: ngtcp2_path) -> Bool {
         guard let address = path.remote.addr else { return false }
-        var peer = remote
+        var peer = socketRemote
         return withUnsafePointer(to: &peer) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 photon_sockaddr_equal(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr.self), $0) != 0
             }
         }
+    }
+
+    /// Whether `path` is the connection's current path (not a probe of another one). Asked only
+    /// for a packet that does not go to the path's socket's client.
+    func isCurrentPath(_ path: ngtcp2_path) -> Bool {
+        guard let conn, let current = ngtcp2_conn_get_path(conn), let remote = path.remote.addr,
+              let currentRemote = current.pointee.remote.addr, let local = path.local.addr,
+              let currentLocal = current.pointee.local.addr else { return false }
+        return photon_sockaddr_equal(UnsafeRawPointer(remote).assumingMemoryBound(to: sockaddr.self),
+                                     UnsafeRawPointer(currentRemote).assumingMemoryBound(to: sockaddr.self)) != 0
+            && photon_sockaddr_equal(UnsafeRawPointer(local).assumingMemoryBound(to: sockaddr.self),
+                                     UnsafeRawPointer(currentLocal).assumingMemoryBound(to: sockaddr.self)) != 0
     }
 }
 #endif

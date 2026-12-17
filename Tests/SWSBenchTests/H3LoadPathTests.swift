@@ -6,7 +6,7 @@ import Foundation
 import HTTP3
 import HTTPCore
 import HTTPTestSupport
-import NetworkTransport
+@testable import NetworkTransport
 import Testing
 
 /// A client that moves to a new UDP port (NAT rebinding: the server only sees packets from a
@@ -19,7 +19,7 @@ struct H3LoadPathTests {
     /// for the path validation to time out (about 3 s).
     @Test(arguments: [1, 4])
     func requestsSucceedAcrossNATRebinding(engines: Int) async throws {
-        try await Self.withServer(engines: engines) { port in
+        try await Self.withServer(engines: engines) { port, _ in
             var options = H3LoadOptions()
             options.port = port
             options.connections = 4
@@ -41,7 +41,7 @@ struct H3LoadPathTests {
     /// client's (the old path's was still held), so its PATH_CHALLENGE went unanswered.
     @Test(arguments: [1, 4])
     func requestsSucceedAcrossActiveMigrations(engines: Int) async throws {
-        try await Self.withServer(engines: engines) { port in
+        try await Self.withServer(engines: engines) { port, _ in
             var options = H3LoadOptions()
             options.port = port
             options.connections = 2
@@ -58,11 +58,55 @@ struct H3LoadPathTests {
         }
     }
 
+    /// #0234: after a NAT rebinding, every packet of the connection went out through shard 0's
+    /// listener socket, which other engines' rebound connections shared. Darwin fails a
+    /// non-blocking send on a socket another thread is sending on (EWOULDBLOCK), so packets were
+    /// lost: a lost PATH_CHALLENGE or response stalled the connection about 1 s, two made the
+    /// path validation fail, the server fell back to the client's closed old port, and the
+    /// connection stopped answering until the idle timeout. Now the connection moves to a
+    /// connected socket of its new path, on its own engine: the listener's socket carries only
+    /// probes of other paths (a few per rebinding).
+    @Test func reboundConnectionsMoveToASocketOfTheirNewPath() async throws {
+        let body = (0..<40_000).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 9) }
+        try await Self.withServer(engines: 4, body: body) { port, listener in
+            var options = H3LoadOptions()
+            options.port = port
+            options.connections = 8
+            options.threads = 2
+            options.parallel = 2
+            options.requests = 1_200
+            options.rebindEvery = 5
+            options.expectedBody = body
+            options.duration = 60
+            options.grace = 20
+            let result = try await Self.load(options)
+            #expect(result.errorDistribution.isEmpty, "\(result.errorDistribution)")
+            #expect(result.client.requests == 1_200)
+            #expect(result.client.rebinds >= 100, "\(result.client)")
+            #expect(result.latencyPercentiles?.slow == 0, "\(String(describing: result.latencyPercentiles))")
+            #if !os(Linux)
+            var moves = 0
+            var listenerSends = 0
+            for engine in listener.engines.withLock({ $0 }) {
+                let (engineMoves, engineSends) = await withCheckedContinuation { continuation in
+                    engine.perform { continuation.resume(returning: (engine.pathSocketMoves, engine.listenerSends)) }
+                }
+                moves += engineMoves
+                listenerSends += engineSends
+            }
+            // Each rebinding moves its connection once; before #0234 none did, and the listener
+            // socket sent every later packet of every rebound connection (about 30 per response).
+            #expect(moves >= result.client.rebinds / 2, "moves \(moves), rebinds \(result.client.rebinds)")
+            #expect(listenerSends <= 8 * result.client.rebinds, "listener sends \(listenerSends), rebinds \(result.client.rebinds)")
+            #endif
+        }
+    }
+
     /// 5% of datagrams lost each way and 5% reordered: every response arrives whole.
     @Test(arguments: [false, true])
     func everyBodyArrivesWholeUnderLossAndReordering(newConnection: Bool) async throws {
         let body = (0..<40_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) }
-        try await Self.withServer(engines: 2, body: body) { port in
+        try await Self.withServer(engines: 2, body: body) { port, _ in
             var options = H3LoadOptions()
             options.port = port
             options.connections = 4
@@ -119,7 +163,7 @@ struct H3LoadPathTests {
     }
 
     /// Photon's ngtcp2 listener with `engines` engines serving `body` (or "Hello, World!").
-    static func withServer(engines: Int, body: [UInt8]? = nil, _ run: (UInt16) async throws -> Void) async throws {
+    static func withServer(engines: Int, body: [UInt8]? = nil, _ run: (UInt16, NGTCP2QUICListener) async throws -> Void) async throws {
         let material = try TestIdentity.load()
         let identity = try TLSIdentity(pkcs12: material.pkcs12, password: TestIdentity.password)
         let quic = QUICConfiguration(alpn: HTTP3.alpnTokens, idleTimeoutMilliseconds: 10_000, engineThreads: engines)
@@ -145,7 +189,7 @@ struct H3LoadPathTests {
                 }
             }
             do {
-                try await run(port)
+                try await run(port, listener)
             } catch {
                 shutdown.trigger()
                 await listener.close()
