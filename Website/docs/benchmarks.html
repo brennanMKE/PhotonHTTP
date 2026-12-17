@@ -188,10 +188,10 @@ CPU per request. nginx 1.26.3. Source: <a href="https://github.com/brennanMKE/Ph
 section (exp at 124faad, HTTP/3 with #0212's one-engine-per-core default), 2026-12-15.</p>
 <div class="table-wrap"><table><thead><tr><th>Case</th><th>Photon</th><th>nginx</th></tr></thead><tbody><tr><td>HTTP/1.1 new connection per request, c=16</td><td>16,679, 100.2</td><td>24,909, 46.4</td></tr><tr><td>HTTP/1.1 new connection per request, c=64</td><td>15,701, 114.7</td><td>24,271, 45.8</td></tr><tr><td>HTTP/1.1 keep-alive, c=16</td><td>63,241, 30.7</td><td>72,806, 18.8</td></tr><tr><td>HTTP/1.1 keep-alive, c=64</td><td>65,518, 31.8</td><td>90,161, 19.8</td></tr><tr><td>HTTP/3 (oha, connections reused), c=16</td><td>11,965, 207.0</td><td>38,022, 41.3</td></tr><tr><td>HTTP/3 (oha, connections reused), c=64</td><td>10,279, 253.5</td><td>43,593, 38.9</td></tr></tbody></table></div>
 <p>nginx's h2c numbers from that build are a configuration artifact (400–1,400 req/s), so HTTP/2
-is not compared in this run. The HTTP/3 write-up of 2026-12-16 reports that Photon's Pi HTTP/3
-went from about 15k to 25k requests a second during the M20 work, with nginx still ahead
-(<a href="https://gist.github.com/brennanMKE/adf04fb39542f7db798b1a9ecc54291f" rel="noopener">source</a>). Linux HTTP/3
-gets the same per-core treatment as the Mac next.</p>
+is not compared in this run. In the same run <code>main</code> served 5,775 and 6,928 HTTP/3 requests a
+second (c=16, c=64) at 419–449 µs of CPU per request: one engine per core (#0212) took Photon's
+Pi HTTP/3 from about 6k to 12k requests a second at 40–55% less CPU per request, with nginx
+still about 3.5× ahead. Linux HTTP/3 gets the same per-core treatment as the Mac next.</p>
 <h3 id="raspberry-pi-5-photon-nginx-apache-vapor-5-and-vapor-4"><a class="anchor" href="#raspberry-pi-5-photon-nginx-apache-vapor-5-and-vapor-4" aria-hidden="true">#</a>Raspberry Pi 5: Photon, nginx, Apache, Vapor 5 and Vapor 4</h3>
 <p>HTTP/1.1, static files, <code>oha</code> 1.17, 10 s × 3 runs, median. Load average 3.9–11. Requests a
 second. Source: the 2026-12-15 HTTP/1.1 update of

@@ -205,10 +205,10 @@ section (exp at 124faad, HTTP/3 with #0212's one-engine-per-core default), 2026-
 | HTTP/3 (oha, connections reused), c=64 | 10,279, 253.5 | 43,593, 38.9 |
 
 nginx's h2c numbers from that build are a configuration artifact (400–1,400 req/s), so HTTP/2
-is not compared in this run. The HTTP/3 write-up of 2026-12-16 reports that Photon's Pi HTTP/3
-went from about 15k to 25k requests a second during the M20 work, with nginx still ahead
-([source](https://gist.github.com/brennanMKE/adf04fb39542f7db798b1a9ecc54291f)). Linux HTTP/3
-gets the same per-core treatment as the Mac next.
+is not compared in this run. In the same run `main` served 5,775 and 6,928 HTTP/3 requests a
+second (c=16, c=64) at 419–449 µs of CPU per request: one engine per core (#0212) took Photon's
+Pi HTTP/3 from about 6k to 12k requests a second at 40–55% less CPU per request, with nginx
+still about 3.5× ahead. Linux HTTP/3 gets the same per-core treatment as the Mac next.
 
 ### Raspberry Pi 5: Photon, nginx, Apache, Vapor 5 and Vapor 4
 
