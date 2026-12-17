@@ -159,6 +159,39 @@ import Testing
         try await expectGoodHandshake(listener)
     }
 
+    /// A handshake timer outlives its connection: it must not reset a later connection whose
+    /// transport happens to live at the freed one's address (#0233). Connections that finish
+    /// their handshakes at once, one after another for several timeouts, all succeed.
+    @Test(.timeLimit(.minutes(1)))
+    func staleHandshakeTimerLeavesLaterConnectionsAlone() async throws {
+        let listener = try await Self.makeListener(
+            try Self.tlsConfiguration(handshakeTimeout: .milliseconds(100)))
+        defer { Task { await listener.close() } }
+        let client = try Self.client()
+        var iterator = listener.connections.makeAsyncIterator()
+        var failures = 0
+        let deadline = ContinuousClock.now + .milliseconds(1200)
+        var connections = 0
+        while ContinuousClock.now < deadline {
+            connections += 1
+            do {
+                let transport = try await TCPTransport.connect(host: "127.0.0.1", port: listener.port, tls: client)
+                guard let server = try await iterator.next() else { throw TransportError.closed }
+                var out = ByteBuffer()
+                out.append(contentsOf: [7])
+                try await transport.send(out, endOfStream: false)
+                #expect(try await receive(server, exactly: 1).bytes == [7])
+                await transport.close(.normal)
+                await server.close(.normal)
+            } catch {
+                failures += 1
+            }
+        }
+        #expect(connections > 20, "only \(connections) connections in 1.2 s")
+        #expect(failures == 0, "\(failures) of \(connections) connections failed")
+        #expect(listener.failedHandshakeCount == 0, "\(listener.failedHandshakeCount) handshakes reset by a stale timer")
+    }
+
     /// A client whose verify block rejects the server: the server sees a failed handshake.
     @Test(.timeLimit(.minutes(1)))
     func rejectedCertificateFailsOnBothSides() async throws {

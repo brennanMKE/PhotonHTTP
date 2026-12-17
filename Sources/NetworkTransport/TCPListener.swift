@@ -211,19 +211,22 @@ extension TCPListener {
             accept.prepare(transport)
             transport.startConnection()
             if let handshakeTimeout {
-                let id = ObjectIdentifier(transport)
                 let (seconds, attoseconds) = handshakeTimeout.components
                 let nanoseconds = Int(clamping: seconds) &* 1_000_000_000 &+ Int(attoseconds / 1_000_000_000)
-                queue.asyncAfter(deadline: .now() + .nanoseconds(nanoseconds)) { [weak self] in
-                    self?.handshakeTimedOut(id)
+                // The transport weakly, not its ObjectIdentifier (#0233): by the time the timer
+                // fires the transport may be gone and a later connection's, allocated at the same
+                // address, in its handshake under the same identifier; the timer reset it.
+                queue.asyncAfter(deadline: .now() + .nanoseconds(nanoseconds)) { [weak self, weak transport] in
+                    guard let transport else { return }
+                    self?.handshakeTimedOut(transport)
                 }
             }
         }
 
         /// The handshake timer fired: reset the connection if it is still in the handshake.
         /// Its `.cancelled` state then settles it as failed.
-        private func handshakeTimedOut(_ id: ObjectIdentifier) {
-            guard let transport = accept.preparingElement(id) else { return }
+        private func handshakeTimedOut(_ timed: TCPTransport) {
+            guard let transport = accept.preparingElement(ObjectIdentifier(timed)), transport === timed else { return }
             let remote = transport.connection.endpoint
             Self.log.info("TLS handshake with \(String(describing: remote), privacy: .public) timed out; closing")
             transport.core.state.withLock { $0.handshakeTimedOut = true }
