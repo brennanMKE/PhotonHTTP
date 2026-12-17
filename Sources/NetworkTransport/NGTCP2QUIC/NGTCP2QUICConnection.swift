@@ -63,11 +63,22 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
     /// macOS (#0214): the connected UDP socket of the connection's path (shared with the other
     /// connections a client runs from the same address), or -1.
     var socket: Int32 = -1
+    #if !os(Linux)
+    /// macOS: the path ``socket`` is connected to (or would be, when none could be opened): the
+    /// addresses the connection was accepted on until its path changes (NAT rebinding or
+    /// migration), then its current path's (#0234).
+    var socketRemote: sockaddr_storage
+    var socketLocal: sockaddr_storage
+    #endif
 
     init(engine: NGTCP2QUICEngine, remote: sockaddr_storage, local: sockaddr_storage) {
         self.engine = engine
         self.remote = remote
         self.local = local
+        #if !os(Linux)
+        self.socketRemote = remote
+        self.socketLocal = local
+        #endif
         self.inbound = BoundedAsyncQueue(capacity: engine.configuration.effectivePendingStreamLimit)
         self.grantedBidirectional = UInt64(engine.configuration.maxStreamsBidirectional)
         self.grantedUnidirectional = UInt64(engine.configuration.maxStreamsUnidirectional)

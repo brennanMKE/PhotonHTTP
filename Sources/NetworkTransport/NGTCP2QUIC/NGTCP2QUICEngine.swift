@@ -136,6 +136,10 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     /// Path sockets opened and free ones reused (tests). Engine-confined.
     var pathSocketsOpened = 0
     var pathSocketsReused = 0
+    /// Connections moved to a socket of their new path (#0234), and datagrams sent on the
+    /// listener's socket (tests). Engine-confined.
+    var pathSocketMoves = 0
+    var listenerSends = 0
     let kqEvents = UnsafeMutablePointer<kevent>.allocate(capacity: Int(NGTCP2QUICEngine.kqEventCapacity))
     static let kqEventCapacity: Int32 = 256
     /// How busy this engine has been lately (#0217): written and read on the engine thread.
@@ -869,23 +873,34 @@ final class NGTCP2QUICEngine: TaskExecutor, @unchecked Sendable {
     func send(_ count: Int, path: ngtcp2_path, for connection: NGTCP2QUICConnection) {
         #if !os(Linux)
         // On the connection's own socket while the path is still its peer (#0214).
-        if connection.socket >= 0, connection.sendsOnSocket(path) {
-            // A connected socket reports an ICMP error (the port was unreachable: a client that
-            // closed the socket this path's earlier connection used) on its next send, and that
-            // send is not made (#0219): send once more.
-            if Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT) < 0 {
-                if errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == EHOSTDOWN || errno == ENETUNREACH {
-                    _ = Darwin.send(connection.socket, sendBuffer.baseAddress!, count, MSG_DONTWAIT)
-                }
-            }
-            return
+        if connection.socket >= 0, connection.sendsOnSocket(path) { return sendConnected(count, on: connection.socket) }
+        // The connection's current path changed (the client's NAT rebound it, or it migrated):
+        // the connection moves to a socket of its own for the new path (#0234), as a new
+        // connection on that path would get, instead of sending every packet through shard 0's
+        // socket, which other engines then share (and Darwin refuses a non-blocking send on a
+        // socket another thread is sending on: EWOULDBLOCK, the datagram lost).
+        if connectedSockets, !connection.sendsOnSocket(path), connection.isCurrentPath(path) {
+            moveSocket(connection, to: path)
+            if connection.socket >= 0 { return sendConnected(count, on: connection.socket) }
         }
-        // Another path (migration), or no socket of its own: the listener's socket.
+        // A probe of another path (a client's probing path, or the old path after a rebinding),
+        // or no socket of its own: the listener's socket.
         let fd = self.fd >= 0 ? self.fd : (shards.first?.fd ?? -1)
-        #endif
+        listenerSends &+= 1
+        // Another engine may be sending on it at the same moment: Darwin then fails this
+        // non-blocking send with EWOULDBLOCK instead of waiting for the socket's lock (#0234).
+        // Rare once paths have their own sockets; tried again a few times instead of lost.
+        for _ in 0..<4 {
+            let sent = photon_udp_send(fd, sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count,
+                                       path.remote.addr, socklen_t(path.remote.addrlen),
+                                       path.local.addr, socklen_t(path.local.addrlen))
+            if sent >= 0 || (errno != EWOULDBLOCK && errno != EAGAIN) { return }
+        }
+        #else
         _ = photon_udp_send(fd, sendBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), count,
                             path.remote.addr, socklen_t(path.remote.addrlen),
                             path.local.addr, socklen_t(path.local.addrlen))
+        #endif
     }
 }
 
