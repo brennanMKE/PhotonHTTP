@@ -43,6 +43,9 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
     var conn: OpaquePointer?          // ngtcp2_conn *
     var streams: [Int64: NGTCP2QUICStreamTransport] = [:]
     var routeIDs: [QUICConnectionID] = []
+    /// The destination ID of the client's first Initial (its own choice), until the client hears
+    /// from the server it uses the server's IDs instead (#0235).
+    var originalDestination: QUICConnectionID?
     var grantedBidirectional: UInt64
     var grantedUnidirectional: UInt64
     var expiry: UInt64 = .max
@@ -208,6 +211,26 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
         guard countsAsHandshaking else { return }
         countsAsHandshaking = false
         engine.handshaking -= 1
+    }
+
+    /// Whether `remote` and `local` are the addresses the connection was accepted on (its path
+    /// until the handshake completes).
+    func isOnAcceptedPath(remote: UnsafePointer<sockaddr_storage>, local: UnsafePointer<sockaddr_storage>) -> Bool {
+        var acceptedRemote = self.remote
+        var acceptedLocal = self.local
+        return withUnsafePointer(to: &acceptedRemote) { a in
+            withUnsafePointer(to: &acceptedLocal) { l in
+                a.withMemoryRebound(to: sockaddr.self, capacity: 1) { a in
+                    l.withMemoryRebound(to: sockaddr.self, capacity: 1) { l in
+                        remote.withMemoryRebound(to: sockaddr.self, capacity: 1) { r in
+                            local.withMemoryRebound(to: sockaddr.self, capacity: 1) { o in
+                                photon_sockaddr_equal(a, r) != 0 && photon_sockaddr_equal(l, o) != 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Addresses and security properties (TLS 1.3, ALPN once the handshake completed).
@@ -434,6 +457,7 @@ public final class NGTCP2QUICConnection: MultiplexedTransport, StreamCreditGrant
 
     /// Routes the client's original destination ID and the ID ngtcp2 was created with.
     func addInitialRoutes(original: QUICConnectionID) {
+        originalDestination = original
         addRoute(original)
         guard let conn else { return }
         var cids = [ngtcp2_cid](repeating: ngtcp2_cid(), count: ngtcp2_conn_get_scid(conn, nil))

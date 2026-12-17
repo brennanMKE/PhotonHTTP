@@ -184,7 +184,8 @@ int photon_udp_reconnect(int fd, const struct sockaddr *local, socklen_t local_l
 
 /// Turns the destination address of each datagram (IP_PKTINFO / IPV6_RECVPKTINFO) on or off
 /// for a socket from photon_udp_connected_socket (#0230): on while it is disconnected and
-/// receives for every sender, off once it is connected again. 0, or -1 (errno).
+/// receives for every sender, off once it is connected again and its client's first datagram
+/// arrived (#0235). 0, or -1 (errno).
 int photon_udp_set_pktinfo(int fd, int on);
 
 /// Receives one datagram on a socket from photon_udp_connected_socket. `*from_length` is 0 when
