@@ -1,0 +1,36 @@
+After the 1 h soak (#0236): reproductions from yoyo against gordon over the tailnet, 2026-12-17.
+gordon: photon from gordon/http-config.json, no loopback load (quiet). yoyo: curl 8.14.1 (OpenSSL 3.5
+QUIC), h3load built from 908e517.
+
+1. window.sh 5 (the soak's window start: correctness.sh with the 4 cross-host h3load clients, 15 s),
+   photon 85110 straight after the soak (908e517): window-5-rounds.txt. Rounds 1, 2, 3, 5: curl
+   HTTP/3 handshakes that never completed (000 after 30 s): GET empty.txt (first request, started
+   with the h3load clients), PUT after the 10 MiB POST, GET page.html after 100m.bin x3. Round 4:
+   the rebinding client made 39 requests in 15 s instead of 150 (stuck; -z ended before its 30 s
+   idle timer, so no error was counted).
+
+2. correctness.sh alone, 3 runs each:
+   - photon 85110 after the soak (908e517): 65/66, 65/66, 65/66 (PUT; page.html; page.html)
+   - fresh photon (908e517):                 64/66, 65/66, 65/66 (page.html + HEAD; page.html; PUT)
+   - fresh photon, e712469 (before #0234 and #0235): 65/66, 65/66, 65/66 (PUT; page.html; page.html)
+
+3. big-then-small.sh (curl h3 GET 100m.bin, then a new curl h3 GET page.html):
+   - no pause between them: 0 of 4 failed
+   - sha256sum of the 100 MiB body between them (about 0.3 s, as correctness.sh): 1 of 4, then
+     on a clean 908e517 rebuild 3 of 8 failed (000 after 30 s; curl -v: "QUIC connection has been
+     shut down ... Could not connect to server after 30002 ms")
+
+4. big-then-h3load.sh 8 (the same, with h3load's one new connection as the second client):
+   0 failed, 3 of 8 took 1.03-1.04 s (one handshake retransmission), the others 33-40 ms:
+
+   01:33:26 h3load 1 {} 8.0 (.0327 s)
+   01:33:28 h3load 1 {} 1008.4 (1.035 s)
+   01:33:29 h3load 1 {} 6.6 (.0330 s)
+   01:33:31 h3load 1 {} 7.4 (.0399 s)
+   01:33:33 h3load 1 {} 1008.8 (1.038 s)
+   01:33:35 h3load 1 {} 6.8 (.0333 s)
+   01:33:36 h3load 1 {} 6.6 (.0382 s)
+   01:33:39 h3load 1 {} 1008.7 (1.033 s)
+
+5. pair.sh: 30 rounds of 2, 30 of 1 and 20 of 6 simultaneous curl h3 GETs (no large transfer
+   before them): 0 failed, none over 0.9 s.
