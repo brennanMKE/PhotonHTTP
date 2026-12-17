@@ -1,0 +1,37 @@
+round 1 01:11:36
+  newconn 286 {}
+  resume 146 {}
+  migrate 150 {}
+  rebind 151 {}
+  correctness: passed 64 failed 2
+  FAIL 01:12:07.519 h3 GET empty.txt (000 0 0 31.003595 -1 sha )
+  FAIL 01:12:41.260 h3 PUT ( 000)
+round 2 01:13:13
+  migrate 152 {}
+  newconn 286 {}
+  rebind 152 {}
+  resume 146 {}
+  correctness: passed 65 failed 1
+  FAIL 01:13:45.093 h3 GET page.html (000 0 0 30.002840 -1 sha 083f2bc74f98dc3c1a5f72d348ec36481332da5060d2f9b913b384ec9edf00fd)
+round 3 01:14:25
+  newconn 286 {}
+  rebind 152 {}
+  resume 146 {}
+  migrate 152 {}
+  correctness: passed 65 failed 1
+  FAIL 01:14:57.441 h3 GET page.html (000 0 0 30.002570 -1 sha 083f2bc74f98dc3c1a5f72d348ec36481332da5060d2f9b913b384ec9edf00fd)
+round 4 01:15:38
+  resume 152 {}
+  newconn 302 {}
+  migrate 152 {}
+  rebind 39 {}
+  correctness: passed 66 failed 0
+round 5 01:16:18
+  resume 146 {}
+  rebind 152 {}
+  migrate 152 {}
+  newconn 286 {}
+  correctness: passed 65 failed 1
+  FAIL 01:16:51.463 h3 GET page.html (000 0 0 31.004396 -1 sha 083f2bc74f98dc3c1a5f72d348ec36481332da5060d2f9b913b384ec9edf00fd)
+
+[exited with code 0]

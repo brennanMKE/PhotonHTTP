@@ -1,0 +1,8 @@
+00:08:24 soak start, 3600 s, photon 85110
+00:17:26 reload 1: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+00:27:26 reload 2: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+00:37:26 reload 3: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+00:47:26 reload 4: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+00:57:26 reload 5: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+01:07:26 reload 6: reloaded: reloaded the configuration (no key changed) | after: requests 20 resumed 19 errors 0
+01:08:30 soak end
