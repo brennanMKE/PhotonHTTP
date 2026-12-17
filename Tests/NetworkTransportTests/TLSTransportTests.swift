@@ -159,6 +159,59 @@ import Testing
         try await expectGoodHandshake(listener)
     }
 
+    /// A handshake timer outlives its connection: it must not reset a later connection whose
+    /// transport happens to live at the freed one's address (#0233). TLS connections opened one
+    /// after another for several timeouts: none may be reset much sooner than the timeout (a
+    /// stale timer reset its victim a few milliseconds into the handshake). A handshake that
+    /// really takes the timeout under a loaded machine is not counted.
+    @Test(.timeLimit(.minutes(1)))
+    func staleHandshakeTimerLeavesLaterConnectionsAlone() async throws {
+        let timeout = Duration.milliseconds(100)
+        let listener = try await Self.makeListener(try Self.tlsConfiguration(handshakeTimeout: timeout))
+        let client = try Self.client()
+        let port = listener.port
+        let (connections, early) = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+            // The server side: every connection that completes its handshake is closed.
+            group.addTask {
+                for try await server in listener.connections { await server.close(.normal) }
+                return (0, 0)
+            }
+            group.addTask {
+                var connections = 0
+                var early = 0
+                let deadline = ContinuousClock.now + .seconds(3)
+                while ContinuousClock.now < deadline {
+                    connections += 1
+                    let started = ContinuousClock.now
+                    let connected = await withTaskGroup(of: Bool.self) { attempt in
+                        attempt.addTask {
+                            guard let transport = try? await TCPTransport.connect(host: "127.0.0.1", port: port, tls: client) else {
+                                return false
+                            }
+                            await transport.close(.normal)
+                            return true
+                        }
+                        attempt.addTask {
+                            try? await Task.sleep(for: .seconds(2))
+                            return true   // still waiting: slow, not reset early
+                        }
+                        let first = await attempt.next() ?? true
+                        attempt.cancelAll()
+                        return first
+                    }
+                    if !connected && ContinuousClock.now - started < timeout / 2 { early += 1 }
+                }
+                return (connections, early)
+            }
+            let result = try await group.next() ?? (0, 0)
+            await listener.close()
+            group.cancelAll()
+            return result
+        }
+        #expect(connections > 20, "only \(connections) connections in 3 s")
+        #expect(early == 0, "\(early) of \(connections) connections reset early in the handshake")
+    }
+
     /// A client whose verify block rejects the server: the server sees a failed handshake.
     @Test(.timeLimit(.minutes(1)))
     func rejectedCertificateFailsOnBothSides() async throws {
