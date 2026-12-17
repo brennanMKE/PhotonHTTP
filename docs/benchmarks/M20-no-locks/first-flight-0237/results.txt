@@ -1,0 +1,25 @@
+#0237 reproductions, 2026-12-17. gordon: photon from gordon-soak-0236/gordon/http-config.json (0.0.0.0, ngtcp2),
+quiet. yoyo: curl 8.14.1 (OpenSSL 3.5.7 QUIC) over the tailnet (100.127.100.49). Scripts: btsq.sh (yoyo), perf.sh (gordon).
+
+Before the fix (release of 908e517 = exp 8a9d536 sources):
+  big-then-small.sh 8: 2 of 8 failed (000), twice; 1 of 4 once more.
+  With reusePathSockets false: 6 of 12 failed. With the Network.framework engine: 0 of 10 failed,
+  but 3 of the 10 qlogs show the same lost first flight (client PING probe at +1000 ms, server ACKs
+  packet 2 only, client declares packets 0 and 1 lost and resends its ClientHello).
+
+Client qlog of a failing curl (ngtcp2 engine):
+  0 ms     sent Initial 0 [CRYPTO 0..]          (lost: never read from any server socket)
+  0 ms     sent Initial 1 [CRYPTO 1158.., PADDING]  (lost)
+  1000 ms  sent Initial 2 [PING, PADDING]       server: accepted, ngtcp2 DROP_CONN (no CRYPTO data), dropped
+  1999 ms  sent Initial 3 [PING, PADDING]       same
+  3997 ms  sent Initial 4 [PING, PADDING]       same ... until curl's timeout
+Server trace (temporary): the PING-only Initial arrived at shard 0's listener, was routed to the
+engine, accepted on the right path and socket (the free socket reconnected to the client), and
+ngtcp2_conn_read_pkt returned -232 (NGTCP2_ERR_DROP_CONN); nothing was sent.
+
+After the fix (f7a28ab):
+  big-then-small.sh 12 (qlog): 0 failed, 4 took 1.02 s (lost first flight, probe acknowledged).
+  big-then-small.sh 16: 0 failed, 6 took 1.02 s.
+  correctness.sh x3: 66/66, 66/66, 66/66 (h3 page.html after 100m.bin took 1.02 s in runs 1 and 2).
+
+Throughput (gordon loopback, release, 8 engines, 10 s each): perf.txt.
