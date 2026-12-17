@@ -1,0 +1,71 @@
+PASS h3 GET empty.txt (200 3 0 0.011266 47924)
+PASS h3 GET hello.txt (200 3 14 0.010774 54096)
+PASS h3 GET 100k.bin (200 3 102400 0.019688 56105)
+PASS h3 GET 10m.bin (200 3 10485760 0.153791 54221)
+PASS h3 GET 100m.bin (200 3 104857600 1.368312 40696)
+PASS h3 GET page.html (200 3 90027 1.029412 60084)
+PASS h3 HEAD 10m.bin (200 0, length 10485760)
+PASS h3 Range 1000-1999 (206 1000)
+PASS h3 If-None-Match ("19000-18f1dea3637e7937-2d3be74" -> 304)
+PASS h3 404
+PASS h3 POST 10 MiB echo via proxy (200 10485760)
+PASS h3 PUT 10 MiB via proxy (10485760
+ 200)
+PASS h3 large request headers, 14.6 KB (200)
+PASS h3 20 KB request header -> 431
+PASS h3 Accept-Encoding br (75 bytes on the wire)
+PASS h3 Accept-Encoding gzip (296 bytes on the wire)
+PASS h2 GET empty.txt (200 2 0 0.010136 59190)
+PASS h2 GET hello.txt (200 2 14 0.010371 59196)
+PASS h2 GET 100k.bin (200 2 102400 0.018263 59200)
+PASS h2 GET 10m.bin (200 2 10485760 3.607440 59210)
+PASS h2 GET 100m.bin (200 2 104857600 7.034038 54624)
+PASS h2 GET page.html (200 2 90027 1.055100 39524)
+PASS h2 HEAD 10m.bin (200 0, length 10485760)
+PASS h2 Range 1000-1999 (206 1000)
+PASS h2 If-None-Match ("19000-18f1dea3637e7937-2d3be74" -> 304)
+PASS h2 404
+PASS h2 POST 10 MiB echo via proxy (200 10485760)
+PASS h2 PUT 10 MiB via proxy (10485760
+ 200)
+PASS h2 large request headers, 14.6 KB (200)
+PASS h2 20 KB request header -> 431
+PASS h2 Accept-Encoding br (75 bytes on the wire)
+PASS h2 Accept-Encoding gzip (296 bytes on the wire)
+PASS h1 GET empty.txt (200 1.1 0 0.012422 39678)
+PASS h1 GET hello.txt (200 1.1 14 0.012734 39690)
+PASS h1 GET 100k.bin (200 1.1 102400 0.019574 39698)
+PASS h1 GET 10m.bin (200 1.1 10485760 3.915642 39708)
+PASS h1 GET 100m.bin (200 1.1 104857600 0.991072 39710)
+PASS h1 GET page.html (200 1.1 90027 0.012730 53216)
+PASS h1 HEAD 10m.bin (200 0, length 10485760)
+PASS h1 Range 1000-1999 (206 1000)
+PASS h1 If-None-Match ("19000-18f1dea3637e7937-2d3be74" -> 304)
+PASS h1 404
+PASS h1 POST 10 MiB echo via proxy (200 10485760)
+PASS h1 PUT 10 MiB via proxy (10485760
+ 200)
+PASS h1 large request headers, 14.6 KB (200)
+PASS h1 20 KB request header -> 431
+PASS h1 Accept-Encoding br (75 bytes on the wire)
+PASS h1 Accept-Encoding gzip (296 bytes on the wire)
+PASS h2c GET empty.txt (200 2 0 0.003049 57770)
+PASS h2c GET hello.txt (200 2 14 0.002182 57772)
+PASS h2c GET 100k.bin (200 2 102400 0.006228 57780)
+PASS h2c GET 10m.bin (200 2 10485760 0.136427 57786)
+PASS h2c GET 100m.bin (200 2 104857600 1.211300 57800)
+PASS h2c GET page.html (200 2 90027 0.007643 57806)
+PASS h2c HEAD 10m.bin (200 0, length 10485760)
+PASS h2c Range 1000-1999 (206 1000)
+PASS h2c If-None-Match ("19000-18f1dea3637e7937-2d3be74" -> 304)
+PASS h2c 404
+PASS h2c POST 10 MiB echo via proxy (200 10485760)
+PASS h2c PUT 10 MiB via proxy (10485760
+ 200)
+PASS h2c large request headers, 14.6 KB (200)
+PASS h2c 20 KB request header -> 431
+PASS h2c Accept-Encoding br (75 bytes on the wire)
+PASS h2c Accept-Encoding gzip (296 bytes on the wire)
+PASS h3 200 parallel requests (counts:     199 200 0       1 200 1     199 Hello, World! )
+PASS h2 200 parallel requests (counts:     199 200 0       1 200 1     199 Hello, World! )
+passed 66 failed 0
