@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photon: load test</title>
+<link rel="icon" href="/assets/favicon.png">
+<link rel="stylesheet" href="/assets/demo.css">
+</head>
+<body>
+<main class="wrap">
+  <h1>Load test from your browser</h1>
+  <p class="lede">Send requests to this server and see two measurements of the same traffic: the time
+    your browser waited for each response, and the time the server spent on it, taken from
+    <code>/metrics</code> before and after the run. The gap between them is the network and the browser.</p>
+  <p class="note" data-host></p>
+
+  <div class="panel">
+    <div class="controls">
+      <label>File
+        <select id="file">
+          <option value="/bench/hello.txt">hello.txt · 14 B</option>
+          <option value="/bench/page.html">page.html · 626 B</option>
+          <option value="/bench/1k.bin">1k.bin · 1 KiB</option>
+          <option value="/bench/large.bin">large.bin · 100 KiB</option>
+          <option value="/bench/1m.bin">1m.bin · 1 MiB</option>
+          <option value="/demo/small.json">small.json · compressed from the cache</option>
+          <option value="/demo/big.json">big.json · compressed per response</option>
+        </select>
+      </label>
+      <label>Requests <input id="total" type="number" min="1" max="200000" value="2000"></label>
+      <label>In flight <input id="concurrency" type="number" min="1" max="256" value="6"></label>
+      <button id="run" class="primary">Run</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <progress id="progress" value="0" max="1"></progress>
+    <p class="note" id="status" style="margin: 8px 0 0">Ready.</p>
+    <p class="note" id="cap" style="margin: 6px 0 0" hidden></p>
+  </div>
+
+  <div class="grid tiles" id="tiles" hidden>
+    <div class="tile"><div class="label">Requests / second</div><div class="value" id="rps">–</div><div class="sub" id="rps-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Browser, median</div><div class="value" id="c50">–</div><div class="sub" id="c-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Server, median</div><div class="value" id="s50">–</div><div class="sub" id="s-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Spent outside the server</div><div class="value" id="share">–</div><div class="sub" id="share-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Throughput</div><div class="value" id="bps">–</div><div class="sub" id="bps-sub">&nbsp;</div></div>
+  </div>
+
+  <div class="grid two" id="charts" hidden>
+    <div class="panel">
+      <h3>What the browser waited <span class="note">request sent to body read</span></h3>
+      <div id="client"></div>
+    </div>
+    <div class="panel">
+      <h3>What the server spent <span class="note">request head to response, from /metrics</span></h3>
+      <div id="server"></div>
+    </div>
+  </div>
+
+  <div class="panel" id="history-panel" hidden>
+    <h3>Runs</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>File</th><th class="num">Requests</th><th class="num">In flight</th><th>Protocol</th><th class="num">Req/s</th>
+          <th class="num">Browser p50</th><th class="num">p99</th><th class="num">Server p50</th><th class="num">p99</th><th class="num">Errors</th></tr></thead>
+        <tbody id="history"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <h2>Reading the numbers</h2>
+  <ul>
+    <li><strong>This measures your browser's path, not the server's capacity.</strong> Over HTTP/1.1 a browser opens
+      at most six connections to a host, so "in flight" above six only queues in the browser. Over HTTP/2 and
+      HTTP/3 the requests share one connection as parallel streams; browsers use those only with HTTPS. Either
+      way one tab can only send so fast. For capacity, use <code>oha</code> from the
+      <a href="/bench/">bench fixtures</a> page.</li>
+    <li><strong>Both columns use the same buckets</strong> (powers of two, in microseconds), so the two charts line
+      up row for row. Browsers round their clocks (to 0.1 ms or 1 ms), so the browser side is coarse below a
+      millisecond.</li>
+    <li><strong>The server side counts everything that arrived during the run</strong>, including the two scrapes
+      and anyone else using the server. Its quantiles are read from bucket counts, so they are exact to the
+      bucket and interpolated inside it.</li>
+    <li>Every request bypasses the browser cache (<code>cache: "no-store"</code>) and reads the whole body.</li>
+  </ul>
+</main>
+
+<script src="/assets/demo.js"></script>
+<script>
+(function () {
+  'use strict';
+  const P = Photon, $ = P.$;
+  P.chrome('/load/');
+  let controller = null;
+
+  // Roughly what one response of each file puts on the wire, for the byte budget of a run.
+  const WIRE = { '/bench/hello.txt': 14, '/bench/page.html': 626, '/bench/1k.bin': 1024, '/bench/large.bin': 102400,
+    '/bench/1m.bin': 1048576, '/demo/small.json': 2000, '/demo/big.json': 48000 };
+  const LIMITS = P.limits;
+  $('#total').max = LIMITS.requests;
+  $('#concurrency').max = LIMITS.inFlight;
+  if (P.host.limited) {
+    $('#total').value = 1000;
+    $('#cap').textContent = LIMITS.why + ' Larger files get fewer requests.';
+    $('#cap').hidden = false;
+  }
+
+  function clamp(input) {
+    const value = Math.round(Number(input.value) || 0);
+    const bounded = Math.min(Number(input.max), Math.max(Number(input.min), value));
+    input.value = bounded;
+    return bounded;
+  }
+
+  async function run() {
+    const url = $('#file').value;
+    let total = clamp($('#total'));
+    const concurrency = clamp($('#concurrency'));
+    const budget = Math.max(1, Math.floor(LIMITS.bytes / (WIRE[url] || 1048576)));
+    if (total > budget) { total = budget; $('#total').value = total; }
+    controller = new AbortController();
+    $('#run').disabled = true;
+    $('#stop').disabled = false;
+    $('#progress').value = 0;
+    $('#status').textContent = 'Running…';
+    performance.clearResourceTimings();
+
+    let before = null, after = null;
+    try { before = await P.scrape(); } catch (error) { /* run without the server's side */ }
+    const result = await P.runLoad({ url, total, concurrency, signal: controller.signal,
+      onProgress: (done, all) => { $('#progress').value = done / all; $('#status').textContent = 'Running… ' + done + ' / ' + all; } });
+    const protocol = P.protocolOf(url) || '–';
+    try { after = await P.scrape(); } catch (error) { /* same */ }
+
+    $('#run').disabled = false;
+    $('#stop').disabled = true;
+    const stopped = controller.signal.aborted;
+    $('#status').textContent = (stopped ? 'Stopped after ' : 'Done: ') + result.completed + ' responses in ' +
+      result.seconds.toFixed(2) + ' s over ' + protocol + (result.errors ? ', ' + result.errors + ' errors' : '') + '.';
+    if (result.completed === 0) return;
+
+    // Browser side, in the server's buckets.
+    const client = new Array(P.BUCKETS).fill(0);
+    let clientSum = 0;
+    for (const ms of result.total) { client[P.bucketOf(ms / 1000)]++; clientSum += ms / 1000; }
+    const c50 = P.percentile(result.total, 0.5) / 1000, c99 = P.percentile(result.total, 0.99) / 1000;
+    const clientMean = clientSum / result.completed;
+    const rps = result.completed / result.seconds;
+
+    $('#tiles').hidden = false;
+    $('#charts').hidden = false;
+    $('#rps').textContent = P.count(rps);
+    $('#rps-sub').textContent = concurrency + ' in flight, ' + protocol;
+    $('#c50').textContent = P.duration(c50);
+    $('#c-sub').textContent = 'p99 ' + P.duration(c99) + ' · max ' + P.duration(result.total[result.total.length - 1] / 1000);
+    $('#bps').innerHTML = P.escape(P.bytes(result.bytes / result.seconds)) + '<small>/s</small>';
+    $('#bps-sub').textContent = P.bytes(result.bytes) + ' of bodies';
+
+    let s50 = null, s99 = null;
+    const server = before && after ? P.delta(after, before) : null;
+    if (server && server.latencyCount) {
+      s50 = P.quantile(server.latency, 0.5); s99 = P.quantile(server.latency, 0.99);
+      const serverMean = server.latencySum / server.latencyCount;
+      $('#s50').textContent = P.duration(s50);
+      $('#s-sub').textContent = 'p99 ' + P.duration(s99) + ' · mean ' + P.duration(serverMean);
+      const outside = Math.max(0, 1 - serverMean / clientMean);
+      $('#share').textContent = (100 * outside).toFixed(outside > 0.995 ? 2 : 1) + '%';
+      $('#share-sub').textContent = 'mean ' + P.duration(clientMean) + ' seen, ' + P.duration(serverMean) + ' in the server';
+      const [from, to] = P.span([client, server.latency]);
+      P.histogram($('#client'), client, from, to);
+      P.histogram($('#server'), server.latency, from, to);
+    } else {
+      $('#s50').textContent = '–';
+      $('#s-sub').textContent = P.metricsPath + ' did not answer';
+      $('#share').textContent = '–';
+      $('#share-sub').textContent = '\u00a0';
+      P.histogram($('#client'), client);
+      $('#server').textContent = '';
+    }
+
+    const row = document.createElement('tr');
+    const cells = [url, result.completed, concurrency, protocol, P.count(rps), P.duration(c50), P.duration(c99),
+      P.duration(s50), P.duration(s99), result.errors];
+    row.innerHTML = cells.map((cell, index) => '<td' + (index === 0 || index === 3 ? '' : ' class="num"') + '>' + P.escape(cell) + '</td>').join('');
+    $('#history').prepend(row);
+    $('#history-panel').hidden = false;
+  }
+
+  $('#run').addEventListener('click', () => { run().catch((error) => {
+    $('#status').textContent = 'Failed: ' + (error.message || error);
+    $('#run').disabled = false; $('#stop').disabled = true;
+  }); });
+  $('#stop').addEventListener('click', () => { if (controller) controller.abort(); });
+})();
+</script>
+</body>
+</html>

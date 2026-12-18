@@ -1,0 +1,7 @@
+# Written by make-fixtures.sh
+/site/bench/*.bin
+/site/demo/*.json
+/site/demo/*.json.gz
+/site/demo/*.json.br
+# Written by the server when it runs from this folder
+/run/

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photon: live</title>
+<link rel="icon" href="/assets/favicon.png">
+<link rel="stylesheet" href="/assets/demo.css">
+</head>
+<body>
+<main class="wrap">
+  <h1>Photon, live <span class="pill" id="state">connecting</span></h1>
+  <p class="lede">This server's own counters, read once a second from its Prometheus endpoint
+    (<a href="/metrics"><code>/metrics</code></a>). Each connection counts into its own shard, so
+    measuring costs the request path no shared lock. Open the <a href="/load/">load test</a> in
+    another window, or press the button, and watch it move.</p>
+  <p class="note" data-host></p>
+
+  <div class="grid tiles">
+    <div class="tile"><div class="label">Requests / second</div><div class="value" id="rate">–</div><div class="sub" id="rate-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Server time / request</div><div class="value" id="mean">–</div><div class="sub" id="mean-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Open connections</div><div class="value" id="open">–</div><div class="sub" id="open-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Body bytes out</div><div class="value" id="out">–</div><div class="sub" id="out-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Requests since start</div><div class="value" id="total">–</div><div class="sub" id="total-sub">&nbsp;</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="controls" style="justify-content: space-between; margin-bottom: 6px">
+      <h3 style="margin: 0">Requests per second, last two minutes <span class="note" id="rate-max"></span></h3>
+      <span class="buttons" style="margin: 0">
+        <button id="burst" class="primary">Send 600 requests</button>
+        <button id="pause">Pause</button>
+      </span>
+    </div>
+    <svg class="chart" id="rate-chart" height="120"></svg>
+    <p class="note" style="margin: 8px 0 0">This page's own scrape is one of them every second while the tab is
+      visible. The button fetches <code>/bench/hello.txt</code> 600 times from this browser, six at a time.</p>
+  </div>
+
+  <div class="grid two">
+    <div class="panel">
+      <div class="controls" style="justify-content: space-between; margin-bottom: 10px">
+        <h3 style="margin: 0">Time in the server</h3>
+        <label style="display: block">
+          <select id="window">
+            <option value="10">last 10 seconds</option>
+            <option value="page" selected>since this page opened</option>
+            <option value="start">since the server started</option>
+          </select>
+        </label>
+      </div>
+      <div id="latency"></div>
+      <p class="note" style="margin: 10px 0 0" id="latency-note">From a complete request head to the handler's
+        response, in the server's 25 power-of-two buckets. It leaves out the network and your browser.</p>
+    </div>
+    <div class="panel">
+      <h3>Responses by status <span class="note" id="status-note"></span></h3>
+      <div id="classes" style="margin-bottom: 18px"></div>
+      <h3>How this page reached you</h3>
+      <dl class="facts" id="served"></dl>
+      <p class="note" style="margin: 10px 0 0">Over HTTPS a browser starts on HTTP/2 and moves to HTTP/3 after it
+        has seen the <code>alt-svc</code> header, so "requests now" can differ from "this page".</p>
+    </div>
+  </div>
+
+  <h2>What is on this server</h2>
+  <div class="cards">
+    <a class="card" href="/load/"><strong>Load test</strong><span>Send a few thousand requests from your browser and compare what you measured with what the server measured.</span></a>
+    <a class="card" href="/playground/"><strong>Playground</strong><span>Conditional requests, ranges, compression, error pages and Basic auth, with every response header shown.</span></a>
+    <a class="card" href="/bench/"><strong>Bench fixtures</strong><span>The files <code>scripts/bench-servers.sh</code> serves, and the <code>oha</code> and <code>curl</code> commands to aim at them.</span></a>
+    <a class="card" href="/metrics"><strong>/metrics</strong><span>The raw Prometheus text this page reads: counters, a latency histogram and open connections.</span></a>
+  </div>
+</main>
+
+<script src="/assets/demo.js"></script>
+<script>
+(function () {
+  'use strict';
+  const P = Photon, $ = P.$;
+  P.chrome('/');
+
+  const KEEP = 121;             // scrapes kept: two minutes of one-second rates
+  const scrapes = [];           // newest last
+  const rates = [];
+  let first = null, paused = false, failures = 0;
+  let facts = [], latestProtocol = '';
+
+  function render() {
+    const now = scrapes[scrapes.length - 1];
+    const previous = scrapes[scrapes.length - 2];
+    $('#total').textContent = P.count(now.requests);
+    $('#total-sub').textContent = P.count(now.opened) + ' connections opened';
+    $('#open').textContent = P.count(now.open);
+    $('#out-sub').textContent = P.bytes(now.responseBytes) + ' since start';
+    if (previous) {
+      const step = P.delta(now, previous);
+      const rate = step.requests / step.seconds;
+      rates.push(rate);
+      if (rates.length > KEEP - 1) rates.shift();
+      $('#rate').textContent = P.count(rate);
+      const peak = Math.max(...rates);
+      $('#rate-sub').textContent = 'peak ' + P.count(peak) + ' in the last ' + rates.length + ' s';
+      $('#rate-max').textContent = '· scale 0 to ' + P.count(Math.max(peak, 10));
+      P.sparkline($('#rate-chart'), rates, Math.max(peak, 10));
+      $('#out').innerHTML = P.escape(P.bytes(step.responseBytes / step.seconds)) + '<small>/s</small>';
+      $('#open-sub').textContent = P.count(step.opened / step.seconds) + ' opened / s';
+      $('#mean').textContent = step.latencyCount ? P.duration(step.latencySum / step.latencyCount) : '–';
+    }
+
+    const choice = $('#window').value;
+    const base = choice === 'start' ? null : choice === 'page' ? first : scrapes[Math.max(0, scrapes.length - 11)];
+    const windowed = P.delta(now, base);
+    P.histogram($('#latency'), windowed.latency);
+    const p50 = P.quantile(windowed.latency, 0.5), p99 = P.quantile(windowed.latency, 0.99);
+    $('#mean-sub').textContent = p50 == null ? '\u00a0' : 'p50 ' + P.duration(p50) + ' · p99 ' + P.duration(p99);
+    $('#status-note').textContent = '· ' + $('#window').selectedOptions[0].textContent;
+    P.bars($('#classes'), windowed.classes.map((value, index) => ({ name: (index + 1) + 'xx', value }))
+      .filter((row, index) => index > 0));
+  }
+
+  // A hidden tab stops asking. On a public server the page also pauses itself after ten
+  // minutes, so a forgotten tab does not scrape (and count against a transfer quota) for days.
+  const AUTO_PAUSE = P.host.limited ? 600 : Infinity;
+  let ticks = 0;
+
+  function setPaused(value, label) {
+    paused = value;
+    ticks = 0;
+    $('#pause').textContent = paused ? 'Resume' : 'Pause';
+    $('#state').textContent = paused ? (label || 'paused') : 'live';
+    $('#state').className = paused ? 'pill' : 'pill live';
+  }
+
+  async function tick() {
+    if (paused || document.hidden) return;
+    if (++ticks > AUTO_PAUSE) { setPaused(true, 'paused after 10 minutes'); return; }
+    try {
+      const scrape = await P.scrape();
+      // The protocol of this scrape: it changes to h3 once the browser acts on Alt-Svc.
+      const protocol = P.protocolOf(P.metricsPath);
+      performance.clearResourceTimings();
+      if (protocol && protocol !== latestProtocol) { latestProtocol = protocol; renderFacts(); }
+      if (!first) first = scrape;
+      scrapes.push(scrape);
+      if (scrapes.length > KEEP) scrapes.shift();
+      failures = 0;
+      $('#state').textContent = 'live';
+      $('#state').className = 'pill live';
+      render();
+    } catch (error) {
+      failures++;
+      $('#state').textContent = failures > 1 ? 'no answer' : 'retrying';
+      $('#state').className = 'pill down';
+      $('#state').title = String(error.message || error);
+    }
+  }
+
+  $('#window').addEventListener('change', () => { if (scrapes.length) render(); });
+  $('#pause').addEventListener('click', () => setPaused(!paused));
+  $('#burst').addEventListener('click', async () => {
+    const button = $('#burst');
+    button.disabled = true;
+    const result = await P.runLoad({ url: '/bench/hello.txt', total: 600, concurrency: 6,
+      onProgress: (done, total) => { button.textContent = done + ' / ' + total; } });
+    button.textContent = result.completed + ' in ' + result.seconds.toFixed(2) + ' s · again';
+    button.disabled = false;
+  });
+
+  // How the browser got this document: Navigation Timing plus the headers of a HEAD for it.
+  function renderFacts() {
+    const rows = facts.slice();
+    if (latestProtocol) rows.splice(Math.min(1, rows.length), 0, ['requests now', latestProtocol]);
+    $('#served').innerHTML = rows.map(([name, value]) => '<dt>' + P.escape(name) + '</dt><dd>' + P.escape(value) + '</dd>').join('');
+  }
+
+  async function served() {
+    facts = [];
+    const navigation = performance.getEntriesByType('navigation')[0];
+    if (navigation) {
+      facts.push(['this page', navigation.nextHopProtocol || 'protocol not reported']);
+      if (navigation.responseStart) facts.push(['first byte', P.duration((navigation.responseStart - navigation.requestStart) / 1000) + ' after the request']);
+      if (navigation.decodedBodySize) {
+        facts.push(['document', P.bytes(navigation.decodedBodySize) +
+          (navigation.encodedBodySize && navigation.encodedBodySize !== navigation.decodedBodySize
+            ? ', sent as ' + P.bytes(navigation.encodedBodySize) : '')]);
+      }
+    }
+    try {
+      const response = await fetch(location.pathname, { method: 'HEAD', cache: 'no-store' });
+      for (const name of ['server', 'alt-svc', 'content-encoding', 'etag', 'cache-control', 'last-modified']) {
+        if (response.headers.has(name)) facts.push([name, response.headers.get(name)]);
+      }
+    } catch (error) { /* the counters above already show the server is away */ }
+    facts.push(['host', location.host]);
+    if (P.host.secure && !/alt-svc/.test(facts.map((fact) => fact[0]).join())) facts.push(['alt-svc', 'none: HTTP/3 is not offered']);
+    renderFacts();
+  }
+
+  tick();
+  setInterval(tick, 1000);
+  if (document.readyState === 'complete') served(); else addEventListener('load', () => setTimeout(served, 0));
+})();
+</script>
+</body>
+</html>

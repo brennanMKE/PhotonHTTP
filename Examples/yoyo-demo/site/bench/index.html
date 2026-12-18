@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photon: bench fixtures</title>
+<link rel="icon" href="/assets/favicon.png">
+<link rel="stylesheet" href="/assets/demo.css">
+</head>
+<body>
+<main class="wrap">
+  <h1>Bench fixtures</h1>
+  <p class="lede">Fixed files to aim a load generator at, so this server is a ready target when tuning Photon on
+    Linux. The first three are the files <code>scripts/bench-servers.sh</code> serves in its
+    <code>small</code>, <code>page</code> and <code>large</code> cases.</p>
+  <p class="note" data-host></p>
+  <div class="panel" id="gentle" hidden>
+    <h3>Go easy on this one</h3>
+    <p style="margin: 0">This copy runs on a small public server: one shared core and a monthly transfer quota.
+      The commands below are short runs of the small files for that reason. Please do not point long or large
+      runs at it; a server of your own, or the copy on a private network, is the place for those.</p>
+  </div>
+
+  <div class="panel">
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>File</th><th>What it is</th><th class="num">Size</th><th>Type</th><th>How Photon sends it</th><th>Now</th></tr></thead>
+        <tbody id="files"></tbody>
+      </table>
+    </div>
+    <p class="note" style="margin: 10px 0 0">Size and type are read from this server with <code>HEAD</code> as the page loads.</p>
+  </div>
+
+  <h2>HTTP/1.1</h2>
+  <pre><code data-origin># keep-alive, 64 connections, 10 seconds
+oha --no-tui -z 10s -c 64 ORIGIN/bench/hello.txt
+
+# a new connection for every request
+oha --no-tui -z 10s -c 16 --disable-keepalive ORIGIN/bench/hello.txt
+
+# 100 KiB bodies (sendfile)
+oha --no-tui -z 10s -c 16 ORIGIN/bench/large.bin</code></pre>
+
+  <div id="cleartext">
+  <h2>HTTP/2 without TLS (h2c, prior knowledge)</h2>
+  <pre><code data-origin># 16 connections, 8 streams each
+oha --no-tui -z 10s -c 16 -p 8 --http2 ORIGIN/bench/hello.txt
+
+curl -s --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code} %{size_download} bytes\n' ORIGIN/bench/page.html</code></pre>
+  </div>
+
+  <div id="tls">
+  <h2>HTTP/2 and HTTP/3 over TLS</h2>
+  <pre><code data-origin># HTTP/2: 16 connections, 8 streams each
+oha --no-tui -z 10s -c 16 -p 8 --http2 ORIGIN/bench/hello.txt
+
+# which protocols answer (HTTP/3 needs a curl built with it, such as Homebrew's)
+curl -s --http2 -o /dev/null -w '%{http_version} %{http_code}\n' ORIGIN/bench/page.html
+curl -s --http3-only -o /dev/null -w '%{http_version} %{http_code}\n' ORIGIN/bench/page.html
+curl -sI ORIGIN/ | grep -i -e '^server' -e '^alt-svc'</code></pre>
+  </div>
+
+  <h2>What the server saw</h2>
+  <p>Read the counters before and after a run; the difference is the server's own count and latency histogram
+    for that run. The <a href="/">live page</a> shows the same numbers moving.</p>
+  <pre><code data-origin>curl -s ORIGIN/metrics | grep -v '^#'</code></pre>
+
+  <h2>Before you quote a number</h2>
+  <ul>
+    <li>A run from another machine measures the network path (the internet, a VPN, Wi-Fi) as much as the server. For
+      server numbers, run the client on the host itself, or use <code>scripts/bench-servers.sh</code>,
+      which starts its own servers on loopback and compares them.</li>
+    <li>This listener records metrics for every request (no log lines are written). That is a few relaxed
+      atomic adds on the connection's own counters; a benchmark gate should still use a config without it.</li>
+    <li>Record the load average with every result, and say which protocol, how many connections and which file.</li>
+  </ul>
+</main>
+
+<script src="/assets/demo.js"></script>
+<script>
+(function () {
+  'use strict';
+  const P = Photon, $ = P.$;
+  P.chrome('/bench/');
+  // Only the protocols this origin can speak; shorter, smaller runs against a public server.
+  $(P.host.secure ? '#cleartext' : '#tls').hidden = true;
+  $('#gentle').hidden = !P.host.limited;
+  for (const code of document.querySelectorAll('code[data-origin]')) {
+    let text = code.textContent.replaceAll('ORIGIN', location.origin);
+    if (P.host.limited) {
+      text = text.replaceAll('-z 10s', '-z 3s').replaceAll('-c 64', '-c 16')
+        .replace('64 connections, 10 seconds', '16 connections, 3 seconds')
+        .replace(/\n\n# 100 KiB bodies \(sendfile\)\n.*large\.bin/, '');
+    }
+    code.textContent = text;
+  }
+  const FILES = [
+    ['hello.txt', '"Hello, World!" and a newline: the small case', 'from the in-memory file cache, headers pre-rendered'],
+    ['page.html', 'the 626-byte page of Root/Public: the page case', 'from the in-memory file cache'],
+    ['large.bin', '100 KiB of "a": the large case', 'sendfile(2) from an open descriptor'],
+    ['1k.bin', '1 KiB of random bytes', 'from the in-memory file cache'],
+    ['1m.bin', '1 MiB of random bytes', 'sendfile(2)'],
+    ['10m.bin', '10 MiB of random bytes', 'sendfile(2)'],
+  ];
+  const body = $('#files');
+  FILES.forEach(async ([name, what, how]) => {
+    const row = document.createElement('tr');
+    row.innerHTML = '<td><a href="/bench/' + name + '"><code>/bench/' + name + '</code></a></td><td>' + P.escape(what) +
+      '</td><td class="num">…</td><td>…</td><td>' + P.escape(how) + '</td><td>…</td>';
+    body.append(row);
+    try {
+      const response = await fetch('/bench/' + name, { method: 'HEAD', cache: 'no-store' });
+      row.cells[2].textContent = response.ok ? P.bytes(Number(response.headers.get('content-length'))) : '–';
+      row.cells[3].textContent = response.headers.get('content-type') || '–';
+      row.cells[5].innerHTML = '<span class="' + (response.ok ? 's2' : 's4') + '">' + response.status + '</span>';
+    } catch (error) {
+      row.cells[5].innerHTML = '<span class="s5">no answer</span>';
+    }
+  });
+})();
+</script>
+</body>
+</html>
