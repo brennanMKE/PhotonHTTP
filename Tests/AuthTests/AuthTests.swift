@@ -129,8 +129,26 @@ import Testing
             #expect(try await status(open) == 200, "\(open)")
         }
         for covered in ["/admin", "/admin/", "/admin/x", "/ADMIN/x", "/%61dmin/x", "/%41DMIN", "//admin", "/./admin",
-                        "/x/../admin", "/api//private/k", "/api/private"] {
+                        "/api//private/k", "/api/private"] {
             #expect(try await status(covered) == 401, "\(covered)")
+        }
+    }
+
+    /// #0247: a `..` segment is refused with 403, credentials or not, rather than challenged
+    /// (a browser would show a login dialog for a path the files answer with 403 anyway).
+    @Test(.timeLimit(.minutes(1))) func dotDotSegmentsAreForbidden() async throws {
+        let valid = basicHeader("alice", "wonderland")
+        for path in ["/x/../admin", "/admin/..", "/..", "/%2e%2e/admin", "/a/%2E./b", "/public/../../etc/passwd", "/api/.%2E"] {
+            for header in [nil, valid] {
+                let response = try await auth.run(AuthRequest(path, authorization: header))
+                #expect(response.status == .forbidden, "\(path) \(header == nil ? "" : "with credentials")")
+                #expect(response.headers.firstValueString(for: .wwwAuthenticate) == nil)
+            }
+            #expect(auth.policy(for: AuthRequest(path).request) == 0, "the public lookup still errs on protecting")
+        }
+        // Not `..` segments.
+        for open in ["/a..b", "/...", "/x/.../y", "/..x"] {
+            #expect(try await auth.run(AuthRequest(open)).status == .ok, "\(open)")
         }
     }
 

@@ -163,14 +163,45 @@ final class ScopeTable: Sendable {
         self.prefixes = prefixes
     }
 
-    /// The policy of the first prefix covering `path` (still percent-encoded), or -1.
+    /// Returned by ``policy(for:)`` for a path with a `..` segment (#0247).
+    static let dotDot = -2
+
+    /// The policy of the first prefix covering `path` (still percent-encoded), -1 for none,
+    /// or ``dotDot`` when the path has a `..` segment and there is any prefix.
     func policy(for path: Span<UInt8>) -> Int {
-        bytes.withUnsafeBufferPointer { bytes in
+        if !prefixes.isEmpty && Self.hasDotDotSegment(path) { return Self.dotDot }
+        return bytes.withUnsafeBufferPointer { bytes in
             segments.withUnsafeBufferPointer { segments in
                 for prefix in prefixes where Self.matches(path, prefix, segments, bytes) { return Int(prefix.policy) }
                 return -1
             }
         }
+    }
+
+    /// True when a segment of `path`, percent-decoded, is `..`.
+    static func hasDotDotSegment(_ path: Span<UInt8>) -> Bool {
+        var i = 0
+        let n = path.count
+        while i < n {
+            var j = i
+            var dots = 0
+            var length = 0
+            while j < n && path[j] != UInt8(ascii: "/") {
+                var byte = path[j]
+                if byte == UInt8(ascii: "%"), j &+ 2 < n,
+                   let high = ASCII.hexDigitValue(path[j &+ 1]), let low = ASCII.hexDigitValue(path[j &+ 2]) {
+                    byte = high << 4 | low
+                    j &+= 3
+                } else {
+                    j &+= 1
+                }
+                if byte == UInt8(ascii: ".") { dots &+= 1 }
+                length &+= 1
+            }
+            if length == 2 && dots == 2 { return true }
+            i = j &+ 1
+        }
+        return false
     }
 
     static func matches(_ path: Span<UInt8>, _ prefix: Prefix, _ segments: UnsafeBufferPointer<Segment>,
@@ -279,9 +310,14 @@ public struct Authenticator: HTTPMiddleware {
 
     /// The first policy covering `request`'s path, or `nil`.
     public func policy(for request: HTTPRequest) -> Int? {
+        let index = scope(of: request)
+        return index == ScopeTable.dotDot ? 0 : index >= 0 ? index : nil
+    }
+
+    /// ``ScopeTable/policy(for:)`` for `request`'s path.
+    func scope(of request: HTTPRequest) -> Int {
         let scopes = scopes
-        let index = request.withSpan(of: request.path) { scopes.policy(for: $0) }
-        return index >= 0 ? index : nil
+        return request.withSpan(of: request.path) { scopes.policy(for: $0) }
     }
 
     /// Checks `request`'s credentials against policy `index`.
@@ -411,9 +447,12 @@ public struct Authenticator: HTTPMiddleware {
     /// Admits, refuses, or passes through a request outside every policy.
     public func handle<Next: HTTPHandler>(_ request: HTTPRequest, context: RequestContext,
                                           next: Next) async throws -> HTTPResponse {
-        guard let index = policy(for: request) else {
-            return try await next.handle(request, context: context)
-        }
+        let index = scope(of: request)
+        // #0247: a `..` segment could step into or out of any protected prefix. Refuse it
+        // outright (fail closed) instead of challenging, which made browsers show a login
+        // dialog for a path StaticFiles answers with 403 anyway.
+        if index == ScopeTable.dotDot { return HTTPResponse(status: .forbidden) }
+        guard index >= 0 else { return try await next.handle(request, context: context) }
         switch authenticate(request, context: context, policy: index) {
         case .admitted(let principal):
             var context = context
