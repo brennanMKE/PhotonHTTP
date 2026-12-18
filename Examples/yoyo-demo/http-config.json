@@ -1,0 +1,13 @@
+{
+  "host": "100.120.94.53",
+  "port": 8090,
+  "root": "site",
+  "http2": { "enabled": true, "cleartext": true },
+  "compression": true,
+  "caching": { "maxAge": 60 },
+  "errorPages": { "404": "errors/404.html" },
+  "accessLog": { "path": null, "metrics": "/metrics" },
+  "auth": [
+    { "paths": ["/private"], "realm": "Photon demo", "basic": { "file": "users.htpasswd" } }
+  ]
+}

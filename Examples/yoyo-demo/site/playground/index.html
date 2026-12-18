@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photon on yoyo: playground</title>
+<link rel="icon" href="/assets/favicon.png">
+<link rel="stylesheet" href="/assets/demo.css">
+</head>
+<body>
+<main class="wrap">
+  <h1>Playground</h1>
+  <p class="lede">Each button sends real requests to this server and prints what came back: the status and
+    every response header. Lines starting <code>&gt;</code> are what this page asked for (the browser adds
+    its own headers, such as <code>Accept-Encoding</code>); lines starting <code>&lt;</code> are Photon's answer.</p>
+
+  <div class="panel">
+    <h2>Conditional requests</h2>
+    <p>Every file has a strong <code>ETag</code> made from its size, modification time and inode (no hashing)
+      and a <code>Last-Modified</code> date. A request that carries a matching validator gets
+      <code>304 Not Modified</code> and no body.</p>
+    <div class="buttons">
+      <button data-run="revalidate">GET, then revalidate with the ETag</button>
+      <button data-run="since">If-Modified-Since</button>
+      <button data-run="stale">A stale ETag</button>
+      <button data-run="ifmatch">If-Match that fails</button>
+    </div>
+    <pre class="out" hidden></pre>
+  </div>
+
+  <div class="panel">
+    <h2>Range requests</h2>
+    <p>What video seeking and resumed downloads use. <code>/bench/1m.bin</code> is 1 MiB; files over 64 KiB
+      are sent from an open descriptor with <code>sendfile(2)</code> and never read into the server's memory.</p>
+    <div class="buttons">
+      <button data-run="rangeFirst">First 100 bytes</button>
+      <button data-run="rangeLast">Last 16 bytes</button>
+      <button data-run="rangePast">Past the end</button>
+      <button data-run="ifRange">If-Range with a stale ETag</button>
+    </div>
+    <pre class="out" hidden></pre>
+  </div>
+
+  <div class="panel">
+    <h2>Compression</h2>
+    <p>Photon picks the coding from <code>Accept-Encoding</code> and compresses by content type. Small files
+      are compressed once when they enter the file cache; a <code>.gz</code> or <code>.br</code> file next to
+      the original is served as it is; anything else of a listed type is compressed as it is sent.</p>
+    <div class="buttons">
+      <button data-run="compression" class="primary">Fetch the five files</button>
+      <button data-run="compressionOne">Show one response</button>
+    </div>
+    <div class="table-scroll" id="compression" hidden>
+      <table>
+        <thead><tr><th>File</th><th>How</th><th>Coding</th><th class="num">Size</th><th class="num">On the wire</th><th class="num">Saved</th><th class="num">Time</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <pre class="out" hidden></pre>
+    <p class="note">Browsers offer Brotli only over HTTPS, so on this cleartext listener a browser gets gzip.
+      curl can ask for either:</p>
+    <pre><code data-origin>curl -s -o /dev/null -H 'Accept-Encoding: br' -w '%header{content-encoding} %{size_download} bytes\n' ORIGIN/demo/sidecar.json
+curl -s -o /dev/null -H 'Accept-Encoding: gzip' -w '%header{content-encoding} %{size_download} bytes\n' ORIGIN/demo/sidecar.json
+curl -s -o /dev/null -w 'identity %{size_download} bytes\n' ORIGIN/demo/sidecar.json</code></pre>
+  </div>
+
+  <div class="panel">
+    <h2>Errors and refusals</h2>
+    <p>The <code>404</code> page is a file from the site (<code>errorPages</code> in the config); the other
+      statuses get a small generated page. Dotfiles and the config file are never served.</p>
+    <div class="buttons">
+      <button data-run="notFound">A missing page</button>
+      <button data-run="dotfile">/.env</button>
+      <button data-run="config">/http-config.json</button>
+      <button data-run="post">POST to a file</button>
+      <button data-run="badEscape">A NUL in the path</button>
+      <button data-run="redirect">A folder without its slash</button>
+      <button data-run="head">HEAD</button>
+    </div>
+    <pre class="out" hidden></pre>
+    <p class="note">A browser normalises <code>..</code> before sending, so try path traversal with curl. It
+      answers <code>401</code> here: with an <code>auth</code> area configured, any path holding <code>..</code>
+      counts as protected. Without one, the file server answers <code>403</code>.</p>
+    <pre><code data-origin>curl -si --path-as-is ORIGIN/bench/../../http-config.json | head -1</code></pre>
+  </div>
+
+  <div class="panel">
+    <h2>Basic authentication</h2>
+    <p><code>/private/</code> is protected by an <code>auth</code> area in the config. The demo account is
+      <code>demo</code> / <code>photon</code> (stored as a PBKDF2-SHA256 hash with 600,000 iterations). The
+      first correct login pays for that hash; the server then remembers the verified header for five minutes,
+      so press it twice and compare the times. Ten failures within a minute from one address answer
+      <code>429</code> before any hashing.</p>
+    <div class="buttons">
+      <button data-run="authNone">No credentials</button>
+      <button data-run="authGood">demo / photon</button>
+      <button data-run="authBad">A wrong password</button>
+    </div>
+    <pre class="out" hidden></pre>
+  </div>
+
+  <div class="panel">
+    <h2>A 10 MiB download</h2>
+    <p>How fast the path between you and this server moves bytes. The file is random data, so nothing on
+      the way can compress it.</p>
+    <div class="buttons"><button data-run="download">Download /bench/10m.bin</button></div>
+    <pre class="out" hidden></pre>
+  </div>
+</main>
+
+<script src="/assets/demo.js"></script>
+<script>
+(function () {
+  'use strict';
+  const P = Photon, $ = P.$;
+  P.chrome('/playground/');
+  for (const code of document.querySelectorAll('code[data-origin]')) {
+    code.textContent = code.textContent.replaceAll('ORIGIN', location.origin);
+  }
+
+  const X = P.exchange;
+  const join = (exchanges) => exchanges.map((exchange) => exchange.html).join('\n');
+  const note = (text) => '<span class="dim"># ' + P.escape(text) + '</span>\n';
+  const basic = (user, password) => 'Basic ' + btoa(user + ':' + password);
+  let wrong = 0;
+
+  const COMPRESSION = [
+    ['/demo/small.json', 'compressed once, in the file cache'],
+    ['/demo/sidecar.json', 'sidecar file made at deploy time'],
+    ['/demo/big.json', 'compressed while it is sent'],
+    ['/assets/logo.png', 'PNG: already compressed, sent as it is'],
+    ['/bench/large.bin', 'octet-stream: not a listed type'],
+  ];
+
+  const demos = {
+    async revalidate() {
+      const first = await X('/bench/page.html', { body: 'none' });
+      const second = await X('/bench/page.html', { headers: { 'If-None-Match': first.response.headers.get('etag') } });
+      return join([first, second]);
+    },
+    async since() {
+      const first = await X('/bench/page.html', { method: 'HEAD' });
+      const second = await X('/bench/page.html', { headers: { 'If-Modified-Since': first.response.headers.get('last-modified') } });
+      return join([first, second]);
+    },
+    async stale() {
+      return join([await X('/bench/page.html', { headers: { 'If-None-Match': '"not-the-etag"' }, body: 'none' })]);
+    },
+    async ifmatch() {
+      return join([await X('/bench/page.html', { headers: { 'If-Match': '"not-the-etag"' } })]);
+    },
+
+    async rangeFirst() { return join([await X('/bench/1m.bin', { headers: { Range: 'bytes=0-99' } })]); },
+    async rangeLast() { return join([await X('/bench/1m.bin', { headers: { Range: 'bytes=-16' } })]); },
+    async rangePast() { return join([await X('/bench/1m.bin', { headers: { Range: 'bytes=2000000-' } })]); },
+    async ifRange() {
+      return note('The validator no longer matches, so the whole file comes back.') +
+        join([await X('/bench/1m.bin', { headers: { Range: 'bytes=0-99', 'If-Range': '"not-the-etag"' } })]);
+    },
+
+    async compression() {
+      const body = $('#compression tbody');
+      body.innerHTML = '';
+      $('#compression').hidden = false;
+      for (const [url, how] of COMPRESSION) {
+        const result = await X(url, { body: 'discard' });
+        const wire = result.entry && result.entry.encodedBodySize ? result.entry.encodedBodySize : null;
+        const coding = result.response.headers.get('content-encoding') || 'none';
+        const saved = wire && wire < result.bytes ? (100 * (1 - wire / result.bytes)).toFixed(0) + '%' : '–';
+        const row = document.createElement('tr');
+        row.innerHTML = '<td><code>' + P.escape(url) + '</code></td><td>' + P.escape(how) + '</td><td>' + P.escape(coding) + '</td>' +
+          '<td class="num">' + P.bytes(result.bytes) + '</td><td class="num">' + (wire ? P.bytes(wire) : '–') + '</td>' +
+          '<td class="num">' + saved + '</td><td class="num">' + P.duration(result.seconds) + '</td>';
+        body.append(row);
+      }
+      return null;
+    },
+    async compressionOne() { return join([await X('/demo/small.json', { body: 'none' })]); },
+
+    async notFound() { return join([await X('/no/such/page.html')]); },
+    async dotfile() { return join([await X('/.env')]); },
+    async config() { return join([await X('/http-config.json')]); },
+    async post() { return join([await X('/bench/hello.txt', { method: 'POST' })]); },
+    async badEscape() { return join([await X('/demo/%00')]); },
+    async redirect() { return join([await X('/bench', { body: 'none' })]); },
+    async head() { return join([await X('/bench/large.bin', { method: 'HEAD' })]); },
+
+    async authNone() { return join([await X('/private/')]); },
+    async authGood() {
+      const result = await X('/private/', { headers: { Authorization: basic('demo', 'photon') } });
+      return result.html.replace(basic('demo', 'photon'), 'Basic ' + '•'.repeat(12) + '  (demo:photon)');
+    },
+    async authBad() {
+      wrong++;
+      const result = await X('/private/', { headers: { Authorization: basic('demo', 'guess-' + wrong) } });
+      return note('wrong password number ' + wrong + ' from this page') + result.html;
+    },
+
+    async download() {
+      const t0 = performance.now();
+      const response = await fetch('/bench/10m.bin', { cache: 'no-store' });
+      const t1 = performance.now();
+      const size = (await response.arrayBuffer()).byteLength;
+      const seconds = (performance.now() - t0) / 1000;
+      return note('GET /bench/10m.bin: ' + response.status) +
+        P.escape(P.bytes(size) + ' in ' + P.duration(seconds) + ' (first byte after ' + P.duration((t1 - t0) / 1000) + ')') + '\n' +
+        '<span class="ok">' + P.escape((size / seconds / 1048576).toFixed(1) + ' MiB/s · ' + (8 * size / seconds / 1e6).toFixed(0) + ' Mbit/s') + '</span>\n';
+    },
+  };
+
+  document.addEventListener('click', async (event) => {
+    const button = event.target.closest('button[data-run]');
+    if (!button) return;
+    const output = button.closest('.panel').querySelector('pre.out');
+    button.disabled = true;
+    try {
+      const html = await demos[button.dataset.run]();
+      if (html != null) { output.innerHTML = html; output.hidden = false; }
+    } catch (error) {
+      output.innerHTML = '<span class="err">' + P.escape('The request failed: ' + (error.message || error)) + '</span>';
+      output.hidden = false;
+    }
+    button.disabled = false;
+  });
+})();
+</script>
+</body>
+</html>
