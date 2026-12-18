@@ -82,6 +82,9 @@ find "$STAGE/site" -type f -exec chmod 644 {} +
 chmod 644 "$STAGE/http-config.json"
 chmod 600 "$STAGE/users.htpasswd"
 find "$STAGE" -name .DS_Store -delete
+# Public hosts get no 10 MiB file: browsers are capped, but curl is not, and the droplet has
+# a monthly transfer quota.
+[ "$TARGET" = lumen ] && rm -f "$STAGE/site/bench/10m.bin"
 
 # .well-known/ on the server is never touched: ACME HTTP-01 challenges live there.
 SYNC=(rsync -a --delete --exclude .well-known)
@@ -128,16 +131,21 @@ check() {   # check PATH EXPECTED-STATUS [curl options]
   if [ "$got" = "$want" ]; then echo "  $want $path"; else echo "  $path: got $got, expected $want" >&2; failed=1; fi
 }
 for path in / /load/ /playground/ /bench/ /assets/demo.css /assets/demo.js /assets/favicon.png /assets/logo.png \
-            /bench/hello.txt /bench/page.html /bench/large.bin /bench/1k.bin /bench/1m.bin /bench/10m.bin \
+            /bench/hello.txt /bench/page.html /bench/large.bin /bench/1k.bin /bench/1m.bin \
             /demo/small.json /demo/big.json /demo/sidecar.json /metrics; do
   check "$path" 200
 done
+if [ "$TARGET" = lumen ]; then check /bench/10m.bin 404; else check /bench/10m.bin 200; fi
 # The pages need these from the server's config, whoever owns it: metrics at /metrics (above),
 # Basic auth on /private with the demo account, and this site's own 404 page.
 check /private/ 401
 check /private/ 200 -u demo:photon
 check /no/such/page 404
-curl -s -m 20 "$URL/no/such/page" | grep -q 'nothing at this path' || { echo "  the 404 page is not the site's errors/404.html" >&2; failed=1; }
+# lumen's config has no errorPages (its other site has no errors/404.html), so it sends
+# Photon's generated page there.
+if [ "$TARGET" = yoyo ]; then
+  curl -s -m 20 "$URL/no/such/page" | grep -q 'nothing at this path' || { echo "  the 404 page is not the site's errors/404.html" >&2; failed=1; }
+fi
 check /http-config.json 403
 [ "$(curl -s -m 20 -o /dev/null -w '%header{server}' "$URL/")" = "Photon" ] || { echo "  no 'server: Photon' header" >&2; failed=1; }
 
