@@ -148,8 +148,10 @@ import Testing
         defer { Task { await listener.close() } }
 
         let raw = RawClient(port: listener.port)
-        try await raw.start()
+        // Timed from before the connect (#0249): the server's timer starts when it accepts,
+        // which under load can be well before `start()` returns here.
         let start = ContinuousClock.now
+        try await raw.start()
         let (_, isComplete, error) = await raw.receive()
         let elapsed = ContinuousClock.now - start
         #expect(isComplete || error != nil)
