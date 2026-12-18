@@ -33,6 +33,14 @@
 
 - [Choosing components](https://photon-http.sstools.co/docs/choosing-components.md): Every target and library product, what it depends on and when to include it; building your own server as a Swift package.
 
+## Design
+
+- [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md): The problem every server has on a multi-core machine, many threads to schedule and locks between them, and Photon's answer: one event loop per core, each connection on the core that owns its socket, and nothing shared between them.
+- [Design goals](https://photon-http.sstools.co/docs/design-goals.md): What PhotonHTTP is built to do and the rules that follow: a small core with opt-in components, cost per request as the only measure, nothing shared between connections, and every change measured.
+- [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md): The top rule: no request, stream or connection waits on state another connection can hold. Why sharing collapses many cores to one, how state is sharded per connection and per event loop, and what removing the locks measured.
+- [The request path](https://photon-http.sstools.co/docs/request-path.md): What one HTTP/1.1 request costs and why: one task per connection, two suspensions, a synchronous parser and serializer on raw bytes, no allocations and no strings, with a validating reference parser behind it.
+- [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md): Why Network.framework's QUIC tops out near 8,000 HTTP/3 requests a second on a server, and how Photon's ngtcp2 engines, one per core with a connected UDP socket per client and nothing shared, reached 147.5k against nginx's 37.4k on the same Mac.
+
 ## Performance
 
 - [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md): Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.

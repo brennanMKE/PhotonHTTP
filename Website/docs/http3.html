@@ -59,6 +59,11 @@
 <li><a href="http3.html" aria-current="page">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="one-thread-per-core.html">One thread per core</a></li>
+<li><a href="design-goals.html">Design goals</a></li>
+<li><a href="no-shared-locks.html">No shared locks</a></li>
+<li><a href="request-path.html">The request path</a></li>
+<li><a href="quic-engines.html">One QUIC engine per core</a></li>
 <li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
@@ -144,7 +149,8 @@ From then on the kernel delivers that client's datagrams straight to its engine,
 core, with no lock shared between engines. <code>packEngines</code>, <code>burstEngines</code> and
 <code>packShortConnections</code> decide which engine takes a new client; <code>reusePathSockets</code> keeps ended
 client sockets for the next client. Each key is in the table below; the measurements are in
-<a href="benchmarks.html#http3-on-the-mac">Benchmarks</a>.</p>
+<a href="benchmarks.html#http3-on-the-mac">Benchmarks</a>. Why the engines are built this way, step by step:
+<a href="quic-engines.html">One QUIC engine per core</a>.</p>
 <p>Binding rules are the same as for TCP: <code>QUICListener</code> defaults to <code>127.0.0.1</code>, and loopback
 never triggers the macOS firewall prompt. Binding <code>0.0.0.0</code> or <code>::</code> with an unsigned, freshly
 built binary can (<a href="running-on-a-mac.html#binding-to-all-interfaces-and-the-firewall-prompt">the firewall prompt</a>).

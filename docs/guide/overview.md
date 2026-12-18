@@ -89,6 +89,8 @@ TLS identities are PKCS#12 files loaded **in memory only** (`SecPKCS12Import` wi
   the server's own code (`sws-bench` counts them).
 - Shared HTTP/2 connection state is a `Mutex` with non-suspending critical sections.
 
+The reasons are in [One thread per core](one-thread-per-core.md) and [No shared locks](no-shared-locks.md).
+
 ## Requests, handlers and the chain
 
 ```swift

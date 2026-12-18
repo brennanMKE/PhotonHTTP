@@ -7,6 +7,11 @@ for static and dynamic websites, and how each protocol (HTTP/1.1, HTTP/3, WebSoc
 |---|---|
 | [Overview and architecture](overview.md) | Core vs optional components, HTTP/1.1, HTTP/2 and HTTP/3, the transports, the handler chain and its order |
 | [Choosing components](choosing-components.md) | Every target and product, what it depends on and when to include it; building your own server as a Swift package |
+| [One thread per core](one-thread-per-core.md) | Why many threads on many cores cost switching and locking, what Swift Concurrency changes, and Photon's one event loop per core |
+| [Design goals](design-goals.md) | The goals in priority order, cost per request as the only measure, the decisions that follow and the tools that enforce them |
+| [No shared locks](no-shared-locks.md) | The top rule: sharding per connection and per event loop, what is allowed, what removing the locks measured, the contention gate |
+| [The request path](request-path.md) | What one HTTP/1.1 request costs: one task, two suspensions, bytes not strings, no allocations, a validating reference parser |
+| [One QUIC engine per core](quic-engines.md) | Why Network.framework's QUIC stops near 8,000 HTTP/3 requests a second, and how Photon's ngtcp2 engines reached 147.5k |
 | [Running on a Mac](running-on-a-mac.md) | Release builds, the complete `http-config.json` reference, TLS certificates, public binding, the firewall prompt, ports 80/443, LaunchAgents, logs, shutdown |
 | [Running on Linux](linux.md) | What works on Linux (HTTP/1.1, HTTP/2 and HTTP/3), static and Ubuntu cross-builds from the Mac, deploying to a Raspberry Pi, native tests, a systemd unit, the epoll loop |
 | [HTTP/1.1](http1.md) | The request lifecycle on a connection, keep-alive and pipelining, bodies and chunked coding, every limit and timeout, error codes and smuggling defences |

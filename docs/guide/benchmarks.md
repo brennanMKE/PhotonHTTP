@@ -54,7 +54,7 @@ The M20 rule: no request, stream or connection waits on state another connection
 rounds, median; `µs/req` is the server's CPU time (user + system) per request. oha, not the
 server, limits req/s here, so CPU per request is the better measure. Load average 4–18.
 Source: [M20-no-locks.md](../benchmarks/M20-no-locks.md), Mac section (exp at 9ff1d03),
-2026-12-15.
+2026-12-15. What the rule means and what it changed: [No shared locks](no-shared-locks.md).
 
 | Case | Photon req/s | Photon µs/req | nginx req/s | nginx µs/req |
 |---|---:|---:|---:|---:|
@@ -100,7 +100,8 @@ and the [architecture write-up](https://gist.github.com/brennanMKE/095e54b39c025
 On macOS Photon has two QUIC implementations ([HTTP/3](http3.md)). Network.framework's QUIC is
 the default build's and runs on about one core. Photon's ngtcp2 engines are opt-in with the
 `NGTCP2` package trait (`swift build --traits default,NGTCP2`, OpenSSL 3.5 from Homebrew's
-`openssl@3`) and run one engine per core, each with a connected UDP socket per client.
+`openssl@3`) and run one engine per core, each with a connected UDP socket per client. How
+the engines work and how they got here: [One QUIC engine per core](quic-engines.md).
 
 `CONTENTION=1 PROTO=h3 H3CLIENT=sws-bench scripts/bench-servers.sh 7 1`, with
 `sws-bench h3load` (an ngtcp2 client) for every server, loopback, Mac mini M4 Pro (12 cores,

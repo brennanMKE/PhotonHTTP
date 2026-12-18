@@ -52,11 +52,16 @@ PAGES = [
     ("http3", "HTTP/3", "QUIC from Network.framework or Photon's ngtcp2 engines (one per core; always on Linux), the http3 settings, Alt-Svc discovery, streams and QPACK, limits, known limitations, testing with curl.", "Protocols", "guide"),
     ("websockets", "WebSockets", "In-process endpoints, the message API, the handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits, close codes and proxying.", "Protocols", "guide"),
     ("choosing-components", "Choosing components", "Every target and library product, what it depends on and when to include it; building your own server as a Swift package.", "Build your own server", "guide"),
+    ("one-thread-per-core", "One thread per core", "The problem every server has on a multi-core machine, many threads to schedule and locks between them, and Photon's answer: one event loop per core, each connection on the core that owns its socket, and nothing shared between them.", "Design", "guide"),
+    ("design-goals", "Design goals", "What PhotonHTTP is built to do and the rules that follow: a small core with opt-in components, cost per request as the only measure, nothing shared between connections, and every change measured.", "Design", "guide"),
+    ("no-shared-locks", "No shared locks", "The top rule: no request, stream or connection waits on state another connection can hold. Why sharing collapses many cores to one, how state is sharded per connection and per event loop, and what removing the locks measured.", "Design", "guide"),
+    ("request-path", "The request path", "What one HTTP/1.1 request costs and why: one task per connection, two suspensions, a synchronous parser and serializer on raw bytes, no allocations and no strings, with a validating reference parser behind it.", "Design", "guide"),
+    ("quic-engines", "One QUIC engine per core", "Why Network.framework's QUIC tops out near 8,000 HTTP/3 requests a second on a server, and how Photon's ngtcp2 engines, one per core with a connected UDP socket per client and nothing shared, reached 147.5k against nginx's 37.4k on the same Mac.", "Design", "guide"),
     ("benchmarks", "Benchmarks", "Photon against nginx, Apache 2.4 and Vapor 4 and 5: HTTP/1.1, HTTP/2, HTTP/3 on the Mac and Linux, with sources, dates and how to reproduce.", "Performance", "guide"),
     ("performance", "Performance notes", "Per-request costs, component costs and earlier records against nginx, lighttpd, h2o, Apache and Caddy, and what they mean for configuration.", "Performance", "guide"),
 ]
 PAGE_NAMES = {p[0] for p in PAGES}
-GROUPS = ["Start here", "Run a site", "Protocols", "Build your own server", "Performance"]
+GROUPS = ["Start here", "Run a site", "Protocols", "Build your own server", "Design", "Performance"]
 
 GETTING_STARTED = r"""# Getting started
 

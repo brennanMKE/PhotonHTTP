@@ -242,6 +242,8 @@ TLS identities are PKCS#12 files loaded **in memory only** (`SecPKCS12Import` wi
   the server's own code (`sws-bench` counts them).
 - Shared HTTP/2 connection state is a `Mutex` with non-suspending critical sections.
 
+The reasons are in [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md) and [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md).
+
 ## Requests, handlers and the chain
 
 ```swift
@@ -3270,7 +3272,8 @@ From then on the kernel delivers that client's datagrams straight to its engine,
 core, with no lock shared between engines. `packEngines`, `burstEngines` and
 `packShortConnections` decide which engine takes a new client; `reusePathSockets` keeps ended
 client sockets for the next client. Each key is in the table below; the measurements are in
-[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac).
+[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac). Why the engines are built this way, step by step:
+[One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
 
 Binding rules are the same as for TCP: `QUICListener` defaults to `127.0.0.1`, and loopback
 never triggers the macOS firewall prompt. Binding `0.0.0.0` or `::` with an unsigned, freshly
@@ -4858,6 +4861,776 @@ await client.close()
 
 ---
 
+<!-- Source: https://photon-http.sstools.co/docs/one-thread-per-core.md (HTML: https://photon-http.sstools.co/docs/one-thread-per-core.html) -->
+
+# One thread per core
+
+Every server on a multi-core machine has the same problem: many threads to schedule across a
+few cores, and locks wherever those threads share state. This page explains, in plain terms,
+why that costs so much, what Swift Concurrency changes, and how PhotonHTTP leans into one
+thread per core: one event loop per core, each connection on the core that owns its socket,
+and nothing shared between connections. The other pages in this section are the detail behind
+it.
+
+## Many cores, many threads
+
+A modern computer has many cores, and the operating system schedules every runnable thread
+across them. A server built as one thread per connection, or as a large pool of threads, has
+far more threads than cores. The kernel keeps switching between them: it stops one thread,
+saves its state, and starts another.
+
+Each switch costs time the core does not spend answering requests. It also tends to land the
+work on a core whose caches do not hold its data: the connection's buffers and state were warm
+on the core it last ran on, and now they have to be fetched again
+([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §6, "Stay on one thread per connection"). The more
+connections, the more threads, and the more switching.
+
+## And locks between them
+
+When those threads touch the same state (a cache, a counter, a list of connections), they need
+a lock, an atomic or a queue to take turns. Under load they wait on each other. Work that many
+cores started in parallel becomes serial at that point, and the coordination often costs more
+than the work it guards ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md), "Why").
+
+The symptom is easy to recognize: one thread at 100% CPU while the other cores idle, and
+throughput that does not rise when more clients connect ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md)
+§1).
+
+![Many threads time-sliced across four cores switch constantly and wait on shared locks; with one thread per core each core runs its own event loop and its own connections without switching or locking](https://photon-http.sstools.co/images/arch-threads-per-core.png)
+
+## What Swift Concurrency changes
+
+Swift Concurrency makes tasks, not threads, the unit of work. A cooperative pool of threads,
+about as wide as the machine has cores, runs those tasks. When a task reaches an `await`, for
+example to wait for the next bytes from a socket, it gives its thread to another task instead
+of blocking it. So the number of threads stays near the number of cores however many
+connections are open: each connection is a small task, not a thread of its own.
+
+That removes the excess: the switching between far more threads than cores. It does not remove
+scheduling altogether, and it comes with one condition. The model only works if those few
+threads never block. A thread stuck in a slow system call is a core that runs nothing else
+([BLOCKING-WORK.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/BLOCKING-WORK.md), "Rules"). The last section of this page covers how
+Photon keeps that condition.
+
+## Photon leans into it
+
+Photon takes the same idea one step further and pins each connection to its core:
+
+- **One event loop per core.** Each loop is a thread that waits on kqueue (macOS) or epoll
+  (Linux) for the sockets it owns.
+- **Each loop is the executor for its connections.** Photon's connection tasks do not run on
+  the default cooperative pool. Each event loop thread is a Swift `TaskExecutor`, and a
+  connection's tasks run on the loop that owns its socket, from the first byte to the response,
+  with no hand-off to another thread per request ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md), rule 2).
+- **Nothing to lock.** State belongs to one connection or to one loop. Configuration is
+  immutable, and counters are kept per loop and merged when someone reads them
+  ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md), rule 1).
+- **New connections are accepted on every loop**, so there is no hand-off per new connection
+  either (#0206).
+- **HTTP/3 gets the same treatment.** With Photon's ngtcp2 engines, each core runs one QUIC
+  engine that owns its own connections, sockets and TLS context
+  ([One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md)).
+
+The process does have a few other threads: a small pool for calls that can block (below), and
+Network.framework's own queues when it supplies TLS or QUIC. The request path itself is one
+thread per connection, one connection per core's loop.
+
+## What it has measured
+
+Three results, each from a recorded run:
+
+- **A thread hop per request, removed.** On a Raspberry Pi 5 in early December, Photon used
+  2.4× nginx's CPU per request and switched threads about once per request (nginx: once every
+  five): a task resumed by the epoll loop most likely hopped to another core
+  ([architecture write-up](https://gist.github.com/brennanMKE/095e54b39c0250a46e0923aa322b72f0),
+  2026-12-03). Each epoll thread then became the task executor for its connections, and the
+  static-file cache got a lock-free front table per thread. Small-file keep-alive on the Pi
+  rose from 42,503 to 65,992 requests a second (+55%), and the p99 fell from 4.7 ms to 1.2 ms
+  ([Network.framework write-up](https://gist.github.com/brennanMKE/fe5a692546bc7af8f2f7b11d85857510),
+  HTTP/1.1 update, 2026-12-15).
+- **Shared locks, removed.** On the Mac, removing every lock shared between connections cut
+  CPU per request by 38–50% on HTTP/1.1 and 44% on cleartext HTTP/2
+  ([Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#mac-cpu-per-request-after-removing-shared-locks), 2026-12-15).
+  The detail is in [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md).
+- **One QUIC engine per core.** HTTP/3 on the Mac went from about 8,000 requests a second on
+  Network.framework's single thread to 147.5k on Photon's engines, against nginx's 37.4k
+  ([Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac), 64 open connections, 2026-12-16). The detail
+  is in [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
+
+## The condition: never block a loop
+
+One thread per core only works if those threads never wait. A blocking call on an event loop
+stalls every connection on that core. On a QUIC engine thread it stalls that engine's packets,
+acknowledgements and timers too ([BLOCKING-WORK.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/BLOCKING-WORK.md), rule 1).
+
+So calls that can block, such as file system calls on a cache miss or a synchronous C library,
+run on a small separate pool of threads that are allowed to block, and the task then resumes
+on its own loop. Photon uses that hand-off only where a call can actually block, never per
+request, because each one costs a thread switch and the pool's queue is shared by every
+connection ([BLOCKING-WORK.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/BLOCKING-WORK.md), rules 5 and 6). Cache hits answer inline
+on the loop. Handlers can use the same pool; see
+[blocking calls in handlers](https://photon-http.sstools.co/docs/dynamic-sites.md#blocking-calls-in-handlers).
+
+## Why owning the code matters
+
+The default macOS build has no package dependencies
+([Overview and architecture](https://photon-http.sstools.co/docs/overview.md)). The request path is code whose threads, hops and
+locks Photon decides, so each one can be measured and removed.
+
+The counter-example shows why that matters. Network.framework runs every QUIC connection of a
+process on one serial queue, and Photon could not change that from outside. HTTP/3 scaled only
+once Photon ran its own engines ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md), "Rules";
+[PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §7).
+
+There are honest limits. TLS and Network.framework's QUIC still deliver I/O on the system's
+queues, so those transports keep that hop ([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §8, M20). Photon's
+ngtcp2 engines vendor ngtcp2 and link OpenSSL 3.5, which is why they are opt-in on macOS
+([HTTP/3](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos)).
+
+## Read next
+
+- [Design goals](https://photon-http.sstools.co/docs/design-goals.md): what Photon is built to do, and the rules that follow.
+- [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md): the top rule, how state is sharded, and what removing
+  the locks measured.
+- [The request path](https://photon-http.sstools.co/docs/request-path.md): what one HTTP/1.1 request costs, step by step.
+- [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md): the HTTP/3 case study, from 8,000 requests a
+  second to 147.5k.
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) for every comparison table, and
+  [Overview and architecture](https://photon-http.sstools.co/docs/overview.md) for the components.
+
+
+---
+
+<!-- Source: https://photon-http.sstools.co/docs/design-goals.md (HTML: https://photon-http.sstools.co/docs/design-goals.html) -->
+
+# Design goals
+
+PhotonHTTP is an HTTP/1.1, HTTP/2 and HTTP/3 server written in Swift 6 with Swift Concurrency.
+Its speed comes from structure, not from tuning: what each request touches, how often it
+suspends, and whether it ever waits on another connection. A server does the same thing
+millions of times, so whatever it costs once per request is the cost that matters
+([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md)). This page states the goals in order of priority, the
+arithmetic behind them, and where each one is explained.
+
+## The goals, in order
+
+0. **No request waits on state another connection can hold.** This outranks every feature and
+   milestone: no lock, atomic, actor, serial queue or thread shared between connections on the
+   request path ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md)). See [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md).
+1. **A minimal core with optional components.** The core is a lean HTTP server. Static files,
+   compression, WebSockets, HTTP/2, HTTP/3, TLS, virtual hosts, authentication and the access
+   log are each an opt-in component in its own target. A component that is not registered
+   costs nothing on the hot path.
+2. **Swift Concurrency with explicit state machines.** Reads are demand-driven with
+   backpressure, and no buffer is unbounded. Every protocol layer's state is a value type with
+   one `mutating func handle(_ event:) -> Action`, testable without I/O.
+3. **The request is the hot loop.** The request path allocates nothing in Photon's code, makes
+   no actor hops, does no `String` or Foundation work, and parses bytes directly. See
+   [The request path](https://photon-http.sstools.co/docs/request-path.md).
+4. **HTTP/3 without writing QUIC.** Photon writes HTTP/3 framing and QPACK; the system's
+   Network.framework or the ngtcp2 library supplies QUIC, TLS 1.3, loss recovery and
+   congestion control. See [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
+5. **Measure everything.** `sws-bench` reports nanoseconds and allocations per operation, and
+   a regression over 10% blocks a milestone.
+
+Goals 1 to 5 are from [ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §1; goal 0 is placed above them by
+[PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md).
+
+## One idea behind everything: cost per request
+
+Whatever a server spends once per request (or per frame, per packet, per stream) is
+multiplied by the request rate. Dividing one second by the CPU time of a request gives the
+most requests one core can serve:
+
+| Cost per request on one core | Most requests per second that core can do |
+|---|---:|
+| 100 µs | 10,000 |
+| 10 µs | 100,000 |
+| 1 µs | 1,000,000 |
+| 100 ns | 10,000,000 |
+
+Every improvement falls into one of two buckets: **make each request cheaper**, or **run more
+requests at once on more cores**. A design that does neither isn't an optimization
+([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md), "The one idea behind everything").
+
+![At 100 µs per request a core serves 10,000 requests a second, at 1 µs a million; Photon's measured CPU per request is 20.4 µs over HTTP/3 and 11.1 µs over HTTP/1.1](https://photon-http.sstools.co/images/arch-cost-per-request.png)
+
+The measured side of that image is from [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md): 20.4 µs of server CPU per
+HTTP/3 request on Photon's ngtcp2 engines against nginx's 26.5 µs, and 11.1 µs per keep-alive
+HTTP/1.1 request against nginx's 44.4 µs, on a Mac mini M4 Pro.
+
+## Decisions that follow
+
+| Decision | Choice | Why |
+|---|---|---|
+| Cleartext TCP | BSD sockets with kqueue (macOS) or epoll (Linux) | Network.framework's accept cost about 665 µs and 409 allocations per connection, serialized on one queue; the BSD listener gets about 22k new connections a second, on par with nginx (#0113) |
+| Actors | None on the request path | An actor call can suspend and resume on another thread. HTTP/2's per-connection state is a `Mutex` with non-suspending critical sections |
+| `DispatchQueue` | Only where Network.framework requires one, and for signal sources in the executable | A serial queue is a point every item passes through ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §1); Swift Concurrency and the event loops do the rest |
+| Linux | epoll, OpenSSL for TLS, ngtcp2 for QUIC | The same protocol code; only the system layer differs |
+| Dependencies | None in the default macOS build | Everything on the request path is code Photon controls ([Overview and architecture](https://photon-http.sstools.co/docs/overview.md)) |
+
+Source: [ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §2. Photon's ngtcp2 engines vendor ngtcp2 and need
+OpenSSL 3.5, so on macOS they are opt-in with the `NGTCP2` package trait
+([HTTP/3](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos)).
+
+## How the server is layered
+
+A request comes in through a transport (BSD sockets on an event loop, or Network.framework for
+TLS and QUIC), reaches a connection task in the server's structured task tree, is decoded by
+that connection's protocol state machine, and is answered by the handler chain. The protocol is
+chosen once per connection, by ALPN or by the cleartext preface. The handler chain is one
+nested generic type built at compile time, so a component you don't use is not in it at all.
+The component list is in [Overview and architecture](https://photon-http.sstools.co/docs/overview.md).
+
+![Four layers: transports, the server's task tree, protocol state machines and the handler chain; protocol selection happens once per connection](https://photon-http.sstools.co/images/arch-layers.png)
+
+## Optimize in order
+
+[PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §10 fixes the order:
+
+1. **Structure.** Remove shared state, per-item async work and per-item objects; spread work
+   across cores. This is where the big multiples come from.
+2. **Allocations and conversions.** Bytes instead of strings, integers instead of floating
+   point, indices instead of copies.
+3. **Micro-tuning.** SWAR or SIMD scanning, custom hashing, specialized tables. Only after 1
+   and 2, and only with measurements.
+
+![Optimize in order: structure first, then allocations and conversions, then micro-tuning, measuring each step](https://photon-http.sstools.co/images/arch-optimize-order.png)
+
+The biggest single step Photon has measured was structural: one QUIC engine per core took
+HTTP/3 on the Mac from 9k to 130k requests a second (#0214,
+[One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md)). Micro-tuning has been tried and dropped when it
+did not move requests a second ([Performance notes](https://photon-http.sstools.co/docs/performance.md#tried-and-dropped-simd-and-accelerate)).
+
+## Measured, and enforced by tools
+
+- **`sws-bench`** measures nanoseconds and allocations per operation. A regression over 10%
+  blocks a milestone ([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §1).
+- **`scripts/bench-servers.sh`** measures end-to-end throughput, latency and server CPU per
+  request against nginx and other servers, with a contention mode that runs every case at 16
+  and 64 connections ([No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md#keeping-it-that-way)).
+- **`scripts/check-shared-locks.sh`**, run by `swift test`, fails on a lock or atomic
+  declaration that its allowlist does not name with an owner
+  ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md), "Let the tools enforce it").
+- **The load average is recorded with every result**, because the benchmark Mac is also a
+  workstation. The records are in [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) and
+  [Performance notes](https://photon-http.sstools.co/docs/performance.md).
+
+## Read next
+
+- [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md): the problem every multi-core server has, and
+  Photon's answer.
+- [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md): the top rule in detail.
+- [The request path](https://photon-http.sstools.co/docs/request-path.md): what one HTTP/1.1 request costs, step by step.
+- [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md): the HTTP/3 case study.
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) and [Overview and architecture](https://photon-http.sstools.co/docs/overview.md).
+
+
+---
+
+<!-- Source: https://photon-http.sstools.co/docs/no-shared-locks.md (HTML: https://photon-http.sstools.co/docs/no-shared-locks.html) -->
+
+# No shared locks
+
+PhotonHTTP's first architectural requirement outranks every feature: no request, stream or
+connection waits on state another connection can hold. This page explains why sharing is the
+expensive mistake, what "shard, don't share" means in Photon's code, what is still allowed,
+what removing the shared locks measured, and how the rule is kept from regressing. The
+requirement itself is [PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md).
+
+## The rule
+
+> **No request, stream or connection waits on state that another connection can hold.**
+
+Each connection's state belongs to one owner, and that owner is one thread. Nothing that runs
+per request, per frame, per packet or per connection takes a lock, an atomic, an actor, a
+serial queue or a shared thread that other connections also use.
+
+## Why sharing is the expensive mistake
+
+Work spread across many cores gains nothing if every item passes through one shared thing.
+Whatever runs in parallel upstream collapses to serial at that point, and more cores add
+nothing. The coordination often costs far more than the work it guards. The symptom is one
+thread at 100% CPU while the other cores idle, and throughput that does not rise with
+concurrency ([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md), "Why"; [PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §1).
+
+Photon has hit it twice:
+
+- **Its own locks.** Lock spinning measured 61–63% of on-CPU time under connection churn on
+  Linux (#0173). Server-wide timer, shutdown, reload and listener state, and the HTTP/3
+  connection tracker, had all put shared locks back on the request path.
+- **A framework's queue.** Network.framework processes every QUIC connection and stream of a
+  process on one serial queue. HTTP/3 on macOS gave the same 8,000 requests a second at 16 and
+  at 64 connections.
+
+![With one shared lock every core waits in the same queue; with state sharded per core each event loop owns its connections, timer, cache and counters and nothing is shared](https://photon-http.sstools.co/images/arch-shard-dont-share.png)
+
+## Shard, don't share
+
+The rules from [PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md):
+
+1. **Shard, don't share.** State is per connection, or per event loop or engine thread (one
+   per core). Configuration is immutable and shared freely. Counters and registries are per
+   shard, merged when someone reads them.
+2. **One owner from socket to response.** A connection's tasks run on the thread that owns its
+   socket (a per-loop `TaskExecutor`), with no hand-off to another thread per request. The
+   reasons are in [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md).
+3. **Synchronize O(shards), never O(requests).** Under `Connection: close` each connection is
+   one request, so state shared per connection counts as state shared per request.
+
+## Cheaper is not a fix
+
+Rule 4: remove the sharing; don't make it cheaper. When state truly must be shared, the
+options from fastest to slowest are ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §1):
+
+| Approach | Cost per request | Use when |
+|---|---|---|
+| Private state, merge once | none | Almost always: per-connection state, metrics, caches per shard |
+| Striped state (N shards chosen by hash) | low | The work can't be split by connection, such as a global cache |
+| `Mutex` with a short, non-suspending critical section | medium | Rare state that is genuinely shared, touched briefly |
+| Atomics | medium | Single counters; CAS loops and shared cache lines still cost |
+| Actor | high | Never on the request path |
+
+A contended `Mutex` can be far worse than its fast path suggests. On Linux arm64, Swift's
+`Mutex` spins in `wfe` before it sleeps, and each `wfe` can wait for the 100 µs timer event;
+the time is on-CPU but invisible to cycle-sampling profiles. One shared cache lock taken per
+request on four cores was a third of the server's CPU on a Raspberry Pi (#0173). An adaptive
+mutex tried there, `SharedMutex`, made the lock cheaper but kept the sharing, and #0206
+deleted it.
+
+## What is allowed
+
+Rule 5 allows two kinds of lock:
+
+- **A per-connection lock that only that connection's own tasks touch.** One owner, with rare
+  access from another task. HTTP/2's connection state is this kind: a `Mutex` owned by one
+  connection, with critical sections that never suspend.
+- **Locks taken only at startup, reload or shutdown.**
+
+Anything else needs the owner's approval and a contention benchmark.
+
+## What it changed
+
+The M20 milestone moved every kind of state that connections shared
+([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §8, M20). Among them:
+
+| State | Now |
+|---|---|
+| Timers | One timer per event loop or engine (#0187) |
+| HTTP/3 idle tracking and counters | Per connection (#0189) |
+| Shutdown, reload and listener state | Per shard (#0190) |
+| Which thread runs a connection | One loop per core is the task executor for its connections (#0173, #0192) |
+| Static-file cache hits | Lock-free (#0193) |
+| Accept | On every event loop, no hand-off per new connection (#0206) |
+
+On the Mac, that cut Photon's CPU per request by 38% for HTTP/1.1 with a new connection per
+request (47.7 → 29.4 µs), 50% for HTTP/1.1 keep-alive (22.4 → 11.1 µs) and 44% for cleartext
+HTTP/2 (36.4 → 20.5 µs), all at 16 connections. nginx used 127.7, 44.4 and 44.1 µs in the
+same cases ([M20-no-locks.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M20-no-locks.md), Mac section, 2026-12-15). The
+full table is in
+[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#mac-cpu-per-request-after-removing-shared-locks).
+
+![Removing shared locks cut Photon's CPU per request 38–50% on HTTP/1.1 and HTTP/2; Photon uses a quarter to half of nginx's](https://photon-http.sstools.co/images/photon-beats-nginx-h3.p4-locks.png)
+
+## Blocking work without a shared hot path
+
+An event loop must never block, but some calls can: opening a file that is not cached, a
+`stat` to revalidate it, a read that is not in the page cache. Photon runs those through
+`runBlocking`, which hands the call to a small pool of plain threads that are allowed to block;
+the calling task resumes on its own loop afterwards. The pool's queue is shared by every
+connection, so it is used only where a call can actually block, never per request
+([BLOCKING-WORK.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/BLOCKING-WORK.md), "Rules" and "In Photon"):
+
+- **Leaves the loop:** a static-file cache miss, a revalidation, a `pread` of a large file
+  region that is not in the page cache.
+- **Stays inline:** cache hits, recently remembered `404`s, `sendfile` from the page cache,
+  regions up to 256 KiB.
+
+![Event loop threads never block: a cache hit answers inline, a miss runs on a small pool of blocking threads and the task resumes on its own loop](https://photon-http.sstools.co/images/arch-blocking-pool.png)
+
+Handlers get the same pool through `blocking { }`; see
+[blocking calls in handlers](https://photon-http.sstools.co/docs/dynamic-sites.md#blocking-calls-in-handlers).
+
+## Keeping it that way
+
+Throughput at one concurrency level hides contention: a shared lock costs little at 16
+connections and a third of the CPU at 64 (#0173). So every milestone that touches the request
+path runs the contention gate ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md), "The contention gate"):
+
+- HTTP/1.1, cleartext HTTP/2 and HTTP/3, each at 16 and 64 connections, keep-alive and
+  `Connection: close`, recording the server's CPU per request and the load average.
+- The gate: CPU per request at 64 connections is within noise of 16, and a profile of the
+  64-connection close case shows no lock or atomic frames on top.
+- At the source level, `scripts/check-shared-locks.sh` (run by `swift test`) fails on a lock
+  or atomic declaration that `scripts/shared-locks-allowlist.txt` does not list with its
+  owner.
+
+And one question for every change on the request path:
+
+> *What does this touch that another connection also touches, and how often?* If the answer
+> is "something, per request or per connection", stop.
+
+## What Photon cannot fix
+
+Network.framework serializes QUIC on one queue and delivers TLS and QUIC I/O on its own queues
+([PRIORITY.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PRIORITY.md)). Photon can shard its own state per connection on those
+transports, but it cannot spread Network.framework's work across cores. On macOS the
+multi-core HTTP/3 path is Photon's ngtcp2 engines: [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
+
+## Read next
+
+- [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md): why one owner per connection, in plain terms.
+- [Design goals](https://photon-http.sstools.co/docs/design-goals.md): the goals this rule sits above.
+- [The request path](https://photon-http.sstools.co/docs/request-path.md): what one HTTP/1.1 request costs, step by step.
+- [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md): the HTTP/3 case study.
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) and [Overview and architecture](https://photon-http.sstools.co/docs/overview.md).
+
+
+---
+
+<!-- Source: https://photon-http.sstools.co/docs/request-path.md (HTML: https://photon-http.sstools.co/docs/request-path.html) -->
+
+# The request path
+
+What one HTTP/1.1 request costs in PhotonHTTP, and why. One task per connection owns
+everything the request needs; it suspends twice, once to read and once to write, and between
+those two points a synchronous parser and serializer work on raw bytes with no allocations and
+no strings. A slower, obviously correct reference parser checks the fast one. The two pages
+before this one are about running more requests at once; this one is about making each request
+cheaper.
+
+## One request, start to finish
+
+The HTTP/1.1 connection loop, from [ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §5.3:
+
+```
+connection task (no actor; owns buffer, parser, state machine as locals)
+loop:
+  n = try await transport.receive(into: &inBuf)          // suspension 1
+  while parser.parseHead(&inBuf) == .complete:           // sync, no allocation
+      response = try await handler.handle(request, ctx)  // static dispatch
+      serializer.write(response, into: &outBuf)          // sync
+  try await transport.send(outBuf)                       // suspension 2 (per pipelined batch)
+```
+
+One task owns the receive buffer, the parser and the connection state machine as local
+values. Nothing else can reach them, so nothing guards them. The task runs on the event loop
+that owns its socket ([One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md)), so the whole loop above
+stays on one thread.
+
+![One connection task reads, parses, calls the handler chain, serializes and writes: two suspensions per batch of requests, everything between them synchronous on raw bytes](https://photon-http.sstools.co/images/arch-request-path.png)
+
+## Two suspensions
+
+There is one `await` per read and one per write batch. Pipelined requests that arrive in one
+read are parsed and answered in one pass, and their responses go out in one write. A suspension
+is cheap next to a network round trip and expensive next to parsing a header, so Photon never
+puts an `await` inside a loop that runs per byte, per header or per frame
+([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §2 and §6). There are no per-request tasks and no actors on
+this path.
+
+## State machines are values
+
+Every protocol layer's state is a value type with one method,
+`mutating func handle(_ event: Event) -> Action`. It does no I/O, never awaits, and returns a
+single action, never a list. The connection task does the I/O the action asks for. That keeps
+the logic fast and lets tests drive it over an in-memory transport
+([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §5.4):
+
+| Layer | State machines |
+|---|---|
+| Server | `ServerLifecycle`: idle, starting, running, draining(deadline), stopped, failed |
+| HTTP/1.1 | `HTTP1Parser`, `ChunkedDecoder`, `HTTP1Connection` (idle, readingHead, handling, readingBody, writing, closing, tunnelled) |
+| HTTP/2 | `FrameParser`, `HeaderBlockAssembler`, `HTTP2Connection`, `HTTP2Stream`, `FlowControlWindow`, HPACK tables |
+| HTTP/3 | `VarintParser`, `H3FrameParser`, `UniStreamClassifier`, `H3RequestStream`, `H3Connection`, QPACK |
+| WebSockets | `WSFrameParser`, `WSConnection`, message assembler, streaming UTF-8 validator |
+
+## No allocations on the hot path
+
+A heap allocation takes a lock or atomic in the allocator, pollutes the cache and has to be
+freed later, so on the request path Photon's own code allocates nothing. The hidden
+allocations in Swift are the ones to watch ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §3):
+
+- `String` creation, `split`, `components(separatedBy:)`, string interpolation
+- `map` and `filter` that build arrays; `Data` slicing and `subdata`
+- closures that capture context; existential (`any P`) boxes
+- growing an array or dictionary past its capacity
+
+Instead, each connection has one receive buffer with read and write indices; consumed bytes
+are dropped by advancing an index, never by shifting the buffer. Header storage is cleared with
+`removeAll(keepingCapacity:)`, and capacities come from the configured limits, so nothing grows
+under load.
+
+## Bytes, not strings
+
+Data stays as bytes, integers, enums and byte ranges while a request is processed, and becomes
+a `String` only if a handler asks for one ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §4):
+
+- The method is matched by comparing bytes into an enum.
+- Well-known header names become small integer IDs.
+- The path, query and header values are byte ranges into the receive buffer. Percent-decoding
+  happens only if a `%` was seen.
+- One pass scans and hashes: finding a header name's `:` also computes the FNV-1a hash of the
+  lowercased name, so each byte is read once.
+- What doesn't change is rendered ahead of time: status lines, the `Date` header (once a
+  second), and the headers of cached small files.
+
+## Use what you know, and keep a validating path
+
+HTTP heads have a fixed grammar, so Photon parses them by hand: digit loops for
+`Content-Length`, a table lookup for token characters. Network input is untrusted, so speed
+never comes from skipping checks ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §5):
+
+- The fast parser is fully bounds-checked and enforces its limits (head size, header count)
+  before it allocates or loops.
+- A simple reference parser lives in the test support target, and a differential test checks
+  that both agree, including on input split at every byte offset.
+- A faster version is accepted only when its output matches the reference.
+
+## Data layout and unsafe code
+
+Header storage is parallel arrays; HPACK and QPACK dynamic tables are a ring over one byte
+arena; lookup tables are open-addressed with power-of-two capacity, and Huffman decoding is
+table-driven ([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §8). The unsafe code that speed needs stays
+behind small safe types such as `ByteBuffer` and the Huffman tables, validated at the boundary
+and tested against a safe reference (§9).
+
+## The handler chain costs nothing you don't use
+
+The handler chain (access log, compression, router, static files and the rest) is built by a
+result builder into one nested generic type. Calls through it are statically dispatched, and a
+component you don't register is not compiled into the chain at all; an `if` that leaves one
+out costs one predictable branch ([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §1 and §5.1). How to build a
+chain is in [Overview and architecture](https://photon-http.sstools.co/docs/overview.md#requests-handlers-and-the-chain).
+
+## Static files
+
+Small files are cached in memory with their response headers already rendered, and revalidated
+with `stat` at most once a second. Large files go out with `sendfile(2)` or bounded reads, so
+memory stays flat however big the file
+([architecture write-up](https://gist.github.com/brennanMKE/095e54b39c0250a46e0923aa322b72f0)).
+A cache hit answers on the event loop; a miss goes to the blocking pool
+([No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md#blocking-work-without-a-shared-hot-path)).
+
+## What it measures
+
+Micro-benchmarks from `sws-bench` on an Apple M4 Pro
+([Performance notes](https://photon-http.sstools.co/docs/performance.md), records
+[M-final-micro.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M-final-micro.md) and [M3-micro.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M3-micro.md)):
+
+| Operation | Time | Allocations |
+|---|---:|---:|
+| Parse a request head with 10 headers | about 133 ns | 0 |
+| Serialize a 200 response with 5 headers | about 75 ns | 0 |
+| Serialize a 200 response with 10 headers | about 110 ns | 0 |
+| Static-file cache hit (626-byte `index.html`) | about 75–80 ns | 0 |
+| A disabled `if` component in the chain | about 2 ns | 0 |
+| A component that is not registered | nothing | 0 |
+
+End-to-end numbers, with nginx and other servers, are in [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md).
+
+## Watch the costs below your code
+
+The framework underneath has per-request costs too, and they are often the largest
+([PERFORMANCE.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/PERFORMANCE.md) §7):
+
+- **Per-item objects.** Network.framework turns each QUIC stream into a full `nw_connection`:
+  created, started, path-evaluated, cancelled. That machinery, not QUIC or TLS, was most of
+  its per-request time.
+- **Logging.** A log call per connection or stream is a per-request cost. Network.framework's
+  own logging was worth about 30% of HTTP/3 throughput on macOS; Photon's access log is an
+  optional component, off unless configured.
+- **Per-call bridging.** `NWConnection` allocates `Data` and dispatch blocks for every receive
+  and send: a floor to measure, not to ignore.
+
+That is where the HTTP/3 story starts: [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
+
+## Read next
+
+- [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md): why each connection stays on one thread.
+- [Design goals](https://photon-http.sstools.co/docs/design-goals.md): the goals and the cost-per-request arithmetic.
+- [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md): the top rule in detail.
+- [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md): the HTTP/3 case study.
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) and [Overview and architecture](https://photon-http.sstools.co/docs/overview.md).
+
+
+---
+
+<!-- Source: https://photon-http.sstools.co/docs/quic-engines.md (HTML: https://photon-http.sstools.co/docs/quic-engines.html) -->
+
+# One QUIC engine per core
+
+On macOS, Network.framework's QUIC tops out near 8,000 HTTP/3 requests a second on a server,
+however many clients connect. Photon's own QUIC engines, built on ngtcp2, run one per core,
+give each client a connected UDP socket, and share nothing between connections. On the same
+Mac they reached 147.5k requests a second against nginx's 37.4k. This page is the case study
+behind that: find the per-request cost, find the shared thing, remove it, and measure each
+step. The settings and the build command are in [HTTP/3](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos).
+
+## The symptom
+
+On a Mac mini M4 Pro, Photon's HTTP/3 over Network.framework served about 8,000 requests a
+second at 16 connections and at 64 alike (8.1k and 7.8k). One thread,
+`com.apple.network.connections`, sat at 99–100% CPU while the other 11 cores were idle. The
+same server on the same machine did 60,381–78,763 requests a second over cleartext HTTP/2, and
+nginx's HTTP/3 did 44,918–47,316
+([Network.framework write-up](https://gist.github.com/brennanMKE/fe5a692546bc7af8f2f7b11d85857510),
+"Summary" and "The comparison that exposed it", 2026-12-04).
+
+One thread busy and throughput flat as concurrency rises: that is the signature of a shared
+point ([No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md)).
+
+## Why: one thread, and a full connection per stream
+
+The cause is architectural, not a tuning problem:
+
+1. **One thread does all the work.** Network.framework runs the protocol processing for every
+   connection and every stream in the process on one serial workloop, the "default network
+   context".
+2. **Every QUIC stream is a full connection object.** Each HTTP/3 request arrives as a new
+   `nw_connection`: it is created, started, has its path evaluated, reports `ready`, is logged
+   and is cancelled.
+3. **The public API gives no way out.** Contexts can't be swapped, the default context's
+   scheduling can't be changed, and macOS doesn't spread UDP flows across `SO_REUSEPORT`
+   sockets, so there is no second thread or second listener to move work to.
+
+A profile of that one thread put about 55% of its time on the per-stream `nw_connection` life
+cycle plus the `os_log` calls that log every connection and stream, and about 11% on granting
+one stream of credit (MAX_STREAMS) per finished stream. The QUIC packet work and the
+encryption were a minority. The QUIC spike had already measured the per-stream cost at about
+590 allocations and 0.4–0.8 ms ([ROADMAP.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/ROADMAP.md) §6).
+
+Network.framework is designed for clients: an app with a handful of connections, where one
+serial context keeps state changes ordered and a rich per-connection object is worth its cost.
+On a server, every HTTP/3 request becomes one of those objects on that one thread, and the
+multiplexing that makes HTTP/3 cheap on the wire is undone on the host.
+
+## What tuning could and could not do
+
+Every option tried, 14-byte file, requests a second (write-up, "Every option I tried,
+measured"):
+
+| Option | 16 connections | 64 connections | Result |
+|---|---:|---:|---|
+| Baseline | 8.1k | 7.8k | |
+| Silent default context | 10.5k | 10.2k | +30% |
+| Batch MAX_STREAMS (credit every 50 finished streams, not every 1) | 8.7k | 8.6k | +7–11% |
+| Both | 11.3k | 11.7k | +40–51%: the ceiling |
+| A separate context per listener | 8.1k | 7.7k | No effect: the setting is silently ignored |
+| Several listeners on one port (`SO_REUSEPORT`) | – | – | Impossible: macOS delivers all UDP flows to the last-bound socket |
+
+Two of these, the silent context and the separate context, used private Network.framework
+calls, for measurement only; batching stream credit needs none. Even with both
+changes the ceiling was the per-stream connection life cycle inside Network.framework, on one
+thread.
+
+## The design: engines that share nothing
+
+The way out is to not use Network.framework for QUIC on the server. Photon's ngtcp2 engine,
+first written for Linux, runs on macOS too, one engine thread per core. On Linux the kernel
+spreads one UDP port across several sockets with `SO_REUSEPORT`. macOS gives every datagram to
+the newest socket instead, so Photon shares the port another way
+([faster-than-nginx write-up](https://gist.github.com/brennanMKE/adf04fb39542f7db798b1a9ecc54291f),
+"How: one QUIC engine per core"):
+
+1. **Engine 0 owns the listening socket.** When a new client's first packet arrives, engine 0
+   picks the engine that should own the connection and hands it the packet over a lock-free
+   single-producer ring.
+2. **That engine opens its own UDP socket** on the same port and **connects** it to the
+   client's address. From then on the kernel delivers that client's packets straight to that
+   socket, in that engine's own kqueue, on its own core.
+3. **Nothing is shared.** Each engine has its own connections, its own TLS context and its own
+   memory. No lock, atomic or queue is shared between connections.
+
+On Linux each engine has its own `SO_REUSEPORT` socket, and the first byte of every connection
+ID the server issues names its engine, so a packet that reaches the wrong socket after an
+address change is forwarded to the engine that owns its connection.
+
+![Network.framework runs every QUIC stream of the process on one thread; Photon's engines each own a core, a kqueue, a TLS context and a connected UDP socket per client](https://photon-http.sstools.co/images/arch-quic-engines.png)
+
+## What engines buy, and where it stops
+
+With 64 open connections, one request at a time on each, Network.framework served 9.1k
+requests a second at 200 µs of CPU each. One ngtcp2 engine served 62.5k at 16 µs, already
+ahead of nginx's single worker (45.9k at 22 µs); four engines served 150k at 24 µs, and twelve
+131k at 40 µs, because past four engines the load client, at about 5 cores, was the limit
+([Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#engines-and-cores), 2026-12-16). Later work (engine packing,
+path-socket reuse, fewer engine jobs per request) brought the twelve-engine default down to
+20–23 µs per request.
+
+![One ngtcp2 engine serves 62.5k HTTP/3 requests a second against Network.framework's 9.1k and nginx's 45.9k; four engines serve 150k](https://photon-http.sstools.co/images/arch-engine-scaling.png)
+
+## One change at a time
+
+Each change was its own merge, benchmarked interleaved against the merge before it and against
+nginx (write-up, "How it got there"):
+
+- **#0214, engines on every core.** The step that matters: 9k → 130k requests a second.
+- **#0217, packing.** New clients go to the first engine that isn't busy, so light load wakes
+  few engines. CPU per request at 16 connections went from 53 to 31 µs.
+- **#0218, a load client that measures handshakes.** oha reuses HTTP/3 connections, so it
+  never measured one; `sws-bench h3load --new-connection` does.
+- **#0219 and #0221, a macOS kernel quirk.** Closing a connected UDP socket makes Darwin drop
+  datagrams on their way to other sockets on the same port, so new clients lost their first
+  packet and waited for a resend. Photon now disconnects ended sockets and reuses them. Stalls
+  went to zero, and the new-connection rate doubled.
+- **#0223, TLS session resumption on any engine.** Reads also stop at the byte count kqueue
+  reports, which cut system calls from 5.2 to 3.4 per request.
+- **#0224, 2 engine jobs per request instead of 5.** This took CPU per request below nginx's:
+  29 → 20.4 µs.
+
+![CPU per request falls from 227 µs on Network.framework to 20.4 µs; new connections rise from 582 a second to 7.3k with no stalls](https://photon-http.sstools.co/images/photon-beats-nginx-h3.p3-journey.png)
+
+## The result
+
+![Photon's own QUIC engines serve 147.5k HTTP/3 requests a second against nginx's 37.4k, and 7.3k new connections a second against 2.7k](https://photon-http.sstools.co/images/photon-beats-nginx-h3.p1-hero.png)
+
+Against nginx 1.31.11 on the same Mac (2026-12-16):
+
+- **3.4× (16 connections) and 3.9× (64 connections) nginx's requests on open connections**, at
+  13–23% less CPU per request. At 64 connections that is about 147.5k requests a second
+  (147.8k and 147.2k in two rounds) at 20.4 µs each, against nginx's 37.4k at 26.5 µs.
+- **1.6× and 2.6–2.8× its new connections a second**, each a full TLS 1.3 handshake, at the
+  same or less CPU per handshake.
+- **No stalls.** On Network.framework 4–8 requests per new-connection run waited 900 ms or more
+  for a lost first datagram; the engines had none, and neither did nginx.
+
+Every case, with both rounds and CPU per request, is in
+[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac).
+
+## What it costs
+
+The engines use OpenSSL 3.5's QUIC TLS API, which macOS does not ship. So on macOS they are
+opt-in with the `NGTCP2` package trait and Homebrew's `openssl@3`, and the default build keeps
+its zero-dependency rule and serves HTTP/3 on Network.framework. Certificates still load in
+memory from the same PKCS#12 file, with no keychain access. The build command and every
+`http3` setting are in [HTTP/3](https://photon-http.sstools.co/docs/http3.md#quic-engines-on-macos).
+
+## Where it is not ahead
+
+- **Linux.** HTTP/3 always runs on the ngtcp2 engines there, and nginx is still ahead on
+  HTTP/3 ([Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#linux)).
+- **Loopback.** Every number here is on loopback with the load client on the same machine, so
+  read them as relative, not absolute.
+
+## Further reading
+
+- [Why Apple's Network.framework is slow at HTTP/3 and QUIC on the server](https://gist.github.com/brennanMKE/fe5a692546bc7af8f2f7b11d85857510)
+- [PhotonHTTP is now faster than nginx at HTTP/3 on the Mac](https://gist.github.com/brennanMKE/adf04fb39542f7db798b1a9ecc54291f)
+- [HTTP/3](https://photon-http.sstools.co/docs/http3.md): the engines, the settings and the limits.
+- [M20-no-locks.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M20-no-locks.md): the benchmark records.
+
+## Read next
+
+- [One thread per core](https://photon-http.sstools.co/docs/one-thread-per-core.md): the idea these engines apply.
+- [Design goals](https://photon-http.sstools.co/docs/design-goals.md): the goals and the cost-per-request arithmetic.
+- [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md): the top rule in detail.
+- [The request path](https://photon-http.sstools.co/docs/request-path.md): what one HTTP/1.1 request costs, step by step.
+- [Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md) and [Overview and architecture](https://photon-http.sstools.co/docs/overview.md).
+
+
+---
+
 <!-- Source: https://photon-http.sstools.co/docs/benchmarks.md (HTML: https://photon-http.sstools.co/docs/benchmarks.html) -->
 
 # Benchmarks
@@ -4916,7 +5689,7 @@ The M20 rule: no request, stream or connection waits on state another connection
 rounds, median; `µs/req` is the server's CPU time (user + system) per request. oha, not the
 server, limits req/s here, so CPU per request is the better measure. Load average 4–18.
 Source: [M20-no-locks.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M20-no-locks.md), Mac section (exp at 9ff1d03),
-2026-12-15.
+2026-12-15. What the rule means and what it changed: [No shared locks](https://photon-http.sstools.co/docs/no-shared-locks.md).
 
 | Case | Photon req/s | Photon µs/req | nginx req/s | nginx µs/req |
 |---|---:|---:|---:|---:|
@@ -4962,7 +5735,8 @@ and the [architecture write-up](https://gist.github.com/brennanMKE/095e54b39c025
 On macOS Photon has two QUIC implementations ([HTTP/3](https://photon-http.sstools.co/docs/http3.md)). Network.framework's QUIC is
 the default build's and runs on about one core. Photon's ngtcp2 engines are opt-in with the
 `NGTCP2` package trait (`swift build --traits default,NGTCP2`, OpenSSL 3.5 from Homebrew's
-`openssl@3`) and run one engine per core, each with a connected UDP socket per client.
+`openssl@3`) and run one engine per core, each with a connected UDP socket per client. How
+the engines work and how they got here: [One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
 
 `CONTENTION=1 PROTO=h3 H3CLIENT=sws-bench scripts/bench-servers.sh 7 1`, with
 `sws-bench h3load` (an ngtcp2 client) for every server, loopback, Mac mini M4 Pro (12 cores,
@@ -5217,7 +5991,8 @@ Apache and Vapor on the Mac and on Linux, see [Benchmarks](https://photon-http.s
 Apple M4 Pro (12 cores) over loopback, with the load client on the same machine and often
 other builds running, so treat the numbers as relative, not absolute. Each record lists its
 load average and method; the rules for recording are in
-[benchmarks/README.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/README.md).
+[benchmarks/README.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/README.md). Why the server is built the way it is, and how
+that makes it fast, is in [Design goals](https://photon-http.sstools.co/docs/design-goals.md).
 
 | Topic | Result | Record |
 |---|---|---|
@@ -5226,7 +6001,7 @@ load average and method; the rules for recording are in
 | HTTPS | About 44.6k req/s keep-alive (TLS 1.3 on Network.framework), about a third below cleartext over NW | [M5-tls](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M5-tls.md), [M5-listeners](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M5-listeners.md) |
 | HTTP/2 | 374,655 req/s with h2load `-c 16 -m 10` (in-memory body) vs nginx h2c's 135,367; h2spec 146/146 | [M13-h2](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M13-h2.md) |
 | Large files | `sendfile(2)`: about 9 GB/s for a cached 512 MiB file; a 1 GiB download keeps RSS flat near 8 MiB | [SERVER-COMPARISON](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/SERVER-COMPARISON.md#staticfiles-results-0084) |
-| Per-request CPU | Head parse of 10 headers about 133 ns, serialize under 100 ns, zero allocations; a static-file cache hit about 75 ns | [M-final-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M-final-micro.md), [M3-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M3-micro.md) |
+| Per-request CPU | Head parse of 10 headers about 133 ns, serialize about 75 ns with 5 headers (about 110 ns with 10), zero allocations; a static-file cache hit about 75–80 ns | [M-final-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M-final-micro.md), [M3-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M3-micro.md) |
 | Components | An unregistered component costs nothing; a disabled `if` component about 2 ns; access log and metrics tens of ns; router matching allocation-free | [M4.1-components](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M4.1-components.md), [M6-accesslog](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-accesslog.md), [M6-router](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-router.md), [M6-vhosts-auth](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-vhosts-auth.md) |
 | Compression | Level 4 gzip compresses HTML to about Brotli's size at about half level 6's CPU; static variants are compressed once | [M6-compression](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-compression.md) |
 | Reverse proxy | Adds about 18 µs per request over a warm pool; on par with Apache `mod_proxy` one request at a time (11.6k vs 11.1k req/s), 10–20% behind Apache and nginx under concurrency | [M17-proxy](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M17-proxy.md) |

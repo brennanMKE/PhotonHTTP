@@ -59,6 +59,11 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="one-thread-per-core.html">One thread per core</a></li>
+<li><a href="design-goals.html">Design goals</a></li>
+<li><a href="no-shared-locks.html">No shared locks</a></li>
+<li><a href="request-path.html">The request path</a></li>
+<li><a href="quic-engines.html">One QUIC engine per core</a></li>
 <li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
@@ -90,6 +95,14 @@
 <h2 id="build-your-own-server"><a class="anchor" href="#build-your-own-server" aria-hidden="true">#</a>Build your own server</h2>
 <div class="cards">
 <a class="card" href="choosing-components.html"><strong>Choosing components</strong><span>Every target and library product, what it depends on and when to include it; building your own server as a Swift package.</span></a>
+</div>
+<h2 id="design"><a class="anchor" href="#design" aria-hidden="true">#</a>Design</h2>
+<div class="cards">
+<a class="card" href="one-thread-per-core.html"><strong>One thread per core</strong><span>The problem every server has on a multi-core machine, many threads to schedule and locks between them, and Photon&#x27;s answer: one event loop per core, each connection on the core that owns its socket, and nothing shared between them.</span></a>
+<a class="card" href="design-goals.html"><strong>Design goals</strong><span>What PhotonHTTP is built to do and the rules that follow: a small core with opt-in components, cost per request as the only measure, nothing shared between connections, and every change measured.</span></a>
+<a class="card" href="no-shared-locks.html"><strong>No shared locks</strong><span>The top rule: no request, stream or connection waits on state another connection can hold. Why sharing collapses many cores to one, how state is sharded per connection and per event loop, and what removing the locks measured.</span></a>
+<a class="card" href="request-path.html"><strong>The request path</strong><span>What one HTTP/1.1 request costs and why: one task per connection, two suspensions, a synchronous parser and serializer on raw bytes, no allocations and no strings, with a validating reference parser behind it.</span></a>
+<a class="card" href="quic-engines.html"><strong>One QUIC engine per core</strong><span>Why Network.framework&#x27;s QUIC tops out near 8,000 HTTP/3 requests a second on a server, and how Photon&#x27;s ngtcp2 engines, one per core with a connected UDP socket per client and nothing shared, reached 147.5k against nginx&#x27;s 37.4k on the same Mac.</span></a>
 </div>
 <h2 id="performance"><a class="anchor" href="#performance" aria-hidden="true">#</a>Performance</h2>
 <div class="cards">

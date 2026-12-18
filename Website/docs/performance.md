@@ -5,7 +5,8 @@ Apache and Vapor on the Mac and on Linux, see [Benchmarks](https://photon-http.s
 Apple M4 Pro (12 cores) over loopback, with the load client on the same machine and often
 other builds running, so treat the numbers as relative, not absolute. Each record lists its
 load average and method; the rules for recording are in
-[benchmarks/README.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/README.md).
+[benchmarks/README.md](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/README.md). Why the server is built the way it is, and how
+that makes it fast, is in [Design goals](https://photon-http.sstools.co/docs/design-goals.md).
 
 | Topic | Result | Record |
 |---|---|---|
@@ -14,7 +15,7 @@ load average and method; the rules for recording are in
 | HTTPS | About 44.6k req/s keep-alive (TLS 1.3 on Network.framework), about a third below cleartext over NW | [M5-tls](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M5-tls.md), [M5-listeners](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M5-listeners.md) |
 | HTTP/2 | 374,655 req/s with h2load `-c 16 -m 10` (in-memory body) vs nginx h2c's 135,367; h2spec 146/146 | [M13-h2](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M13-h2.md) |
 | Large files | `sendfile(2)`: about 9 GB/s for a cached 512 MiB file; a 1 GiB download keeps RSS flat near 8 MiB | [SERVER-COMPARISON](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/SERVER-COMPARISON.md#staticfiles-results-0084) |
-| Per-request CPU | Head parse of 10 headers about 133 ns, serialize under 100 ns, zero allocations; a static-file cache hit about 75 ns | [M-final-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M-final-micro.md), [M3-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M3-micro.md) |
+| Per-request CPU | Head parse of 10 headers about 133 ns, serialize about 75 ns with 5 headers (about 110 ns with 10), zero allocations; a static-file cache hit about 75–80 ns | [M-final-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M-final-micro.md), [M3-micro](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M3-micro.md) |
 | Components | An unregistered component costs nothing; a disabled `if` component about 2 ns; access log and metrics tens of ns; router matching allocation-free | [M4.1-components](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M4.1-components.md), [M6-accesslog](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-accesslog.md), [M6-router](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-router.md), [M6-vhosts-auth](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-vhosts-auth.md) |
 | Compression | Level 4 gzip compresses HTML to about Brotli's size at about half level 6's CPU; static variants are compressed once | [M6-compression](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M6-compression.md) |
 | Reverse proxy | Adds about 18 µs per request over a warm pool; on par with Apache `mod_proxy` one request at a time (11.6k vs 11.1k req/s), 10–20% behind Apache and nginx under concurrency | [M17-proxy](https://github.com/brennanMKE/PhotonHTTP/blob/main/docs/benchmarks/M17-proxy.md) |

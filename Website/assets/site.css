@@ -62,6 +62,7 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
 a:hover { color: var(--accent-strong); }
 
 img { max-width: 100%; height: auto; }
+.prose img, section img { border-radius: var(--radius); }
 
 .wrap { max-width: 1160px; margin: 0 auto; padding: 0 20px; }
 

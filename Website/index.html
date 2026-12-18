@@ -229,11 +229,31 @@
       </div>
       <p class="fine">Mac mini M4 Pro, loopback, load client on the same machine, December 2026;
       treat the numbers as relative. Every figure, its source and date, and the Linux results:
-      <a href="docs/benchmarks.html">Benchmarks</a> · <a href="docs/performance.html">Performance notes</a></p>
+      <a href="docs/benchmarks.html">Benchmarks</a> · <a href="docs/performance.html">Performance notes</a> ·
+      <a href="docs/one-thread-per-core.html">Why it is fast</a></p>
     </div>
   </section>
 
-  <section id="two-ways" class="band">
+  <section id="why-fast" class="band">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Why it is fast</h2>
+        <p>A server with many threads on many cores spends its time switching between them and
+        waiting on locks they share. PhotonHTTP runs one event loop per core, keeps each connection
+        on the core that owns its socket, and shares nothing between connections.</p>
+      </div>
+      <p><img src="images/arch-threads-per-core.png" alt="Many threads time-sliced across four cores switch constantly and wait on shared locks; with one thread per core each core runs its own event loop and its own connections without switching or locking" width="2200" height="1150" loading="lazy"></p>
+      <div class="cards">
+        <a class="card featured" href="docs/one-thread-per-core.html"><strong>One thread per core</strong><span>Many threads cost switching and locking; Photon runs one event loop per core.</span></a>
+        <a class="card" href="docs/design-goals.html"><strong>Design goals</strong><span>A small core, cost per request as the measure, every change measured.</span></a>
+        <a class="card" href="docs/no-shared-locks.html"><strong>No shared locks</strong><span>No connection waits on state another one holds, and what that measured.</span></a>
+        <a class="card" href="docs/request-path.html"><strong>The request path</strong><span>One task, two suspensions, bytes not strings, no allocations.</span></a>
+        <a class="card" href="docs/quic-engines.html"><strong>One QUIC engine per core</strong><span>HTTP/3 on the Mac from about 8,000 requests a second to 147.5k.</span></a>
+      </div>
+    </div>
+  </section>
+
+  <section id="two-ways">
     <div class="wrap">
       <div class="section-head">
         <h2>Two ways to use it</h2>

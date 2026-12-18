@@ -81,7 +81,8 @@ From then on the kernel delivers that client's datagrams straight to its engine,
 core, with no lock shared between engines. `packEngines`, `burstEngines` and
 `packShortConnections` decide which engine takes a new client; `reusePathSockets` keeps ended
 client sockets for the next client. Each key is in the table below; the measurements are in
-[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac).
+[Benchmarks](https://photon-http.sstools.co/docs/benchmarks.md#http3-on-the-mac). Why the engines are built this way, step by step:
+[One QUIC engine per core](https://photon-http.sstools.co/docs/quic-engines.md).
 
 Binding rules are the same as for TCP: `QUICListener` defaults to `127.0.0.1`, and loopback
 never triggers the macOS firewall prompt. Binding `0.0.0.0` or `::` with an unsigned, freshly

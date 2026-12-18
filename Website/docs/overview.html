@@ -59,6 +59,11 @@
 <li><a href="http3.html">HTTP/3</a></li>
 <li><a href="websockets.html">WebSockets</a></li>
 <li><a href="choosing-components.html">Choosing components</a></li>
+<li><a href="one-thread-per-core.html">One thread per core</a></li>
+<li><a href="design-goals.html">Design goals</a></li>
+<li><a href="no-shared-locks.html">No shared locks</a></li>
+<li><a href="request-path.html">The request path</a></li>
+<li><a href="quic-engines.html">One QUIC engine per core</a></li>
 <li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="performance.html">Performance notes</a></li>
       </ul>
@@ -131,6 +136,7 @@ Action</code>, no I/O), tested over in-memory transports.</li>
 the server's own code (<code>sws-bench</code> counts them).</li>
 <li>Shared HTTP/2 connection state is a <code>Mutex</code> with non-suspending critical sections.</li>
 </ul>
+<p>The reasons are in <a href="one-thread-per-core.html">One thread per core</a> and <a href="no-shared-locks.html">No shared locks</a>.</p>
 <h2 id="requests-handlers-and-the-chain"><a class="anchor" href="#requests-handlers-and-the-chain" aria-hidden="true">#</a>Requests, handlers and the chain</h2>
 <pre><code class="language-swift">public protocol HTTPHandler: Sendable {
     func handle(_ request: HTTPRequest, context: RequestContext) async throws -&gt; HTTPResponse
