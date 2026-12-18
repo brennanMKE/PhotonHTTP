@@ -97,6 +97,9 @@ try await server.run()
 
 The complete version is [`Examples/custom-server`](Examples/custom-server/README.md).
 
+To see which server a site runs and check HTTP/1.1, HTTP/2 and HTTP/3 (QUIC), run
+`scripts/verify-server.sh [URL]` (default: this project's site; [details](docs/guide/http3.md#check-any-server-scriptsverify-serversh)).
+
 ## Documentation
 
 | Guide | |

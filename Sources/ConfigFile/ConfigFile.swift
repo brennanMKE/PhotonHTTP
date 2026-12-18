@@ -158,6 +158,18 @@ struct Parser {
                 settings.blockList = try strings(value, key)
             case "blockDotfiles":
                 settings.blockDotfiles = try bool(value, key)
+            case "serverHeader":
+                if value is NSNull {
+                    settings.serverHeader = nil
+                } else if Self.isBool(value) {
+                    settings.serverHeader = try bool(value, key) ? ServerHeader.defaultValue : nil
+                } else {
+                    let text = try string(value, key)
+                    guard ServerHeader.isValid(text) else {
+                        throw fail(key, "must be true, false or a field value (visible ASCII, spaces only inside, not empty)")
+                    }
+                    settings.serverHeader = text
+                }
             case "caching":
                 try caching(value, key)
             case "maxConnections":

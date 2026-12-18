@@ -129,7 +129,11 @@ extension ServerSettings {
         let compressor = compression.map { Compression(configuration: $0.configuration) }
         let reverseProxy = siteMounts ? nil : serverProxy
         let lifecycle = siteMounts ? serverProxy.map(ProxyMountsLifecycle.init) : nil
+        let serverHeader = serverHeader.map(ServerHeader.init)
         return MiddlewareBuilder.build {
+            // #0245: outermost, so every response the chain makes carries it, and the access
+            // log sees it.
+            if let serverHeader { serverHeader }
             // #0125: outermost, so it records final statuses (error pages, auth, proxy).
             if let accessLog { accessLog }
             if let metricsEndpoint { metricsEndpoint }

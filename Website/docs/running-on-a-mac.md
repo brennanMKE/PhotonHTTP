@@ -183,6 +183,7 @@ server-sent events.
 | `defaultMimeType` | string | `"application/octet-stream"` | For unknown extensions |
 | `blockList` | array of strings | `["http-config.json", ".git", ".DS_Store"]` | Path components answered `403` anywhere in the path, case-insensitively |
 | `blockDotfiles` | bool | `true` | `403` for any component starting with `.`, except `.well-known` |
+| `serverHeader` | bool or string | `true` | The `server` response header: `true` sends `server: Photon` (the name only), `false` sends none, a string such as `"Photon/0.0.7"` is sent as is. A response that already has `server` (a handler's or a proxied upstream's) keeps it |
 | `caching` | bool or object | `{"enabled": true, "maxAge": 3600}` | `Cache-Control: public, max-age=N` on files and `304`s; `false` or `"enabled": false` sends none |
 | `errorPages` | bool or object | `true` | `true`: generated HTML pages for bodiless `4xx`/`5xx`; `false`: none; `{"404": "errors/404.html"}`: files relative to `root` (other statuses keep the generated page); with `hosts`, each site's root first, then `root` |
 | `compression` | bool or object | off | See [Compression](#compression) |
@@ -641,7 +642,7 @@ wrapper write a pid file).
 
   | Reloaded (SIGHUP or the watcher) | Needs a restart (a reload that changes one is rejected whole) |
   |---|---|
-  | `root`, `index`, `mimeTypes`, `defaultMimeType`, `blockList`, `blockDotfiles`, `caching`, `errorPages`, `compression`, `hosts`, `auth` (and its credential files), `proxy` and `hosts[].proxy`, `accessLog` (path, format, metrics, flush interval), `reload`, `statusFile`, `tls.identity` and `tls.password` / `tls.passwordEnv` (the identity file is reread on every SIGHUP, so a renewal at the same path is picked up), `tls.acme` (new names or CA start a new order; [details](https://photon-http.sstools.co/docs/acme.md#reload-and-restart)) | `host`, `port`, `transport`, adding or removing `tls`, switching between `tls.identity` and `tls.acme`, `tls.port`, `http2`, `http3`, `maxConnections`, `drainTimeout`, `timeouts`, `maxBodySize` |
+  | `root`, `index`, `mimeTypes`, `defaultMimeType`, `blockList`, `blockDotfiles`, `serverHeader`, `caching`, `errorPages`, `compression`, `hosts`, `auth` (and its credential files), `proxy` and `hosts[].proxy`, `accessLog` (path, format, metrics, flush interval), `reload`, `statusFile`, `tls.identity` and `tls.password` / `tls.passwordEnv` (the identity file is reread on every SIGHUP, so a renewal at the same path is picked up), `tls.acme` (new names or CA start a new order; [details](https://photon-http.sstools.co/docs/acme.md#reload-and-restart)) | `host`, `port`, `transport`, adding or removing `tls`, switching between `tls.identity` and `tls.acme`, `tls.port`, `http2`, `http3`, `maxConnections`, `drainTimeout`, `timeouts`, `maxBodySize` |
 
   The identity reload prints one line: `reload: TLS identity PATH reloaded; new HTTPS and HTTP/3
   handshakes use the new certificate`, `reload: TLS identity PATH unchanged`, or `warning:

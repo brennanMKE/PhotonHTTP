@@ -439,6 +439,35 @@ HTTPS response (HTTP/2) carried `alt-svc: h3=":PORT"; ma=600` as configured, `--
 got `HTTP/3 200` with no `alt-svc` header, a cleartext response had none, and SIGINT stopped
 the server cleanly.
 
+### Check any server: `scripts/verify-server.sh`
+
+`scripts/verify-server.sh` shows which server answers a URL and checks HTTP/1.1, HTTP/2 and
+HTTP/3 with one request each. It needs only curl (with HTTP/3 support for the third check) and
+defaults to this project's site; give it your own URL, and `-k` for a self-signed certificate:
+
+```bash
+scripts/verify-server.sh                              # https://photon-http.sstools.co/
+scripts/verify-server.sh https://example.org/
+scripts/verify-server.sh -k https://127.0.0.1:8443/   # the local server above
+```
+
+```text
+Protocols
+  HTTP/1.1   pass  HTTP/1.1, status 200, from 134.199.141.104
+  HTTP/2     pass  HTTP/2, status 200, from 134.199.141.104
+  HTTP/3     pass  HTTP/3, status 200, from 134.199.141.104
+
+Server
+  server     Photon
+  alt-svc    h3=":443"; ma=86400
+  issuer     Let's Encrypt
+```
+
+The `server` line comes from the response's `server` header, which Photon sends as
+`server: Photon` unless `serverHeader` turns it off or changes it. It exits 0 when all three
+work, 1 when one fails and 2 when HTTP/3 could not be checked (no curl with HTTP/3: on macOS,
+`brew install curl`).
+
 ### The test suites
 
 | Suite | What it covers |

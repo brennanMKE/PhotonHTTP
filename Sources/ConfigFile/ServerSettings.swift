@@ -72,6 +72,10 @@ public struct ServerSettings: Sendable, Equatable {
     public var blockList = ["http-config.json", ".git", ".DS_Store"]
     /// Refuse every path component starting with `.` (except `.well-known`). Default true.
     public var blockDotfiles = true
+    /// The `server` response header value (#0245); `nil` sends none. Default `"Photon"`, the
+    /// name only. In the file: `"serverHeader": true` (the default), `false`, or a string such
+    /// as `"Photon/0.0.7"`. A response that already has a `server` field keeps it.
+    public var serverHeader: String? = ServerHeader.defaultValue
     /// `Cache-Control: public, max-age=N` on file responses and `304`s; `nil` sends none.
     /// Default 3600. In the file: `"caching": {"enabled": true, "maxAge": 3600}`.
     public var maxAge: Int? = 3600
