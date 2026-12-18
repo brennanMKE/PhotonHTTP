@@ -224,6 +224,44 @@ func get(_ files: StaticFiles, _ path: String, _ method: HTTPMethod = .get, head
         }
     }
 
+    /// #0246: `gzip -k`, `brotli -k` and macOS's rsync drop the sub-second part of the source's
+    /// modification time, so the sidecar reads as a fraction of a second older. Whole seconds
+    /// are compared; a sidecar from an earlier second is still stale.
+    @Test func sidecarWithTheSourcesWholeSecondIsServed() async throws {
+        let site = try Site()
+        let second = (Date().timeIntervalSince1970 - 3600).rounded(.down)
+        let marker = Array("same second ".utf8) + sampleText(5000)
+        let gz = try #require(ContentCodec.encode(ByteBuffer(bytes: marker), .gzip)).withUnsafeReadableBytes { Array($0) }
+        try site.write("same.css", page, modified: Date(timeIntervalSince1970: second + 0.75))
+        try site.write("same.css.gz", gz, modified: Date(timeIntervalSince1970: second))
+        try site.write("older.css", page, modified: Date(timeIntervalSince1970: second + 0.75))
+        try site.write("older.css.gz", gz, modified: Date(timeIntervalSince1970: second - 1))
+        let files = try site.files()
+        let same = try get(files, "/same.css", headers: [("Accept-Encoding", "gzip")])
+        #expect(try await same.bodyBytes() == gz)
+        let older = try get(files, "/older.css", headers: [("Accept-Encoding", "gzip")])
+        #expect(ContentCodec.decode(try await older.bodyBytes(), .gzip) == page)
+    }
+
+    /// #0248: a `.br` sidecar is served on a platform that cannot encode Brotli (Linux); it is
+    /// sent as is, so no encoder is needed. (The bytes are not checked as Brotli.)
+    @Test func brotliSidecarIsServedWithoutAnEncoder() async throws {
+        let site = try Site()
+        try site.write("lib.js", page, modified: Date(timeIntervalSinceNow: -60))
+        let br = Array("pretend brotli ".utf8) + sampleText(300)
+        try site.write("lib.js.br", br)
+        let files = try site.files()
+        let response = try get(files, "/lib.js", headers: [("Accept-Encoding", "br")])
+        #expect(response.header(.contentEncoding) == "br")
+        #expect(try await response.bodyBytes() == br)
+        // Without a sidecar, a platform with no Brotli encoder sends gzip for `br, gzip` (with
+        // one, the smaller variant wins).
+        try site.write("plain.js", page, modified: Date(timeIntervalSinceNow: -60))
+        let plain = try get(files, "/plain.js", headers: [("Accept-Encoding", "br, gzip")])
+        let encodings: Set<String?> = ContentCoding.brotli.isAvailable ? ["br", "gzip"] : ["gzip"]
+        #expect(encodings.contains(plain.header(.contentEncoding)))
+    }
+
     @Test func largeFileSidecarIsSentFromTheFile() async throws {
         let site = try Site()
         let big = sampleText(300_000, seed: 5)

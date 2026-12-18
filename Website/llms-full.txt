@@ -1042,7 +1042,7 @@ Mac with the Swift Static Linux SDK.
 |---|---|---|
 | HTTP/1.1 (keep-alive, pipelining, chunked, Range, conditional requests) | yes | `"transport": "bsd"` (the default), an epoll event loop |
 | Static files, `sendfile(2)`, error pages, virtual hosts, router, auth, access log, reverse proxy | yes | Access log `"destination": "oslog"` writes to stderr |
-| Compression | gzip, deflate | Brotli comes from Apple's libcompression; listing `"br"` warns and it is skipped |
+| Compression | gzip, deflate | Brotli comes from Apple's libcompression, so responses are not Brotli-encoded (listing `"br"` warns); `.br` sidecars are served |
 | `photon check`, `status`, `reload` (SIGHUP), `restart` (SIGUSR2), SIGTERM/SIGINT drain | yes | |
 | Config file watching | yes | |
 | TLS (HTTPS), HTTP/2 by ALPN | yes | System OpenSSL 3 (`libssl-dev` to build); TLS 1.2 and 1.3; PEM (`tls.identity` + `tls.key`) or PKCS#12; SIGHUP swaps the certificate |
@@ -1338,9 +1338,12 @@ default (`<h1>404 Not Found</h1>`), or your own files:
 - **Static files are compressed once.** Small files of a compressible type and at least
   `minimumSize` bytes get `br` and `gzip` variants built when they enter the file cache, at
   `precompressionLevel` (9). A request then costs no compression.
-- **Sidecars.** `style.css.br` and `style.css.gz` next to `style.css` (and at least as new)
-  are served as its variants, at any size. Generate them at deploy time with
-  `brotli -k` / `gzip -k -9`.
+- **Sidecars.** `style.css.br` and `style.css.gz` next to `style.css` are served as its
+  variants, at any size, when they were modified in the same second as the file or later.
+  Whole seconds are compared because `brotli -k`, `gzip -k` and macOS's rsync drop the
+  sub-second part of a modification time. Generate them at deploy time with
+  `brotli -k` / `gzip -k -9`. A `.br` sidecar is served on Linux too, where Photon cannot
+  encode Brotli itself.
 - **Everything else** of a listed type (large files without sidecars, error pages, proxied
   responses) is compressed per response at `level` (4), streamed in chunks for large bodies.
 - Never compressed: bodies under `minimumSize` (1024 bytes), `206`, `304`, `HEAD`, responses

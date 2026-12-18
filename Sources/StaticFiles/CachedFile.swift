@@ -22,7 +22,11 @@ struct Precompression: Sendable {
         // `br` and `gzip` only: `deflate` would win every size tie-break against `gzip` by its
         // 12-byte smaller framing, yet it is the legacy coding with the history of raw/zlib
         // mix-ups. Clients that accept only `deflate` get the file unencoded.
-        codings = configuration.availableEncodings.members.filter { $0 != .deflate }
+        // With sidecars, a coding this platform cannot encode (Brotli on Linux, #0248) is still
+        // listed: its sidecar is served as is, and without one `variantBody` finds no encoder
+        // and skips it.
+        let listed = sidecars ? ContentCodingSet(configuration.encodings) : configuration.availableEncodings
+        codings = listed.members.filter { $0 != .deflate }
         self.sidecars = sidecars
     }
 }
@@ -213,7 +217,7 @@ final class CachedFile: Sendable {
     }
 
     /// Opens `path` if it is a regular file (links are refused) modified no earlier than the
-    /// file `identity` describes.
+    /// file `identity` describes, compared in whole seconds (#0246).
     static func openSidecar(_ path: [UInt8], notOlderThan identity: FileIdentity)
         -> (file: OwnedFileDescriptor, size: Int64)? {
         let fd = PathResolver.withCString(path) { open($0, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW) }
@@ -222,7 +226,10 @@ final class CachedFile: Sendable {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         let sidecar = FileIdentity(info)
-        guard sidecar.mtimeTotalNanoseconds >= identity.mtimeTotalNanoseconds, sidecar.size > 0 else { return nil }
+        // Whole seconds (#0246): `gzip -k`, `brotli -k` and macOS's rsync copy a modification
+        // time without its sub-second part, so a sidecar made from the file reads as up to a
+        // second older than it.
+        guard sidecar.mtimeSeconds >= identity.mtimeSeconds, sidecar.size > 0 else { return nil }
         return (file, sidecar.size)
     }
 

@@ -497,9 +497,11 @@ struct Parser {
                         throw fail(path, "must list \"br\", \"gzip\" or \"deflate\" (not \"\(text)\")")
                     }
                     if !codings.contains(coding) { codings.append(coding) }
-                    // Brotli comes from Apple's libcompression: Linux builds serve gzip and
-                    // deflate only (M19 #0154).
-                    if !coding.isAvailable { warn("\"\(path)\": \"\(text)\" is not available on this platform and is skipped") }
+                    // Brotli comes from Apple's libcompression: Linux builds encode gzip and
+                    // deflate only (M19 #0154), but serve `.br` sidecars (#0248).
+                    if !coding.isAvailable {
+                        warn("\"\(path)\": \"\(text)\" cannot be encoded on this platform: responses are not compressed with it, but its sidecars are served")
+                    }
                 }
                 result.configuration.encodings = codings
             case "minimumSize":

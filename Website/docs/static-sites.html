@@ -159,9 +159,12 @@ one, else the generated page.</li>
 <li><strong>Static files are compressed once.</strong> Small files of a compressible type and at least
 <code>minimumSize</code> bytes get <code>br</code> and <code>gzip</code> variants built when they enter the file cache, at
 <code>precompressionLevel</code> (9). A request then costs no compression.</li>
-<li><strong>Sidecars.</strong> <code>style.css.br</code> and <code>style.css.gz</code> next to <code>style.css</code> (and at least as new)
-are served as its variants, at any size. Generate them at deploy time with
-<code>brotli -k</code> / <code>gzip -k -9</code>.</li>
+<li><strong>Sidecars.</strong> <code>style.css.br</code> and <code>style.css.gz</code> next to <code>style.css</code> are served as its
+variants, at any size, when they were modified in the same second as the file or later.
+Whole seconds are compared because <code>brotli -k</code>, <code>gzip -k</code> and macOS's rsync drop the
+sub-second part of a modification time. Generate them at deploy time with
+<code>brotli -k</code> / <code>gzip -k -9</code>. A <code>.br</code> sidecar is served on Linux too, where Photon cannot
+encode Brotli itself.</li>
 <li><strong>Everything else</strong> of a listed type (large files without sidecars, error pages, proxied
 responses) is compressed per response at <code>level</code> (4), streamed in chunks for large bodies.</li>
 <li>Never compressed: bodies under <code>minimumSize</code> (1024 bytes), <code>206</code>, <code>304</code>, <code>HEAD</code>, responses

@@ -13,7 +13,7 @@ Mac with the Swift Static Linux SDK.
 |---|---|---|
 | HTTP/1.1 (keep-alive, pipelining, chunked, Range, conditional requests) | yes | `"transport": "bsd"` (the default), an epoll event loop |
 | Static files, `sendfile(2)`, error pages, virtual hosts, router, auth, access log, reverse proxy | yes | Access log `"destination": "oslog"` writes to stderr |
-| Compression | gzip, deflate | Brotli comes from Apple's libcompression; listing `"br"` warns and it is skipped |
+| Compression | gzip, deflate | Brotli comes from Apple's libcompression, so responses are not Brotli-encoded (listing `"br"` warns); `.br` sidecars are served |
 | `photon check`, `status`, `reload` (SIGHUP), `restart` (SIGUSR2), SIGTERM/SIGINT drain | yes | |
 | Config file watching | yes | |
 | TLS (HTTPS), HTTP/2 by ALPN | yes | System OpenSSL 3 (`libssl-dev` to build); TLS 1.2 and 1.3; PEM (`tls.identity` + `tls.key`) or PKCS#12; SIGHUP swaps the certificate |
