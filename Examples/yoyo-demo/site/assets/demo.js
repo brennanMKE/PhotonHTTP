@@ -1,9 +1,49 @@
-// Photon on yoyo: helpers shared by the demo pages. Plain browser JavaScript, no libraries;
+// Photon demo: helpers shared by the demo pages. Plain browser JavaScript, no libraries;
 // everything is fetched from the Photon server that served this file.
 (function () {
   'use strict';
   const P = window.Photon = {};
   const $ = P.$ = (selector, root) => (root || document).querySelector(selector);
+
+  // ---------------------------------------------------------------- which server this is
+
+  /// The machine behind this origin, from the host name: the same site runs on yoyo (a
+  /// Raspberry Pi on a tailnet), on lumen (a small public droplet) and anywhere else.
+  /// `limited`: a public HTTPS origin, where the pages keep their own traffic small.
+  P.host = (function () {
+    const name = location.hostname;
+    const secure = location.protocol === 'https:';
+    let host;
+    if (/^yoyo(\.|$)/.test(name) || name === '100.120.94.53') {
+      host = { id: 'yoyo', name: 'yoyo',
+        machine: 'a Raspberry Pi 5 (4 cores, aarch64, Debian 13)',
+        network: 'on a private tailnet',
+        serves: 'cleartext HTTP/1.1 and HTTP/2 with prior knowledge (h2c); no TLS, so no HTTP/3' };
+    } else if (name === 'photon-demo.sstools.co') {
+      host = { id: 'lumen', name: 'lumen',
+        machine: 'a DigitalOcean droplet (1 vCPU, 512 MB, x86_64, Ubuntu 24.04)',
+        network: 'on the public internet',
+        serves: 'HTTPS with HTTP/1.1, HTTP/2 and HTTP/3, as one of several sites on one Photon (virtual hosts), ' +
+          'so the counters here cover every site it serves' };
+    } else {
+      host = { id: 'generic', name: 'this server', machine: '', network: '',
+        serves: secure ? 'HTTPS' : 'cleartext HTTP' };
+    }
+    host.secure = secure;
+    host.limited = secure && host.id !== 'yoyo';
+    host.sentence = host.id === 'generic'
+      ? 'This server (' + location.host + ') serves ' + host.serves + '.'
+      : 'This is ' + host.name + ': ' + host.machine + ' ' + host.network + ', serving ' + host.serves + '.';
+    return host;
+  })();
+
+  /// What one browser may send from these pages: unbounded-ish on a private host, small on
+  /// a public one (a droplet has a monthly transfer quota and one core that others share).
+  P.limits = P.host.limited
+    ? { requests: 5000, inFlight: 16, bytes: 32 * 1048576,
+        why: 'This copy runs on a small public server with a monthly transfer quota, so one run is capped at ' +
+          '5,000 requests, 16 in flight and 32 MiB of responses.' }
+    : { requests: 200000, inFlight: 256, bytes: Infinity, why: '' };
 
   // ---------------------------------------------------------------- page chrome
 
@@ -14,14 +54,17 @@
     ['/bench/', 'Bench fixtures'],
   ];
 
-  /// Adds the header and footer. `current` is the path of this page in PAGES.
+  /// Adds the header and footer, names the machine in the title and fills every
+  /// [data-host] element with the sentence describing it. `current` is this page's path in PAGES.
   P.chrome = function (current) {
+    if (P.host.id !== 'generic') document.title = document.title.replace(/^Photon:/, 'Photon on ' + P.host.name + ':');
+    for (const element of document.querySelectorAll('[data-host]')) element.textContent = P.host.sentence;
     const header = document.createElement('header');
     header.className = 'site-header';
     header.innerHTML =
       '<div class="wrap header-inner">' +
       '<a class="brand" href="/"><img src="/assets/favicon.png" alt=""><span><b>Photon</b>HTTP</span>' +
-      '<small>on ' + P.escape(location.hostname.split('.')[0]) + '</small></a>' +
+      (P.host.id === 'generic' ? '' : '<small>on ' + P.escape(P.host.name) + '</small>') + '</a>' +
       '<nav class="top-nav">' +
       PAGES.map(([href, name]) =>
         '<a href="' + href + '"' + (href === current ? ' aria-current="page"' : '') + '>' + name + '</a>').join('') +

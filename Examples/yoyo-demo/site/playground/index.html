@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Photon on yoyo: playground</title>
+<title>Photon: playground</title>
 <link rel="icon" href="/assets/favicon.png">
 <link rel="stylesheet" href="/assets/demo.css">
 </head>
@@ -13,6 +13,7 @@
   <p class="lede">Each button sends real requests to this server and prints what came back: the status and
     every response header. Lines starting <code>&gt;</code> are what this page asked for (the browser adds
     its own headers, such as <code>Accept-Encoding</code>); lines starting <code>&lt;</code> are Photon's answer.</p>
+  <p class="note" data-host></p>
 
   <div class="panel">
     <h2>Conditional requests</h2>
@@ -57,8 +58,8 @@
       </table>
     </div>
     <pre class="out" hidden></pre>
-    <p class="note">Browsers offer Brotli only over HTTPS, so on this cleartext listener a browser gets gzip.
-      curl can ask for either:</p>
+    <p class="note">Browsers offer Brotli only over HTTPS; over cleartext HTTP a browser gets gzip. curl can ask
+      for either:</p>
     <pre><code data-origin>curl -s -o /dev/null -H 'Accept-Encoding: br' -w '%header{content-encoding} %{size_download} bytes\n' ORIGIN/demo/sidecar.json
 curl -s -o /dev/null -H 'Accept-Encoding: gzip' -w '%header{content-encoding} %{size_download} bytes\n' ORIGIN/demo/sidecar.json
 curl -s -o /dev/null -w 'identity %{size_download} bytes\n' ORIGIN/demo/sidecar.json</code></pre>
@@ -100,10 +101,10 @@ curl -s -o /dev/null -w 'identity %{size_download} bytes\n' ORIGIN/demo/sidecar.
   </div>
 
   <div class="panel">
-    <h2>A 10 MiB download</h2>
+    <h2>Download speed</h2>
     <p>How fast the path between you and this server moves bytes. The file is random data, so nothing on
-      the way can compress it.</p>
-    <div class="buttons"><button data-run="download">Download /bench/10m.bin</button></div>
+      the way can compress it. <span id="download-note"></span></p>
+    <div class="buttons"><button data-run="download" id="download">Download the test file</button></div>
     <pre class="out" hidden></pre>
   </div>
 </main>
@@ -123,6 +124,14 @@ curl -s -o /dev/null -w 'identity %{size_download} bytes\n' ORIGIN/demo/sidecar.
   const note = (text) => '<span class="dim"># ' + P.escape(text) + '</span>\n';
   const basic = (user, password) => 'Basic ' + btoa(user + ':' + password);
   let wrong = 0;
+
+  // 10 MiB on a private host; 1 MiB where transfer is metered.
+  const DOWNLOAD = P.host.limited ? '/bench/1m.bin' : '/bench/10m.bin';
+  $('#download').textContent = 'Download ' + DOWNLOAD;
+  if (P.host.limited) {
+    $('#download-note').textContent = 'It is 1 MiB here rather than 10 MiB: this copy runs on a small public ' +
+      'server with a monthly transfer quota.';
+  }
 
   const COMPRESSION = [
     ['/demo/small.json', 'compressed once, in the file cache'],
@@ -198,11 +207,11 @@ curl -s -o /dev/null -w 'identity %{size_download} bytes\n' ORIGIN/demo/sidecar.
 
     async download() {
       const t0 = performance.now();
-      const response = await fetch('/bench/10m.bin', { cache: 'no-store' });
+      const response = await fetch(DOWNLOAD, { cache: 'no-store' });
       const t1 = performance.now();
       const size = (await response.arrayBuffer()).byteLength;
       const seconds = (performance.now() - t0) / 1000;
-      return note('GET /bench/10m.bin: ' + response.status) +
+      return note('GET ' + DOWNLOAD + ': ' + response.status) +
         P.escape(P.bytes(size) + ' in ' + P.duration(seconds) + ' (first byte after ' + P.duration((t1 - t0) / 1000) + ')') + '\n' +
         '<span class="ok">' + P.escape((size / seconds / 1048576).toFixed(1) + ' MiB/s · ' + (8 * size / seconds / 1e6).toFixed(0) + ' Mbit/s') + '</span>\n';
     },

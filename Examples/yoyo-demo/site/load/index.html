@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Photon on yoyo: load test</title>
+<title>Photon: load test</title>
 <link rel="icon" href="/assets/favicon.png">
 <link rel="stylesheet" href="/assets/demo.css">
 </head>
@@ -13,6 +13,7 @@
   <p class="lede">Send requests to this server and see two measurements of the same traffic: the time
     your browser waited for each response, and the time the server spent on it, taken from
     <code>/metrics</code> before and after the run. The gap between them is the network and the browser.</p>
+  <p class="note" data-host></p>
 
   <div class="panel">
     <div class="controls">
@@ -34,6 +35,7 @@
     </div>
     <progress id="progress" value="0" max="1"></progress>
     <p class="note" id="status" style="margin: 8px 0 0">Ready.</p>
+    <p class="note" id="cap" style="margin: 6px 0 0" hidden></p>
   </div>
 
   <div class="grid tiles" id="tiles" hidden>
@@ -68,9 +70,10 @@
 
   <h2>Reading the numbers</h2>
   <ul>
-    <li><strong>This measures your browser's path, not the server's capacity.</strong> A browser opens at most six
-      connections to a host over HTTP/1.1 and does not speak HTTP/2 without TLS, so on this cleartext listener
-      "in flight" above six only queues in the browser, and one tab can only send so fast. For capacity, use <code>oha</code> from the
+    <li><strong>This measures your browser's path, not the server's capacity.</strong> Over HTTP/1.1 a browser opens
+      at most six connections to a host, so "in flight" above six only queues in the browser. Over HTTP/2 and
+      HTTP/3 the requests share one connection as parallel streams; browsers use those only with HTTPS. Either
+      way one tab can only send so fast. For capacity, use <code>oha</code> from the
       <a href="/bench/">bench fixtures</a> page.</li>
     <li><strong>Both columns use the same buckets</strong> (powers of two, in microseconds), so the two charts line
       up row for row. Browsers round their clocks (to 0.1 ms or 1 ms), so the browser side is coarse below a
@@ -90,6 +93,18 @@
   P.chrome('/load/');
   let controller = null;
 
+  // Roughly what one response of each file puts on the wire, for the byte budget of a run.
+  const WIRE = { '/bench/hello.txt': 14, '/bench/page.html': 626, '/bench/1k.bin': 1024, '/bench/large.bin': 102400,
+    '/bench/1m.bin': 1048576, '/demo/small.json': 2000, '/demo/big.json': 48000 };
+  const LIMITS = P.limits;
+  $('#total').max = LIMITS.requests;
+  $('#concurrency').max = LIMITS.inFlight;
+  if (P.host.limited) {
+    $('#total').value = 1000;
+    $('#cap').textContent = LIMITS.why + ' Larger files get fewer requests.';
+    $('#cap').hidden = false;
+  }
+
   function clamp(input) {
     const value = Math.round(Number(input.value) || 0);
     const bounded = Math.min(Number(input.max), Math.max(Number(input.min), value));
@@ -99,7 +114,10 @@
 
   async function run() {
     const url = $('#file').value;
-    const total = clamp($('#total')), concurrency = clamp($('#concurrency'));
+    let total = clamp($('#total'));
+    const concurrency = clamp($('#concurrency'));
+    const budget = Math.max(1, Math.floor(LIMITS.bytes / (WIRE[url] || 1048576)));
+    if (total > budget) { total = budget; $('#total').value = total; }
     controller = new AbortController();
     $('#run').disabled = true;
     $('#stop').disabled = false;

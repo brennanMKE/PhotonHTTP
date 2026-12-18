@@ -1,15 +1,26 @@
 # yoyo-demo: a live demo and test bench for the stock `photon`
 
-What the Photon server on **yoyo** (a Raspberry Pi 5 on the tailnet, Debian 13, aarch64) serves
-at <http://yoyo.sawfish-byzantine.ts.net:8090/>. It is not the project website: it is a site
-that shows the running server from the inside and gives Linux tuning work a ready target.
+A site that shows a running Photon from the inside and gives Linux tuning work a ready target.
+It is not the project website. It runs in two places:
+
+- **yoyo** (a Raspberry Pi 5 on the tailnet, Debian 13, aarch64):
+  <http://yoyo.sawfish-byzantine.ts.net:8090/>, cleartext HTTP/1.1 and h2c, with the
+  `http-config.json` in this folder.
+- **lumen** (a DigitalOcean droplet, 1 vCPU, 512 MB, x86_64): <https://photon-demo.sstools.co/>,
+  public, HTTPS with HTTP/2 and HTTP/3, as a second virtual host of the server that serves the
+  project website. Notes: [`lumen/README.md`](lumen/README.md).
+
+The pages find out which one they are on from `location` (`P.host` in `site/assets/demo.js`),
+name the machine, and on a public HTTPS origin keep their own traffic small. Anywhere else
+they say "this server".
+
 Everything is static files plus one `http-config.json`, served by the unmodified `photon`
 binary. The pages are plain HTML, CSS and JavaScript with no libraries and nothing loaded from
 another host; they only fetch from the server that served them.
 
 | Path | What it is |
 |---|---|
-| `/` | **Live**: requests per second, time in the server (mean, p50, p99 and the histogram), open connections, bytes out and status classes, read from `/metrics` once a second; a button that sends 600 requests; how the page itself was served |
+| `/` | **Live**: requests per second, time in the server (mean, p50, p99 and the histogram), open connections, bytes out and status classes, read from `/metrics` once a second; a button that sends 600 requests; how the page itself was served (protocol of the page and of requests now, `server`, `alt-svc`) |
 | `/load/` | **Load test** from the browser: N requests, C in flight, for a chosen file. Shows the browser's latency next to the server's own (the `/metrics` difference over the run) in the same buckets, and keeps a table of runs |
 | `/playground/` | **Playground**: buttons that send real requests and print the status and every response header: `ETag`/`304`/`412`, ranges (`206`, `416`, `If-Range`), compression (file cache, sidecar, per response, not at all), error pages, `403` for dotfiles and the config, `405`, `400`, Basic auth (`401`, then `429` after ten failures), a 10 MiB download |
 | `/bench/` | **Bench fixtures**: `hello.txt` (14 B), `page.html` (626 B) and `large.bin` (100 KiB), the files of `scripts/bench-servers.sh`, plus 1 KiB, 1 MiB and 10 MiB of random bytes, with `oha` and `curl` commands for HTTP/1.1 and h2c |
@@ -17,7 +28,7 @@ another host; they only fetch from the server that served them.
 | `/private/` | A page behind Basic auth (`demo` / `photon`) |
 | `/demo/` | JSON sample data for the compression demos |
 
-## What the config turns on
+## What the config turns on (yoyo)
 
 [`http-config.json`](http-config.json), relative to what yoyo ran before (`root`, `host`,
 `port` and h2c are unchanged):
@@ -68,8 +79,11 @@ folder `~/photon`, the layout the `photon.service` user unit already uses):
 3. uploads the config as `http-config.json.new`, runs `bin/photon check` on it, and only then
    moves it into place;
 4. restarts the unit (`systemctl --user restart photon`; `--no-restart` skips it);
-5. requests every page from the Mac and checks the statuses, the `server` header, h2c and
-   that the sidecars are served.
+5. requests every page from the Mac and checks the statuses, the `server` header, HTTP/1.1,
+   h2c and that the sidecars are served.
+
+`deploy.sh --target lumen` uploads only `site/` to `/srv/demo` on lumen and runs the checks
+over HTTPS: see [`lumen/README.md`](lumen/README.md).
 
 To go back: `mv site site.demo && mv site.pre-demo site && mv http-config.json.pre-demo
 http-config.json && systemctl --user restart photon` in `~/photon` on yoyo.
@@ -95,3 +109,4 @@ about 12.5 MiB (10 MiB of it is `bench/10m.bin`).
   `..` segment counts as protected.
 - **The browser load test measures the browser's path.** Six connections per host over
   HTTP/1.1 and rounded clocks; use `oha` for capacity.
+- **The live page stops scraping while its tab is hidden.**
