@@ -19,8 +19,9 @@
 #   the photon user unit is restarted. Checks run against http://yoyo.sawfish-byzantine.ts.net:8090.
 #   HTTPS (Tailscale certificate in ~/photon/tls, scripts/linux/tailscale-cert.sh) is on :443 of
 #   the tailnet address. The user unit can bind 443 only because the binary has a file
-#   capability: after replacing ~/photon/bin/photon, run
-#   sudo setcap cap_net_bind_service=+ep ~/photon/bin/photon   (or the restart fails).
+#   capability, which replacing ~/photon/bin/photon drops: every yoyo deploy puts it back
+#   (sudo setcap cap_net_bind_service=+ep) before restarting. After installing a new binary
+#   by hand, run this script (or that setcap) before restarting the unit.
 #
 # lumen (the public droplet; the demo is one virtual host of a server configured elsewhere,
 # see lumen/README.md):
@@ -128,6 +129,9 @@ if [ "$TARGET" = yoyo ]; then
   # Checked under its new name first (same folder, so its relative paths resolve the same way):
   # a config the server would refuse never replaces the one in use.
   "${SSH[@]}" "$DEST_HOST" "cd '$DEST_DIR' && bin/photon check --config http-config.json.new && mv http-config.json.new http-config.json"
+  # :443 needs the binary's file capability, which replacing the binary drops: put it back.
+  echo "==> port 443 capability"
+  "${SSH[@]}" "$DEST_HOST" "/usr/sbin/getcap '$DEST_DIR/bin/photon' | grep -q cap_net_bind_service || sudo -n setcap cap_net_bind_service=+ep '$DEST_DIR/bin/photon'; /usr/sbin/getcap '$DEST_DIR/bin/photon'"
   if [ -n "$RESTART" ]; then
     echo "==> restarting $UNIT"
     "${SSH[@]}" "$DEST_HOST" "systemctl --user restart '$UNIT' && sleep 1 && systemctl --user is-active '$UNIT'"
