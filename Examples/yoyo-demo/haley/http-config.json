@@ -1,0 +1,14 @@
+{
+  "host": "100.122.14.61",
+  "port": 80,
+  "root": "/srv/photon",
+  "statusFile": "/run/photon/status.json",
+  "http2": { "enabled": true, "cleartext": true },
+  "compression": true,
+  "caching": { "maxAge": 60 },
+  "errorPages": { "404": "errors/404.html" },
+  "accessLog": { "path": null, "metrics": "/metrics" },
+  "auth": [
+    { "paths": ["/private"], "realm": "Photon demo", "basic": { "file": "users.htpasswd" } }
+  ]
+}

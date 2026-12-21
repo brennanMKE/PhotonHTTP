@@ -19,6 +19,11 @@
         machine: 'a Raspberry Pi 5 (4 cores, aarch64, Debian 13)',
         network: 'on a private tailnet',
         serves: 'cleartext HTTP/1.1 and HTTP/2 with prior knowledge (h2c); no TLS, so no HTTP/3' };
+    } else if (/^haley(\.|$)/.test(name) || name === '100.122.14.61') {
+      host = { id: 'haley', name: 'haley',
+        machine: 'a Raspberry Pi Zero 2 W (4 × 1 GHz Cortex-A53, 512 MB, aarch64, Debian 13)',
+        network: 'on a private tailnet, over 2.4 GHz Wi-Fi',
+        serves: 'cleartext HTTP/1.1 and HTTP/2 with prior knowledge (h2c), from the PhotonHTTP .deb package' };
     } else if (name === 'photon-demo.sstools.co') {
       host = { id: 'lumen', name: 'lumen',
         machine: 'a DigitalOcean droplet (1 vCPU, 512 MB, x86_64, Ubuntu 24.04)',
@@ -39,7 +44,11 @@
 
   /// What one browser may send from these pages: unbounded-ish on a private host, small on
   /// a public one (a droplet has a monthly transfer quota and one core that others share).
-  P.limits = P.host.limited
+  P.limits = P.host.id === 'haley'
+    ? { requests: 20000, inFlight: 32, bytes: 64 * 1048576,
+        why: 'haley is a Pi Zero 2 W on Wi-Fi that also runs other services, so one run is capped at ' +
+          '20,000 requests, 32 in flight and 64 MiB of responses.' }
+    : P.host.limited
     ? { requests: 5000, inFlight: 16, bytes: 32 * 1048576,
         why: 'This copy runs on a small public server with a monthly transfer quota, so one run is capped at ' +
           '5,000 requests, 16 in flight and 32 MiB of responses.' }

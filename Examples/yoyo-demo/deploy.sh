@@ -1,9 +1,9 @@
 #!/bin/bash
 # Deploys the demo site (this folder) to one of its hosts and checks every page.
 #
-#   Examples/yoyo-demo/deploy.sh [--target yoyo|lumen] [--dry-run] [--no-restart] [--check]
+#   Examples/yoyo-demo/deploy.sh [--target yoyo|lumen|haley] [--dry-run] [--no-restart] [--check]
 #
-#   --target NAME  yoyo (default) or lumen; see below.
+#   --target NAME  yoyo (default), lumen or haley; see below.
 #   --dry-run      Show what rsync would change in the site folder; change nothing on the host.
 #   --no-restart   yoyo only: upload, but leave the running server alone (it reloads what it
 #                  can when the config file changes; listener and protocol keys need a restart).
@@ -25,6 +25,11 @@
 #
 #   Only the site is uploaded: no config, no credentials, no restart (Photon sees changed
 #   files within a second). Checks run against https://photon-demo.sstools.co.
+#
+# haley (a Pi Zero 2 W on the tailnet, running the PhotonHTTP .deb; see haley/README.md):
+#
+#   /srv/photon/                replaced by site/ (rsync --delete); no config, no restart.
+#   Checks run against http://haley.sawfish-byzantine.ts.net.
 #
 # Environment: DEPLOY_HOST, DEPLOY_DIR, DEPLOY_URL and (yoyo) DEPLOY_UNIT replace the target's
 # defaults.
@@ -64,7 +69,12 @@ case "$TARGET" in
     SITE_DIR="${DEPLOY_DIR:-/srv/demo}"
     URL="${DEPLOY_URL:-https://photon-demo.sstools.co}"
     SSH=(ssh -4 -o BatchMode=yes -o ConnectTimeout=15) ;;
-  *) echo "unknown target: $TARGET (yoyo or lumen)" >&2; exit 64 ;;
+  haley)
+    DEST_HOST="${DEPLOY_HOST:-haley}"
+    SITE_DIR="${DEPLOY_DIR:-/srv/photon}"
+    URL="${DEPLOY_URL:-http://haley.sawfish-byzantine.ts.net}"
+    SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15) ;;
+  *) echo "unknown target: $TARGET (yoyo, lumen or haley)" >&2; exit 64 ;;
 esac
 UNIT="${DEPLOY_UNIT:-photon}"
 
@@ -143,7 +153,7 @@ check /private/ 200 -u demo:photon
 check /no/such/page 404
 # lumen's config has no errorPages (its other site has no errors/404.html), so it sends
 # Photon's generated page there.
-if [ "$TARGET" = yoyo ]; then
+if [ "$TARGET" != lumen ]; then
   curl -s -m 20 "$URL/no/such/page" | grep -q 'nothing at this path' || { echo "  the 404 page is not the site's errors/404.html" >&2; failed=1; }
 fi
 check /http-config.json 403

@@ -99,8 +99,8 @@
   const LIMITS = P.limits;
   $('#total').max = LIMITS.requests;
   $('#concurrency').max = LIMITS.inFlight;
-  if (P.host.limited) {
-    $('#total').value = 1000;
+  if (LIMITS.why) {
+    $('#total').value = Math.min(Number($('#total').value) || 1000, P.host.limited ? 1000 : 5000);
     $('#cap').textContent = LIMITS.why + ' Larger files get fewer requests.';
     $('#cap').hidden = false;
   }
