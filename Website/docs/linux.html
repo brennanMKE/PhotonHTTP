@@ -49,6 +49,7 @@
 <li><a href="index.html">Documentation</a></li>
 <li><a href="getting-started.html">Getting started</a></li>
 <li><a href="overview.html">Overview and architecture</a></li>
+<li><a href="install.html">Install</a></li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a></li>
 <li><a href="linux.html" aria-current="page">Running on Linux</a></li>
 <li><a href="static-sites.html">Static websites</a></li>
@@ -72,6 +73,7 @@
   <main class="prose" id="main">
 <h1 id="running-on-linux">Running on Linux</h1>
 <details class="toc"><summary>On this page</summary><ul>
+<li><a href="#install">Install</a></li>
 <li><a href="#what-works">What works</a></li>
 <li><a href="#two-ways-to-build">Two ways to build</a></li>
 <li><a href="#https-with-certbot">HTTPS with certbot</a></li>
@@ -85,6 +87,13 @@ HTTP/3 runs on <a href="https://github.com/ngtcp2/ngtcp2" rel="noopener">ngtcp2<
 over OpenSSL 3.5's QUIC TLS API (#0162). Certificates come from <code>tls.acme</code> or certbot.
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.</p>
+<h2 id="install"><a class="anchor" href="#install" aria-hidden="true">#</a>Install</h2>
+<p>On Ubuntu 24.04+, Debian 13+ and Fedora 39+ (x86_64 or aarch64), install a release: the
+<code>.deb</code> or <code>.rpm</code> brings a systemd service and <code>/etc/photon/http-config.json</code>; the installer
+script and Homebrew install the binary alone. See <a href="install.html">Install</a>:</p>
+<pre><code class="language-bash">sudo apt install ./photon_0.1.0_amd64.deb &amp;&amp; sudo systemctl enable --now photon
+curl -fsSL https://photon-http.sstools.co/install.sh | bash</code></pre>
+<p>Build it yourself, as below, for older distributions or other build options.</p>
 <h2 id="what-works"><a class="anchor" href="#what-works" aria-hidden="true">#</a>What works</h2>
 <div class="table-wrap"><table><thead><tr><th>Feature</th><th>Linux</th><th>Notes</th></tr></thead><tbody><tr><td>HTTP/1.1 (keep-alive, pipelining, chunked, Range, conditional requests)</td><td>yes</td><td><code>"transport": "bsd"</code> (the default), an epoll event loop</td></tr><tr><td>Static files, <code>sendfile(2)</code>, error pages, virtual hosts, router, auth, access log, reverse proxy</td><td>yes</td><td>Access log <code>"destination": "oslog"</code> writes to stderr</td></tr><tr><td>Compression</td><td>gzip, deflate</td><td>Brotli comes from Apple's libcompression, so responses are not Brotli-encoded (listing <code>"br"</code> warns); <code>.br</code> sidecars are served</td></tr><tr><td><code>photon check</code>, <code>status</code>, <code>reload</code> (SIGHUP), <code>restart</code> (SIGUSR2), SIGTERM/SIGINT drain</td><td>yes</td><td></td></tr><tr><td>Config file watching</td><td>yes</td><td></td></tr><tr><td>TLS (HTTPS), HTTP/2 by ALPN</td><td>yes</td><td>System OpenSSL 3 (<code>libssl-dev</code> to build); TLS 1.2 and 1.3; PEM (<code>tls.identity</code> + <code>tls.key</code>) or PKCS#12; SIGHUP swaps the certificate</td></tr><tr><td>HTTP/3</td><td>yes</td><td>ngtcp2 + OpenSSL 3.5 or later (#0162); same <code>http3</code> config as macOS, UDP on the TLS port, <code>Alt-Svc</code> on HTTPS. With an older OpenSSL the build still works and <code>http3</code> fails at startup with a message. Not in the static binary (no OpenSSL)</td></tr><tr><td><code>tls.acme</code></td><td>yes</td><td>OpenSSL backend (#0165): P-256/RSA-2048 keys, HTTP-01 on the cleartext port. A private CA's <code>caCertificates</code> are checked in process over OpenSSL; Let's Encrypt uses <code>URLSession</code> and the system CA bundle (<code>ca-certificates</code>). <code>startup: "wait"</code> needs a graceful restart, which cannot share a port on Linux yet. Not in builds without the <code>OpenSSL</code> trait (the static binary): rejected at startup</td></tr><tr><td><code>"transport": "nw"</code></td><td>no</td><td>Network.framework only</td></tr><tr><td><code>sws-bench</code></td><td>no</td><td>Its load client uses Network.framework (#0156)</td></tr></tbody></table></div>
 <h2 id="two-ways-to-build"><a class="anchor" href="#two-ways-to-build" aria-hidden="true">#</a>Two ways to build</h2>

@@ -27,31 +27,22 @@ compression, logs or more than one site.
 
 ## Install
 
-One command clones [the repository](https://github.com/brennanMKE/PhotonHTTP), builds a
-release binary with your Swift toolchain and installs `photon` to `/usr/local/bin`, which is on
-every Mac's default `PATH`. Only the final copy uses sudo, and only when `/usr/local/bin` is not
-writable: the installer says so and asks for your password. It never edits your shell files.
+One command downloads the release binary for your Mac or Linux machine, checks it against the
+release's checksums and installs `photon` to `/usr/local/bin`. Only the final copy uses sudo,
+and only when `/usr/local/bin` is not writable. It never edits your shell files.
 
 ```bash
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
-Pass options after `bash -s --`:
+Or use Homebrew on macOS or Linux:
 
 ```bash
-curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/opt --version main
+brew install brennanMKE/tap/photon
 ```
 
-| Option | Meaning |
-|---|---|
-| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`. A writable `DIR`, such as `~/.local`, needs no sudo |
-| `--version REF` | The git tag or branch to build. Default `main` |
-
-From a checkout of the repository, run the same installer directly:
-
-```bash
-scripts/install.sh
-```
+On Debian, Ubuntu and Fedora servers, the `.deb` and `.rpm` packages also install a systemd
+service. Options, packages, tarballs and building from source: [Install](https://photon-http.sstools.co/docs/install.md).
 
 Check that your shell finds it:
 
@@ -299,6 +290,127 @@ executable maps SIGINT and SIGTERM to that drain. See
 
 ---
 
+<!-- Source: https://photon-http.sstools.co/docs/install.md (HTML: https://photon-http.sstools.co/docs/install.html) -->
+
+# Install
+
+Every [release](https://github.com/brennanMKE/PhotonHTTP/releases) has ready-made binaries
+for macOS and Linux, so you don't need a Swift toolchain. Pick one of these:
+
+| Method | Platforms | What you get |
+|---|---|---|
+| [Installer script](#installer-script) | macOS 15+, Linux x86_64/aarch64 | `photon` in `/usr/local/bin` |
+| [Homebrew](#homebrew) | macOS, Linux | `photon` on Homebrew's `PATH`, updated by `brew upgrade` |
+| [.deb or .rpm package](#debian-ubuntu-and-fedora-packages) | Ubuntu 24.04+, Debian 13+, Fedora 39+ | `/usr/bin/photon`, a systemd service, `/etc/photon/http-config.json` |
+| [Release tarball](#release-tarballs) | macOS, Linux | the binary, to put anywhere |
+| [From source](#from-source) | macOS, Linux | a build with the traits you choose |
+
+Check the install with `photon --version`.
+
+## Installer script
+
+```bash
+curl -fsSL https://photon-http.sstools.co/install.sh | bash
+```
+
+The installer downloads the binary for your machine from the latest GitHub release, checks it
+against the release's `SHA256SUMS`, and installs it to `/usr/local/bin/photon`. Only the final
+copy uses `sudo`, and only when `/usr/local/bin` is not writable; it says so and asks for your
+password. It never edits your shell files. Pass options after `bash -s --`:
+
+```bash
+curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/.local --version 0.1.0
+```
+
+| Option | Meaning |
+|---|---|
+| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`; a writable `DIR` (e.g. `~/.local`) needs no `sudo`. If `DIR/bin` is not on your `PATH`, the installer prints the `export` line to add |
+| `--version VER` | The release to install (default: the latest). With `--source`, the git tag or branch to build (default `main`) |
+| `--source` | Build from source with your Swift toolchain instead of downloading (macOS) |
+
+Run it again to update. Uninstall with `sudo rm /usr/local/bin/photon`.
+
+## Homebrew
+
+```bash
+brew install brennanMKE/tap/photon
+```
+
+The formula installs the release binary on macOS (Apple Silicon and Intel) and Linux. Update
+with `brew upgrade photon`.
+
+## Debian, Ubuntu and Fedora packages
+
+Download the package for your architecture from the
+[release page](https://github.com/brennanMKE/PhotonHTTP/releases/latest), then:
+
+```bash
+sudo apt install ./photon_0.1.0_amd64.deb      # Debian, Ubuntu (arm64: photon_0.1.0_arm64.deb)
+sudo dnf install ./photon-0.1.0-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.0-1.aarch64.rpm)
+```
+
+The package installs:
+
+| Path | What |
+|---|---|
+| `/usr/bin/photon` | The server and its control commands |
+| `/usr/lib/systemd/system/photon.service` | A systemd service running as the `photon` user, with only the right to bind ports below 1024 |
+| `/etc/photon/http-config.json` | The config: `/srv/photon` on port 80, IPv4 and IPv6. An upgrade keeps your edits |
+| `/srv/photon/index.html` | A welcome page, created only if `/srv/photon` does not exist |
+
+The service is not started on install. Start it, and enable it at boot, with:
+
+```bash
+sudo systemctl enable --now photon
+curl -I http://localhost/
+```
+
+After editing the config, check it, then reload or restart:
+
+```bash
+photon check --config /etc/photon/http-config.json
+sudo systemctl reload photon        # SIGHUP: config and TLS files
+sudo photon restart --config /etc/photon/http-config.json   # keys that need a restart, without dropping connections
+```
+
+An upgrade restarts a running service. Removing the package stops and disables it, and leaves
+`/etc/photon` and `/srv/photon` in place. For HTTPS, see [Running on Linux](https://photon-http.sstools.co/docs/linux.md#https-with-certbot)
+or add `tls.acme` ([ACME](https://photon-http.sstools.co/docs/acme.md)).
+
+The Linux binaries need glibc 2.38 or later and the system's libcurl, which the packages
+depend on. For older distributions, [build from source](https://photon-http.sstools.co/docs/linux.md#two-ways-to-build).
+
+## Release tarballs
+
+Each release has `photon-VERSION-PLATFORM.tar.gz` for `macos-universal`, `linux-x86_64` and
+`linux-aarch64`, and a `SHA256SUMS` file:
+
+```bash
+curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/photon-0.1.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS     # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar -xzf photon-0.1.0-linux-x86_64.tar.gz
+sudo install -m 755 photon-0.1.0-linux-x86_64/photon /usr/local/bin/photon
+```
+
+The macOS binary runs on Apple Silicon and Intel. Downloaded with a browser, macOS may refuse
+to open it until you remove the quarantine flag:
+`xattr -d com.apple.quarantine photon` (`curl`, the installer and Homebrew don't set it).
+
+## From source
+
+```bash
+git clone https://github.com/brennanMKE/PhotonHTTP.git && cd PhotonHTTP
+swift build -c release --product photon      # macOS 15+, Swift 6.4
+.build/release/photon --version
+```
+
+Build from source for the `NGTCP2` trait on macOS (Photon's own HTTP/3 engines, see
+[HTTP/3](https://photon-http.sstools.co/docs/http3.md)), or for Linux distributions older than glibc 2.38 ([Running on Linux](https://photon-http.sstools.co/docs/linux.md)).
+
+
+---
+
 <!-- Source: https://photon-http.sstools.co/docs/running-on-a-mac.md (HTML: https://photon-http.sstools.co/docs/running-on-a-mac.html) -->
 
 # Running on a Mac
@@ -309,20 +421,10 @@ executable maps SIGINT and SIGTERM to that drain. See
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
-The installer clones the repository, builds a release `photon` with your Swift toolchain (as
-you) and installs it to `/usr/local/bin/photon`, which is on every Mac's default `PATH`. Only
-the final copy uses `sudo`, and only when `/usr/local/bin` is not writable; it says so and asks
-for your password. It never edits your shell files. Options (after `bash -s --`):
-
-| Option | Meaning |
-|---|---|
-| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`; a writable `DIR` (e.g. `~/.local`) needs no `sudo`. If `DIR/bin` is not on your `PATH`, the installer prints the `export` line to add |
-| `--version REF` | Git tag or branch to build (default `main`) |
-
-From a checkout, `scripts/install.sh` builds and installs that checkout. Run the installer
-again to update. Uninstall with `sudo rm /usr/local/bin/photon`.
-
-Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org).
+The installer downloads the release binary (Apple Silicon and Intel), checks its checksum and
+installs it to `/usr/local/bin/photon`, using `sudo` for the copy only when that folder is not
+writable. Homebrew works too: `brew install brennanMKE/tap/photon`. Options, packages and
+tarballs are in [Install](https://photon-http.sstools.co/docs/install.md). Uninstall with `sudo rm /usr/local/bin/photon`.
 
 ### Build by hand
 
@@ -1035,6 +1137,19 @@ HTTP/3 runs on [ngtcp2](https://github.com/ngtcp2/ngtcp2) (MIT, vendored in `Sou
 over OpenSSL 3.5's QUIC TLS API (#0162). Certificates come from `tls.acme` or certbot.
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.
+
+## Install
+
+On Ubuntu 24.04+, Debian 13+ and Fedora 39+ (x86_64 or aarch64), install a release: the
+`.deb` or `.rpm` brings a systemd service and `/etc/photon/http-config.json`; the installer
+script and Homebrew install the binary alone. See [Install](https://photon-http.sstools.co/docs/install.md):
+
+```bash
+sudo apt install ./photon_0.1.0_amd64.deb && sudo systemctl enable --now photon
+curl -fsSL https://photon-http.sstools.co/install.sh | bash
+```
+
+Build it yourself, as below, for older distributions or other build options.
 
 ## What works
 

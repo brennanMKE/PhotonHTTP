@@ -7,6 +7,19 @@ over OpenSSL 3.5's QUIC TLS API (#0162). Certificates come from `tls.acme` or ce
 It is tested on a Raspberry Pi 5 (aarch64, Debian 13, Swift 6.4.3) and cross-compiled from a
 Mac with the Swift Static Linux SDK.
 
+## Install
+
+On Ubuntu 24.04+, Debian 13+ and Fedora 39+ (x86_64 or aarch64), install a release: the
+`.deb` or `.rpm` brings a systemd service and `/etc/photon/http-config.json`; the installer
+script and Homebrew install the binary alone. See [Install](https://photon-http.sstools.co/docs/install.md):
+
+```bash
+sudo apt install ./photon_0.1.0_amd64.deb && sudo systemctl enable --now photon
+curl -fsSL https://photon-http.sstools.co/install.sh | bash
+```
+
+Build it yourself, as below, for older distributions or other build options.
+
 ## What works
 
 | Feature | Linux | Notes |

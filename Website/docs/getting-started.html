@@ -49,6 +49,7 @@
 <li><a href="index.html">Documentation</a></li>
 <li><a href="getting-started.html" aria-current="page">Getting started</a></li>
 <li><a href="overview.html">Overview and architecture</a></li>
+<li><a href="install.html">Install</a></li>
 <li><a href="running-on-a-mac.html">Running on a Mac</a></li>
 <li><a href="linux.html">Running on Linux</a></li>
 <li><a href="static-sites.html">Static websites</a></li>
@@ -92,16 +93,14 @@ HTTP/3 engines (one per core), build with the <code>NGTCP2</code> package trait 
 <code>openssl@3</code> instead: see <a href="http3.html#quic-engines-on-macos" rel="noopener">HTTP/3</a>.</li>
 </ul>
 <h2 id="install"><a class="anchor" href="#install" aria-hidden="true">#</a>Install</h2>
-<p>One command clones <a href="https://github.com/brennanMKE/PhotonHTTP" rel="noopener">the repository</a>, builds a
-release binary with your Swift toolchain and installs <code>photon</code> to <code>/usr/local/bin</code>, which is on
-every Mac's default <code>PATH</code>. Only the final copy uses sudo, and only when <code>/usr/local/bin</code> is not
-writable: the installer says so and asks for your password. It never edits your shell files.</p>
+<p>One command downloads the release binary for your Mac or Linux machine, checks it against the
+release's checksums and installs <code>photon</code> to <code>/usr/local/bin</code>. Only the final copy uses sudo,
+and only when <code>/usr/local/bin</code> is not writable. It never edits your shell files.</p>
 <pre><code class="language-bash">curl -fsSL https://photon-http.sstools.co/install.sh | bash</code></pre>
-<p>Pass options after <code>bash -s --</code>:</p>
-<pre><code class="language-bash">curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/opt --version main</code></pre>
-<div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--prefix DIR</code></td><td>Install to <code>DIR/bin</code> instead of <code>/usr/local/bin</code>. A writable <code>DIR</code>, such as <code>~/.local</code>, needs no sudo</td></tr><tr><td><code>--version REF</code></td><td>The git tag or branch to build. Default <code>main</code></td></tr></tbody></table></div>
-<p>From a checkout of the repository, run the same installer directly:</p>
-<pre><code class="language-bash">scripts/install.sh</code></pre>
+<p>Or use Homebrew on macOS or Linux:</p>
+<pre><code class="language-bash">brew install brennanMKE/tap/photon</code></pre>
+<p>On Debian, Ubuntu and Fedora servers, the <code>.deb</code> and <code>.rpm</code> packages also install a systemd
+service. Options, packages, tarballs and building from source: <a href="install.html">Install</a>.</p>
 <p>Check that your shell finds it:</p>
 <pre><code class="language-bash">photon --help</code></pre>
 <p>If it says <code>command not found</code>, the install folder is not on your <code>PATH</code> (only possible with

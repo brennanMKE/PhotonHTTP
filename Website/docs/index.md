@@ -9,6 +9,7 @@ How PhotonHTTP is put together, how to pick the parts you need, how to run it on
 
 ## Run a site
 
+- [Install](https://photon-http.sstools.co/docs/install.md): The installer script, Homebrew, .deb and .rpm packages with a systemd service, release tarballs and checksums, and building from source.
 - [Running on a Mac](https://photon-http.sstools.co/docs/running-on-a-mac.md): The photon command line and control commands, the complete http-config.json reference, certificates, public binding, LaunchAgents, logs, reload, restart and shutdown.
 - [Running on Linux](https://photon-http.sstools.co/docs/linux.md): What works on Linux, building a static or an Ubuntu binary from the Mac, HTTPS and HTTP/3 with certbot, firewalls, systemd, tests.
 - [Static websites](https://photon-http.sstools.co/docs/static-sites.md): StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.

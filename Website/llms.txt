@@ -4,7 +4,7 @@
 
 - Platforms: macOS 15 or later and Linux (tested on a Raspberry Pi 5, aarch64, Debian 13, and Ubuntu 24.04 x86_64). Building needs a Swift 6.4 toolchain (Xcode or swift.org).
 - Dependencies: the default macOS build has no package dependencies (system frameworks only; HTTP/3 on Network.framework's QUIC, one core). HTTP/3 on Photon's own QUIC engines (one per core, faster than nginx on the Mac) uses ngtcp2, vendored as C in the repository, and OpenSSL 3.5's QUIC TLS API: on macOS opt in with `swift build --traits default,NGTCP2` and Homebrew `openssl@3`; on Linux it is how HTTP/3 works, over the system OpenSSL 3.5 (Debian 13) or one linked statically by `scripts/linux/build-ubuntu.sh` (Ubuntu 24.04). TLS on Linux uses the system OpenSSL 3.
-- Install on macOS (builds the default configuration from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): `curl -fsSL https://photon-http.sstools.co/install.sh | bash` (options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).
+- Install on macOS or Linux (downloads the release binary, checks SHA256SUMS, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): `curl -fsSL https://photon-http.sstools.co/install.sh | bash` (options `--prefix DIR`, `--version VER`, `--source`). Homebrew: `brew install brennanMKE/tap/photon`. Debian/Ubuntu/Fedora: the `.deb`/`.rpm` on the GitHub release page install a systemd service.
 - Serve a folder as a static website: `photon serve [DIR] [--port PORT] [--host HOST]` (defaults: current directory, port 8080, host 127.0.0.1; prints `listening 127.0.0.1:8080`).
 - Everything else (TLS, HTTP/2, HTTP/3, compression, logs, virtual hosts, auth, reverse proxy) is configured in `http-config.json` and run with `photon --config http-config.json`.
 - Source code: https://github.com/brennanMKE/PhotonHTTP
@@ -16,6 +16,7 @@
 
 ## Run a site
 
+- [Install](https://photon-http.sstools.co/docs/install.md): The installer script, Homebrew, .deb and .rpm packages with a systemd service, release tarballs and checksums, and building from source.
 - [Running on a Mac](https://photon-http.sstools.co/docs/running-on-a-mac.md): The photon command line and control commands, the complete http-config.json reference, certificates, public binding, LaunchAgents, logs, reload, restart and shutdown.
 - [Running on Linux](https://photon-http.sstools.co/docs/linux.md): What works on Linux, building a static or an Ubuntu binary from the Mac, HTTPS and HTTP/3 with certbot, firewalls, systemd, tests.
 - [Static websites](https://photon-http.sstools.co/docs/static-sites.md): StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.

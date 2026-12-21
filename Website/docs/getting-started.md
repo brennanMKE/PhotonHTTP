@@ -16,31 +16,22 @@ compression, logs or more than one site.
 
 ## Install
 
-One command clones [the repository](https://github.com/brennanMKE/PhotonHTTP), builds a
-release binary with your Swift toolchain and installs `photon` to `/usr/local/bin`, which is on
-every Mac's default `PATH`. Only the final copy uses sudo, and only when `/usr/local/bin` is not
-writable: the installer says so and asks for your password. It never edits your shell files.
+One command downloads the release binary for your Mac or Linux machine, checks it against the
+release's checksums and installs `photon` to `/usr/local/bin`. Only the final copy uses sudo,
+and only when `/usr/local/bin` is not writable. It never edits your shell files.
 
 ```bash
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
-Pass options after `bash -s --`:
+Or use Homebrew on macOS or Linux:
 
 ```bash
-curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/opt --version main
+brew install brennanMKE/tap/photon
 ```
 
-| Option | Meaning |
-|---|---|
-| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`. A writable `DIR`, such as `~/.local`, needs no sudo |
-| `--version REF` | The git tag or branch to build. Default `main` |
-
-From a checkout of the repository, run the same installer directly:
-
-```bash
-scripts/install.sh
-```
+On Debian, Ubuntu and Fedora servers, the `.deb` and `.rpm` packages also install a systemd
+service. Options, packages, tarballs and building from source: [Install](https://photon-http.sstools.co/docs/install.md).
 
 Check that your shell finds it:
 

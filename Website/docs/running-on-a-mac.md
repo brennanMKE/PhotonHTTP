@@ -6,20 +6,10 @@
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
-The installer clones the repository, builds a release `photon` with your Swift toolchain (as
-you) and installs it to `/usr/local/bin/photon`, which is on every Mac's default `PATH`. Only
-the final copy uses `sudo`, and only when `/usr/local/bin` is not writable; it says so and asks
-for your password. It never edits your shell files. Options (after `bash -s --`):
-
-| Option | Meaning |
-|---|---|
-| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`; a writable `DIR` (e.g. `~/.local`) needs no `sudo`. If `DIR/bin` is not on your `PATH`, the installer prints the `export` line to add |
-| `--version REF` | Git tag or branch to build (default `main`) |
-
-From a checkout, `scripts/install.sh` builds and installs that checkout. Run the installer
-again to update. Uninstall with `sudo rm /usr/local/bin/photon`.
-
-Requirements: macOS 15 or later and a Swift 6.4 toolchain (Xcode or swift.org).
+The installer downloads the release binary (Apple Silicon and Intel), checks its checksum and
+installs it to `/usr/local/bin/photon`, using `sudo` for the copy only when that folder is not
+writable. Homebrew works too: `brew install brennanMKE/tap/photon`. Options, packages and
+tarballs are in [Install](https://photon-http.sstools.co/docs/install.md). Uninstall with `sudo rm /usr/local/bin/photon`.
 
 ### Build by hand
 
