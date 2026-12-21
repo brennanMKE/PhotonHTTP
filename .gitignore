@@ -12,3 +12,4 @@ Examples/*/.build/
 /Root/acme/
 /Benchmarks/*/.build/
 /Benchmarks/*/Package.resolved
+/dist/

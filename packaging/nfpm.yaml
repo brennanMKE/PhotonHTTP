@@ -1,0 +1,49 @@
+# nfpm config for the PhotonHTTP .deb and .rpm (#0254). scripts/release/build-artifacts.sh sets
+# PHOTON_VERSION, PHOTON_ARCH (amd64/arm64) and PHOTON_BINARY.
+name: photon
+arch: ${PHOTON_ARCH}
+platform: linux
+version: ${PHOTON_VERSION}
+section: web
+priority: optional
+maintainer: Brennan Stehling <brennanMKE@users.noreply.github.com>
+description: |
+  PhotonHTTP web server: static sites, reverse proxy, HTTP/1.1, HTTP/2 and HTTP/3,
+  TLS with ACME, virtual hosts and graceful reloads, in one binary.
+vendor: PhotonHTTP
+homepage: https://photon-http.sstools.co
+license: MIT
+contents:
+  - src: ${PHOTON_BINARY}
+    dst: /usr/bin/photon
+    file_info: { mode: 0755 }
+  - src: packaging/linux/photon.service
+    dst: /usr/lib/systemd/system/photon.service
+    file_info: { mode: 0644 }
+  - src: packaging/linux/http-config.json
+    dst: /etc/photon/http-config.json
+    type: config|noreplace
+    file_info: { mode: 0644 }
+  - src: packaging/linux/index.html
+    dst: /usr/share/photon/index.html
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/photon/LICENSE
+    file_info: { mode: 0644 }
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh
+  postremove: packaging/linux/postremove.sh
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.38)
+      - libcurl4t64 | libcurl4
+      - zlib1g
+      - libstdc++6
+  rpm:
+    depends:
+      - glibc >= 2.38
+      - libcurl
+      - zlib
+      - libstdc++

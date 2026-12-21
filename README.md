@@ -33,10 +33,11 @@ Swift server.
 
 ## Quick start
 
-Install (builds from source and installs `/usr/local/bin/photon`; asks for your password if that folder needs `sudo`):
+Install the release binary for macOS or Linux to `/usr/local/bin/photon` (asks for your password if that folder needs `sudo`), or use Homebrew, or the `.deb`/`.rpm` packages with a systemd service ([Install](docs/guide/install.md)):
 
 ```bash
-curl -fsSL https://photon-http.sstools.co/install.sh | bash     # or scripts/install.sh from a checkout
+curl -fsSL https://photon-http.sstools.co/install.sh | bash
+brew install brennanMKE/tap/photon                              # macOS and Linux
 ```
 
 Serve a folder as a website, with `index.html` for `/` and every directory:

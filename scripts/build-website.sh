@@ -42,6 +42,7 @@ PAGES = [
     ("index", "Documentation", "Guides for running PhotonHTTP on a Mac or on Linux and building your own server from its components.", None, "inline"),
     ("getting-started", "Getting started", "Install the photon command with one line and serve any folder as a static website with photon serve.", "Start here", "inline"),
     ("overview", "Overview and architecture", "Core and optional components, HTTP/1.1, HTTP/2 and HTTP/3, the transports, the concurrency model and the handler chain.", "Start here", "guide"),
+    ("install", "Install", "The installer script, Homebrew, .deb and .rpm packages with a systemd service, release tarballs and checksums, and building from source.", "Run a site", "guide"),
     ("running-on-a-mac", "Running on a Mac", "The photon command line and control commands, the complete http-config.json reference, certificates, public binding, LaunchAgents, logs, reload, restart and shutdown.", "Run a site", "guide"),
     ("linux", "Running on Linux", "What works on Linux, building a static or an Ubuntu binary from the Mac, HTTPS and HTTP/3 with certbot, firewalls, systemd, tests.", "Run a site", "guide"),
     ("static-sites", "Static websites", "StaticFiles, caching and conditional requests, Range, error pages, compression, virtual hosts and authentication.", "Run a site", "guide"),
@@ -81,31 +82,22 @@ compression, logs or more than one site.
 
 ## Install
 
-One command clones [the repository](https://github.com/brennanMKE/PhotonHTTP), builds a
-release binary with your Swift toolchain and installs `photon` to `/usr/local/bin`, which is on
-every Mac's default `PATH`. Only the final copy uses sudo, and only when `/usr/local/bin` is not
-writable: the installer says so and asks for your password. It never edits your shell files.
+One command downloads the release binary for your Mac or Linux machine, checks it against the
+release's checksums and installs `photon` to `/usr/local/bin`. Only the final copy uses sudo,
+and only when `/usr/local/bin` is not writable. It never edits your shell files.
 
 ```bash
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
-Pass options after `bash -s --`:
+Or use Homebrew on macOS or Linux:
 
 ```bash
-curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/opt --version main
+brew install brennanMKE/tap/photon
 ```
 
-| Option | Meaning |
-|---|---|
-| `--prefix DIR` | Install to `DIR/bin` instead of `/usr/local/bin`. A writable `DIR`, such as `~/.local`, needs no sudo |
-| `--version REF` | The git tag or branch to build. Default `main` |
-
-From a checkout of the repository, run the same installer directly:
-
-```bash
-scripts/install.sh
-```
+On Debian, Ubuntu and Fedora servers, the `.deb` and `.rpm` packages also install a systemd
+service. Options, packages, tarballs and building from source: [Install](install.md).
 
 Check that your shell finds it:
 
@@ -665,9 +657,10 @@ llms = ["# PhotonHTTP", "", f"> {SUMMARY}", "",
         "with `swift build --traits default,NGTCP2` and Homebrew `openssl@3`; on Linux it is how HTTP/3 works, over the "
         "system OpenSSL 3.5 (Debian 13) or one linked statically by `scripts/linux/build-ubuntu.sh` (Ubuntu 24.04). "
         "TLS on Linux uses the system OpenSSL 3.",
-        "- Install on macOS (builds the default configuration from source, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): "
+        "- Install on macOS or Linux (downloads the release binary, checks SHA256SUMS, installs `photon` to `/usr/local/bin`, using sudo for the copy only when needed): "
         "`curl -fsSL https://photon-http.sstools.co/install.sh | bash` "
-        "(options `--prefix DIR`, `--version REF`; from a checkout, `scripts/install.sh`).",
+        "(options `--prefix DIR`, `--version VER`, `--source`). Homebrew: `brew install brennanMKE/tap/photon`. "
+        "Debian/Ubuntu/Fedora: the `.deb`/`.rpm` on the GitHub release page install a systemd service.",
         "- Serve a folder as a static website: `photon serve [DIR] [--port PORT] [--host HOST]` "
         "(defaults: current directory, port 8080, host 127.0.0.1; prints `listening 127.0.0.1:8080`).",
         "- Everything else (TLS, HTTP/2, HTTP/3, compression, logs, virtual hosts, auth, reverse proxy) "

@@ -1,0 +1,6 @@
+{
+  "host": "::",
+  "port": 80,
+  "root": "/srv/photon",
+  "statusFile": "/run/photon/status.json"
+}
