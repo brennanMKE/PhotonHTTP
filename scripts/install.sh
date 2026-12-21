@@ -22,7 +22,7 @@
 set -euo pipefail
 
 REPO="https://github.com/brennanMKE/PhotonHTTP.git"
-RELEASES="https://github.com/brennanMKE/PhotonHTTP/releases"
+RELEASES="${PHOTON_INSTALL_RELEASES:-https://github.com/brennanMKE/PhotonHTTP/releases}"   # override: tests
 PREFIX="/usr/local"
 VERSION=""
 FROM_SOURCE=""

@@ -1,5 +1,5 @@
 # nfpm config for the PhotonHTTP .deb and .rpm (#0254). scripts/release/build-artifacts.sh sets
-# PHOTON_VERSION, PHOTON_ARCH (amd64/arm64) and PHOTON_BINARY.
+# PHOTON_VERSION and PHOTON_ARCH (amd64/arm64) and copies the binary to dist/.nfpm/photon.
 name: photon
 arch: ${PHOTON_ARCH}
 platform: linux
@@ -14,7 +14,7 @@ vendor: PhotonHTTP
 homepage: https://photon-http.sstools.co
 license: MIT
 contents:
-  - src: ${PHOTON_BINARY}
+  - src: dist/.nfpm/photon
     dst: /usr/bin/photon
     file_info: { mode: 0755 }
   - src: packaging/linux/photon.service

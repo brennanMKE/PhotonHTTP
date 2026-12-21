@@ -29,18 +29,18 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 package() {   # package PLATFORM BINARY
     local dir="photon-$VERSION-$1" stage
     stage=$(mktemp -d "${TMPDIR:-/tmp}/photon-release.XXXXXX")
-    mkdir "$stage/$dir"
+    mkdir "$stage/$dir"; chmod 755 "$stage/$dir"
     install -m 755 "$2" "$stage/$dir/photon"
     install -m 644 LICENSE README.md "$stage/$dir/"
-    COPYFILE_DISABLE=1 tar -C "$stage" --uid 0 --gid 0 --uname root --gname root -czf "$OUT/$dir.tar.gz" "$dir"
+    COPYFILE_DISABLE=1 tar -C "$stage" --no-xattrs --no-mac-metadata --no-acls --uid 0 --gid 0 --uname root --gname root -czf "$OUT/$dir.tar.gz" "$dir"
     rm -rf "$stage"
     echo "  $OUT/$dir.tar.gz"
 }
 
 echo "==> macOS (arm64 + x86_64)"
 swift build -c release -j "${JOBS:-2}" --arch arm64 --arch x86_64 --product photon
-MAC=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/photon
-lipo "$MAC" -verify_arch arm64 x86_64
+MAC=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path 2>/dev/null | tail -1)/photon
+archs=$(lipo -archs "$MAC"); [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "macOS binary is $archs, not universal" >&2; exit 1; }
 codesign --force --sign - --options runtime "$MAC"     # ad-hoc: no keychain identity
 [ "$("$MAC" --version)" = "photon $VERSION" ] || { echo "macOS binary reports $("$MAC" --version)" >&2; exit 1; }
 package macos-universal "$MAC"
@@ -53,10 +53,12 @@ for arch in x86_64 aarch64; do
     [ -x "$BIN" ] || { echo "no Linux $arch binary found" >&2; exit 1; }
     package "linux-$arch" "$BIN"
     deb_arch=$([ "$arch" = x86_64 ] && echo amd64 || echo arm64)
+    mkdir -p dist/.nfpm; install -m 755 "$BIN" dist/.nfpm/photon
     for packager in deb rpm; do
-        PHOTON_VERSION="$VERSION" PHOTON_ARCH="$deb_arch" PHOTON_BINARY="$BIN" \
+        PHOTON_VERSION="$VERSION" PHOTON_ARCH="$deb_arch" \
             nfpm package --config packaging/nfpm.yaml --packager "$packager" --target "$OUT/" | sed 's/^/  /'
     done
 done
 
+rm -rf dist/.nfpm
 (cd "$OUT" && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
