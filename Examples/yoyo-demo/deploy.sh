@@ -17,6 +17,10 @@
 #
 #   The first run keeps what was there as http-config.json.pre-demo and site.pre-demo/, and
 #   the photon user unit is restarted. Checks run against http://yoyo.sawfish-byzantine.ts.net:8090.
+#   HTTPS (Tailscale certificate in ~/photon/tls, scripts/linux/tailscale-cert.sh) is on :443 of
+#   the tailnet address. The user unit can bind 443 only because the binary has a file
+#   capability: after replacing ~/photon/bin/photon, run
+#   sudo setcap cap_net_bind_service=+ep ~/photon/bin/photon   (or the restart fails).
 #
 # lumen (the public droplet; the demo is one virtual host of a server configured elsewhere,
 # see lumen/README.md):

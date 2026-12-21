@@ -5,7 +5,7 @@
   "tls": {
     "identity": "tls/cert.pem",
     "key": "tls/key.pem",
-    "port": 8443
+    "port": 443
   },
   "http3": {},
   "http2": {
