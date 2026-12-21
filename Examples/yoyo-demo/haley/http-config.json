@@ -3,12 +3,36 @@
   "port": 80,
   "root": "/srv/photon",
   "statusFile": "/run/photon/status.json",
-  "http2": { "enabled": true, "cleartext": true },
+  "tls": {
+    "identity": "tls/cert.pem",
+    "key": "tls/key.pem",
+    "port": 443
+  },
+  "http3": {},
+  "http2": {
+    "enabled": true,
+    "cleartext": true
+  },
   "compression": true,
-  "caching": { "maxAge": 60 },
-  "errorPages": { "404": "errors/404.html" },
-  "accessLog": { "path": null, "metrics": "/metrics" },
+  "caching": {
+    "maxAge": 60
+  },
+  "errorPages": {
+    "404": "errors/404.html"
+  },
+  "accessLog": {
+    "path": null,
+    "metrics": "/metrics"
+  },
   "auth": [
-    { "paths": ["/private"], "realm": "Photon demo", "basic": { "file": "users.htpasswd" } }
+    {
+      "paths": [
+        "/private"
+      ],
+      "realm": "Photon demo",
+      "basic": {
+        "file": "users.htpasswd"
+      }
+    }
   ]
 }

@@ -76,6 +76,7 @@
 <li><a href="#install">Install</a></li>
 <li><a href="#what-works">What works</a></li>
 <li><a href="#two-ways-to-build">Two ways to build</a></li>
+<li><a href="#https-on-a-tailnet">HTTPS on a tailnet</a></li>
 <li><a href="#https-with-certbot">HTTPS with certbot</a></li>
 <li><a href="#tests-on-linux">Tests on Linux</a></li>
 <li><a href="#running-as-a-service">Running as a service</a></li>
@@ -129,6 +130,15 @@ scripts/linux/test-remote.sh yoyo --filter HTTP1Tests</code></pre>
 <p>The manifest is evaluated on the build host. On a Linux host it leaves out <code>sws-bench</code>. The
 <code>ACME</code> target builds everywhere: with the <code>OpenSSL</code> trait (the default) its crypto is OpenSSL;
 without it (the static binary) it has no crypto backend and <code>tls.acme</code> is rejected at startup.</p>
+<h2 id="https-on-a-tailnet"><a class="anchor" href="#https-on-a-tailnet" aria-hidden="true">#</a>HTTPS on a tailnet</h2>
+<p>A host reachable only on a Tailscale tailnet can't pass certbot's HTTP-01 check, but Tailscale
+issues Let's Encrypt certificates for its <code>MACHINE.TAILNET.ts.net</code> names (turn on HTTPS for the
+tailnet in the admin console first; the names appear in public Certificate Transparency logs).
+<code>scripts/linux/tailscale-cert.sh</code> fetches one into a folder, reloads Photon when it changes,
+and with <code>install</code> adds a daily systemd timer:</p>
+<pre><code class="language-bash">sudo sh scripts/linux/tailscale-cert.sh install haley.example.ts.net /etc/photon/tls root:photon "systemctl reload photon"</code></pre>
+<p>Then name the files in the config, <code>"tls": {"identity": "tls/cert.pem", "key": "tls/key.pem", "port": 443}</code>
+(relative to the config file), add <code>"http3": {}</code>, and restart: adding <code>tls</code> needs a restart.</p>
 <h2 id="https-with-certbot"><a class="anchor" href="#https-with-certbot" aria-hidden="true">#</a>HTTPS with certbot</h2>
 <p>The static binary from the Mac has no TLS, because the Static Linux SDK has no OpenSSL. For HTTPS,
 cross-compile on the Mac for Ubuntu 24.04 (or Debian 13):</p>

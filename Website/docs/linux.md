@@ -93,6 +93,21 @@ The manifest is evaluated on the build host. On a Linux host it leaves out `sws-
 `ACME` target builds everywhere: with the `OpenSSL` trait (the default) its crypto is OpenSSL;
 without it (the static binary) it has no crypto backend and `tls.acme` is rejected at startup.
 
+## HTTPS on a tailnet
+
+A host reachable only on a Tailscale tailnet can't pass certbot's HTTP-01 check, but Tailscale
+issues Let's Encrypt certificates for its `MACHINE.TAILNET.ts.net` names (turn on HTTPS for the
+tailnet in the admin console first; the names appear in public Certificate Transparency logs).
+`scripts/linux/tailscale-cert.sh` fetches one into a folder, reloads Photon when it changes,
+and with `install` adds a daily systemd timer:
+
+```bash
+sudo sh scripts/linux/tailscale-cert.sh install haley.example.ts.net /etc/photon/tls root:photon "systemctl reload photon"
+```
+
+Then name the files in the config, `"tls": {"identity": "tls/cert.pem", "key": "tls/key.pem", "port": 443}`
+(relative to the config file), add `"http3": {}`, and restart: adding `tls` needs a restart.
+
 ## HTTPS with certbot
 
 The static binary from the Mac has no TLS, because the Static Linux SDK has no OpenSSL. For HTTPS,
