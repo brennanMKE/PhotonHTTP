@@ -46,6 +46,18 @@ import Testing
         #expect(server.stderr.contains("serving \(site.path)"), "\(server.stderr)")
     }
 
+    /// #0250: `photon --version` (and `-V`, `version`) prints the release and exits 0.
+    @Test(.timeLimit(.minutes(1)))
+    func versionFlags() async throws {
+        for arguments in [["--version"], ["-V"], ["version"]] {
+            let child = try ParityTests.launch(arguments)
+            defer { child.kill() }
+            #expect(try await child.waitForExit(timeout: .seconds(5)) == 0, "\(arguments)")
+            let line = child.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(line.hasPrefix("photon ") && line.split(separator: ".").count == 3, "\(arguments): \(line)")
+        }
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func usageErrors() async throws {
         for arguments in [["serve", "a", "b"], ["serve", "--config", "x.json"], ["serve", "--bogus"], ["serve", "-x"]] {
