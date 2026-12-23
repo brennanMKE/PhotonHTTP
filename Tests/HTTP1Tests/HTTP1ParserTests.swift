@@ -45,6 +45,17 @@ import HTTPTestSupport
         #expect(head.fields[1].id == .unknown)
     }
 
+    /// #0277: a host can't carry syntax into fields or links built from it.
+    @Test func hostBytes() {
+        for good in ["example.com", "a_b.test:80", "[::1]:8080", "EXAMPLE", "xn--caf-dma.test.", "", "1.2.3.4", "h:"] {
+            #expect(error("GET / HTTP/1.1\r\nHost: \(good)\r\n\r\n") == nil, "\(good)")
+        }
+        for bad in ["a\", for=10.9.9.9;host=\"a", "a\\b", "a b", "a/b", "user@a", "a<b>", "a?b", "a#b", "a\u{E9}"] {
+            #expect(error("GET / HTTP/1.1\r\nHost: \(bad)\r\n\r\n") == .invalidHost, "\(bad)")
+        }
+        #expect(error("GET http://a\"b/ HTTP/1.1\r\nHost: a\r\n\r\n") == .invalidRequestTarget)
+    }
+
     @Test func targetForms() throws {
         let absolute = try #require(head("GET http://example.com:80/p?q=1 HTTP/1.1\r\nHost: x\r\n\r\n"))
         #expect(absolute.form == .absolute)
@@ -54,7 +65,11 @@ import HTTPTestSupport
         #expect(absolute.query == "q=1")
 
         let noPath = try #require(head("GET http://example.com HTTP/1.1\r\nHost: x\r\n\r\n"))
-        #expect(noPath.path == "")
+        #expect(noPath.path == "/")
+        #expect(noPath.query == "")
+        let onlyQuery = try #require(head("GET http://example.com?q HTTP/1.1\r\nHost: x\r\n\r\n"))
+        #expect(onlyQuery.path == "/")
+        #expect(onlyQuery.query == "q")
         #expect(noPath.authority == "example.com")
 
         let connect = try #require(head("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))

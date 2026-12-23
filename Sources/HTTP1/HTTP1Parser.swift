@@ -470,7 +470,8 @@ public struct HTTP1Parser: Sendable {
                 if b == UInt8(ascii: ":") { lastColon = i }
             }
             let portLength = end &- lastColon &- 1
-            guard lastColon > start, portLength >= 1, portLength <= 5 else { return .invalidRequestTarget }
+            guard lastColon > start, portLength >= 1, portLength <= 5,
+                  HTTPFieldValidation.isValidAuthority(bytes.extracting(start..<end)) else { return .invalidRequestTarget }
             for i in (lastColon &+ 1)..<end where !ASCII.isDigit(bytes[i]) { return .invalidRequestTarget }
             head.targetForm = .authority
             head.authority = view(start, end)
@@ -504,11 +505,15 @@ public struct HTTP1Parser: Sendable {
             if bytes[i] == UInt8(ascii: "@") { return .invalidRequestTarget }
             i &+= 1
         }
-        guard i > authorityStart else { return .invalidRequestTarget }
+        guard i > authorityStart, HTTPFieldValidation.isValidAuthority(bytes.extracting(authorityStart..<i))
+        else { return .invalidRequestTarget }
         head.targetForm = .absolute
         head.scheme = view(start, schemeEnd)
         head.authority = view(authorityStart, i)
         splitPathAndQuery(from: i, end: end)
+        // RFC 9112 §3.2.1: an empty path means `/`. Point at the `/` before the authority, so
+        // everything that matches paths sees one (#0279).
+        if head.path.isEmpty { head.path = view(authorityStart &- 1, authorityStart) }
         return nil
     }
 
@@ -530,6 +535,8 @@ public struct HTTP1Parser: Sendable {
     mutating func finishHead(_ buffer: ByteBuffer) -> HTTP1ParseError? {
         if hostCount > 1 { return .multipleHost }
         if hostCount == 0 && head.version == .http1_1 { return .missingHost }
+        if let host = fields.firstIndex(of: .host),
+           !buffer.withSpan(of: fields[host].valueView, { HTTPFieldValidation.isValidAuthority($0) }) { return .invalidHost }
 
         let hasTransferEncoding = fields.contains(.transferEncoding)
         let hasContentLength = fields.contains(.contentLength)

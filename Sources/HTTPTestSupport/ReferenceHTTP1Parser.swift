@@ -246,6 +246,7 @@ public enum ReferenceHTTP1Parser {
         let hosts = fields.filter { $0.name.lowercased() == "host" }.count
         if hosts > 1 { return bad }
         if hosts == 0 && head.version == .http1_1 { return bad }
+        if let host = fields.first(where: { $0.name.lowercased() == "host" }), !isAuthority(host.value) { return bad }
 
         // Framing (RFC 9112 §6.1, §6.3).
         let te = fields.filter { $0.name.lowercased() == "transfer-encoding" }
@@ -324,7 +325,7 @@ public enum ReferenceHTTP1Parser {
                   let colon = target.lastIndex(of: ":") else { return nil }
             let host = target[..<colon]
             let port = target[target.index(after: colon)...]
-            guard !host.isEmpty, (1...5).contains(port.count),
+            guard !host.isEmpty, isAuthority(target), (1...5).contains(port.count),
                   port.unicodeScalars.allSatisfy(isDigit) else { return nil }
             head.form = .authority
             head.authority = target
@@ -353,11 +354,19 @@ public enum ReferenceHTTP1Parser {
         let rest = target.dropFirst(schemeLength + 3)
         let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" }) ?? rest.endIndex
         let authority = rest[..<authorityEnd]
-        guard !authority.isEmpty, !authority.contains("@") else { return nil }
+        guard !authority.isEmpty, isAuthority(authority) else { return nil }
         head.form = .absolute
         head.scheme = String(scheme)
         head.authority = String(authority)
         setPathAndQuery(rest[authorityEnd...])
+        if head.path.isEmpty { head.path = "/" }     // RFC 9112 §3.2.1
         return head
+    }
+}
+
+/// Whether `text` holds only characters of a host and port (#0277).
+private func isAuthority(_ text: some StringProtocol) -> Bool {
+    text.unicodeScalars.allSatisfy {
+        ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "-._~%!$&'()*+,;=:[]".unicodeScalars.contains($0)
     }
 }

@@ -43,7 +43,11 @@ public struct PseudoHeaderValidator: Sendable {
         case invalidStatus
         /// A field name with uppercase letters or non-token bytes.
         case invalidFieldName
-        /// A field value with CR, LF, NUL or surrounding whitespace.
+        /// `:path` neither starts with `/` nor is `*`, or has a byte outside 0x21-0x7E.
+        case invalidPath
+        /// `:authority` or `host` has a byte that can't be in a host and port.
+        case invalidAuthority
+        /// A field value with a control byte or surrounding whitespace.
         case invalidFieldValue
         /// A connection-specific field (`connection`, `keep-alive`, `proxy-connection`,
         /// `transfer-encoding`, `upgrade`).
@@ -93,6 +97,7 @@ public struct PseudoHeaderValidator: Sendable {
         case .te:
             return ASCII.equals(value, "trailers") ? nil : .invalidTE
         case .host:
+            guard HTTPFieldValidation.isValidAuthority(value) else { return .invalidAuthority }
             sawHost = true
         default:
             break
@@ -118,9 +123,15 @@ public struct PseudoHeaderValidator: Sendable {
         case (.request, .pseudoMethod):
             guard let method = HTTPMethod(value) else { return .invalidMethod }
             self.method = method
+        case (.request, .pseudoAuthority):
+            guard HTTPFieldValidation.isValidAuthority(value) else { return .invalidAuthority }
         case (.request, .pseudoPath):
             guard !value.isEmpty else { return .emptyPath }
             pathIsAsterisk = value.count == 1 && value[0] == UInt8(ascii: "*")
+            // #0278: the bytes and forms the HTTP/1.1 parser accepts, so no component (or
+            // upstream) sees a target over HTTP/2 or HTTP/3 that HTTP/1.1 would refuse.
+            guard pathIsAsterisk || value[0] == UInt8(ascii: "/") else { return .invalidPath }
+            for i in value.indices where value[i] &- 0x21 >= 0x5E { return .invalidPath }
         default:
             break
         }
@@ -153,16 +164,13 @@ public struct PseudoHeaderValidator: Sendable {
         }
     }
 
-    /// RFC 9113 §8.2.1: no CR, LF or NUL, and no leading or trailing SP / HTAB.
+    /// RFC 9113 §8.2.1: no leading or trailing SP / HTAB; and as over HTTP/1.1, no CR, LF, NUL or
+    /// other control byte (RFC 9110 §5.5, #0278).
     static func isValidValue(_ value: Span<UInt8>) -> Bool {
         if value.isEmpty { return true }
         let first = value[0]
         let last = value[value.count &- 1]
         if first == 0x20 || first == 0x09 || last == 0x20 || last == 0x09 { return false }
-        for i in value.indices {
-            let byte = value[i]
-            if byte == 0x0D || byte == 0x0A || byte == 0x00 { return false }
-        }
-        return true
+        return HTTPFieldValidation.isValidValue(value)
     }
 }

@@ -91,6 +91,21 @@ public enum HTTPFieldValidation {
         return true
     }
 
+    /// True when every byte of `value` may appear in a host and port (RFC 3986 §3.2.2, without
+    /// user information): letters, digits and `-._~%!$&'()*+,;=:[]` (#0277). Quotes, backslashes,
+    /// spaces and the like would let a client write syntax into what is built from the host,
+    /// such as `Forwarded` or a redirect. An empty value is valid.
+    @inlinable
+    public static func isValidAuthority(_ value: Span<UInt8>) -> Bool {
+        for i in value.indices {
+            let byte = value[i]
+            // Bits of the allowed bytes 0x21-0x3F and 0x40-0x7F.
+            let allowed: UInt64 = byte < 0x40 ? 0x2FFF_7FF2_0000_0000 : 0x47FF_FFFE_AFFF_FFFE
+            guard byte < 0x80, (allowed >> UInt64(byte & 63)) & 1 == 1 else { return false }
+        }
+        return true
+    }
+
     /// True when `bytes` has a byte below `0x20` (HTAB included) or `0x7F`; false means every
     /// byte is valid in a field value. Eight bytes per step; a short input is checked bytewise.
     @inlinable

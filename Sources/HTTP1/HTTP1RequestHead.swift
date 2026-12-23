@@ -146,6 +146,8 @@ public enum HTTP1ParseError: Error, Sendable, Hashable {
     case invalidFieldValue
     case missingHost
     case multipleHost
+    /// A `Host` with a byte that can't be in a host and port (#0277).
+    case invalidHost
     /// Both `Transfer-Encoding` and `Content-Length` (RFC 9112 §6.1).
     case transferEncodingWithContentLength
     /// `Transfer-Encoding` whose final coding is not `chunked`, or that repeats `chunked`, or

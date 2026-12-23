@@ -83,6 +83,8 @@ once its field index has grown. It follows RFC 9112 strictly:
 
 - Empty lines (CRLF) before the request line are skipped.
 - Every line ends in CRLF. A bare LF or a CR without LF is an error.
+- `Host`: letters, digits and the punctuation a URL allows in a host and port; quotes, spaces,
+  backslashes, `/` and `@` get `400`.
 - Method: 1 to 24 token characters, case-sensitive (`get` is an extension method, not `GET`).
   Extension methods such as `PROPFIND` are passed to the handler.
 - Request target: bytes 0x21–0x7E, in one of the four forms of RFC 9112 §3.2. Origin form

@@ -27,6 +27,24 @@ private let get = [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":
         #expect(validate(.response, [(":status", "200"), ("content-type", "text/html")]) == nil)
     }
 
+    /// #0277, #0278: what the HTTP/1.1 parser refuses is refused here.
+    @Test func targetsAndHostsFollowHTTP1() {
+        func request(path: String = "/", authority: String = "h", _ more: [(String, String)] = []) -> PseudoHeaderValidator.Violation? {
+            validate(.request, [(":method", "GET"), (":scheme", "https"), (":path", path), (":authority", authority)] + more)
+        }
+        for path in ["/", "/a?b=c%20d", "/~!$&'()*+,;=:@[]\"<>"] { #expect(request(path: path) == nil, "\(path)") }
+        for path in ["/a?\u{0B}", "/\u{1F}", "/\u{7F}"] { #expect(request(path: path) == .invalidFieldValue) }
+        for path in ["/a?x HTTP/1.1", "/a\tb", "/caf\u{E9}", "?q", "a", "http://h/"] {
+            #expect(request(path: path) == .invalidPath, "\(path)")
+        }
+        for authority in ["a b", "a\", c", "a\\", "u@a", "a/b"] {
+            #expect(request(authority: authority) == .invalidAuthority, "\(authority)")
+            #expect(request([("host", authority)]) == .invalidAuthority, "\(authority)")
+        }
+        for value in ["a\u{0B}b", "a\u{1C}b", "a\u{7F}"] { #expect(request([("x", value)]) == .invalidFieldValue) }
+        #expect(request([("x", "a\tb caf\u{E9}")]) == nil)
+    }
+
     @Test func pseudoHeaderOrderingAndDuplicates() {
         #expect(validate(.request, [(":method", "GET"), ("accept", "x"), (":path", "/")]) == .pseudoHeaderAfterRegularField)
         #expect(validate(.request, get + [(":path", "/again")]) == .duplicatePseudoHeader(.pseudoPath))
