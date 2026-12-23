@@ -68,6 +68,20 @@ private func trusting(_ ranges: [String], _ forwarded: ProxyMount.ForwardedHeade
         ("Forwarded", "for=1.1.1.1;proto=http"),
     ]
 
+    /// #0276: CGI and WSGI apps read `X_Forwarded_For` and `X-Forwarded-For` as one variable.
+    @Test(arguments: [true, false]) func lookalikeForwardedFieldsAreDropped(trusted: Bool) async throws {
+        let client = FakeUpstreamClient()
+        let proxy = ReverseProxy(mounts: [trusting(trusted ? ["203.0.113.0/24"] : [])], client: client)
+        _ = try await send(proxy, "/api/x", headers: [
+            ("Host", "example.com"), ("X_Forwarded_For", "10.9.9.9"), ("x-forwarded_proto", "https"), ("X_FORWARDED_PORT", "1"),
+            ("X-Forwarded-Port", "443"), ("Proxy", "http://evil"), ("X-Forward", "kept"), ("My_Field", "kept"),
+        ])
+        let h = try #require(client.last).headers
+        for name in ["x_forwarded_for", "x-forwarded_proto", "x_forwarded_port", "proxy"] { #expect(header(h, name) == [], "\(name)") }
+        #expect(header(h, "x-forwarded-port") == (trusted ? ["443"] : []))
+        #expect(header(h, "x-forward") == ["kept"] && header(h, "my_field") == ["kept"])
+    }
+
     @Test func trustedPeerChainIsExtended() async throws {
         let client = FakeUpstreamClient()
         let proxy = ReverseProxy(mounts: [trusting(["203.0.113.0/24"], .both)], client: client)

@@ -117,8 +117,7 @@ enum ReverseProxyHeaders {
                 case .host, .expect, .forwarded, .xForwardedFor, .xForwardedHost, .xForwardedProto: continue
                 default: if name.isPseudoHeader { continue }
                 }
-                if name == .unknown,
-                   arena.withSpan(of: index.nameViews[i], { ASCII.equalsCaseInsensitive($0, "x-forwarded-prefix") }) {
+                if name == .unknown, arena.withSpan(of: index.nameViews[i], { isUntrustworthy($0, fromTrustedPeer: trusted) }) {
                     continue
                 }
                 if isHopByHop(at: i, index: index, arena: arena, hasConnection: hasConnection) { continue }
@@ -139,6 +138,25 @@ enum ReverseProxyHeaders {
             break
         }
         return out
+    }
+
+    /// Whether a client's field must not reach the app because apps read it as something only a
+    /// proxy or the environment says (#0276): `X-Forwarded-*` from an untrusted peer, any such
+    /// name written with `_` (CGI and WSGI turn `-` and `_` into the same variable), and `Proxy`
+    /// (CGI's `HTTP_PROXY`). `X-Forwarded-Prefix` is always the mount's.
+    static func isUntrustworthy(_ name: Span<UInt8>, fromTrustedPeer trusted: Bool) -> Bool {
+        if ASCII.equalsCaseInsensitive(name, "proxy") || ASCII.equalsCaseInsensitive(name, "x-forwarded-prefix") { return true }
+        let prefix: StaticString = "x-forwarded-"
+        return prefix.withUTF8Buffer { p in
+            guard name.count >= p.count else { return false }
+            var underscore = false
+            for i in name.indices {
+                let isUnderscore = name[i] == UInt8(ascii: "_")
+                underscore = underscore || isUnderscore
+                if i < p.count, (isUnderscore ? UInt8(ascii: "-") : ASCII.lowercased(name[i])) != p[i] { return false }
+            }
+            return underscore || !trusted
+        }
     }
 
     static func appendXForwarded(_ out: inout HTTPFields, incoming: HTTPFieldsView, trusted: Bool, peer: String?,
