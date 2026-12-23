@@ -204,7 +204,7 @@ overlapping hosts is an error.
 | `upstream` / `upstreams` | string / array (required) | – | `http://HOST:PORT[/base]` or `unix:/path`. Several upstreams are used round-robin, skipping unhealthy ones (one of the two) |
 | `stripPrefix` | bool | `false` | Remove the mount path before forwarding (`/api/x` → `/x`) |
 | `preserveHost` | bool | `false` | Send the client's `Host` instead of the upstream's |
-| `forwardedHeaders` | string | `"x-forwarded"` | `x-forwarded` (`X-Forwarded-For/Proto/Host/Prefix`), `forwarded` (RFC 7239), `both`, `none` |
+| `forwardedHeaders` | string | `"x-forwarded"` | `x-forwarded` (`X-Forwarded-For/Proto/Host/Prefix`), `forwarded` (RFC 7239), `both`, `none`. A client's own `X-Forwarded-*` fields are dropped (unless it is in `trustedProxies`), and so are spellings with `_` |
 | `trustedProxies` | array | `[]` | IPs or CIDR ranges (`"10.0.0.0/8"`, `"::1"`) whose forwarded fields are kept and appended to; from anyone else they are replaced |
 | `rewriteLocation` | bool | `true` | Rewrite upstream `Location` and `Content-Location` into the client's URL space |
 | `rewriteCookiePath` | bool | `false` | With `stripPrefix` or a base path, rewrite `Set-Cookie` `Path` (`Path=/` → `Path=/api`) |

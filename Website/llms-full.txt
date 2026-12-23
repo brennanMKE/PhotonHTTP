@@ -1781,7 +1781,7 @@ overlapping hosts is an error.
 | `upstream` / `upstreams` | string / array (required) | – | `http://HOST:PORT[/base]` or `unix:/path`. Several upstreams are used round-robin, skipping unhealthy ones (one of the two) |
 | `stripPrefix` | bool | `false` | Remove the mount path before forwarding (`/api/x` → `/x`) |
 | `preserveHost` | bool | `false` | Send the client's `Host` instead of the upstream's |
-| `forwardedHeaders` | string | `"x-forwarded"` | `x-forwarded` (`X-Forwarded-For/Proto/Host/Prefix`), `forwarded` (RFC 7239), `both`, `none` |
+| `forwardedHeaders` | string | `"x-forwarded"` | `x-forwarded` (`X-Forwarded-For/Proto/Host/Prefix`), `forwarded` (RFC 7239), `both`, `none`. A client's own `X-Forwarded-*` fields are dropped (unless it is in `trustedProxies`), and so are spellings with `_` |
 | `trustedProxies` | array | `[]` | IPs or CIDR ranges (`"10.0.0.0/8"`, `"::1"`) whose forwarded fields are kept and appended to; from anyone else they are replaced |
 | `rewriteLocation` | bool | `true` | Rewrite upstream `Location` and `Content-Location` into the client's URL space |
 | `rewriteCookiePath` | bool | `false` | With `stripPrefix` or a base path, rewrite `Set-Cookie` `Path` (`Path=/` → `Path=/api`) |
@@ -2948,6 +2948,8 @@ once its field index has grown. It follows RFC 9112 strictly:
 
 - Empty lines (CRLF) before the request line are skipped.
 - Every line ends in CRLF. A bare LF or a CR without LF is an error.
+- `Host`: letters, digits and the punctuation a URL allows in a host and port; quotes, spaces,
+  backslashes, `/` and `@` get `400`.
 - Method: 1 to 24 token characters, case-sensitive (`get` is an extension method, not `GET`).
   Extension methods such as `PROPFIND` are passed to the handler.
 - Request target: bytes 0x21–0x7E, in one of the four forms of RFC 9112 §3.2. Origin form
