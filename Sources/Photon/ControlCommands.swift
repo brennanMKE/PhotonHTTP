@@ -272,6 +272,19 @@ enum ControlCommand: String {
         }
     }
 
+    // MARK: the status file
+
+    /// #0264: the file is the server's user's, mode 0600.
+    static func unreadableMessage(_ path: String) -> String {
+        "no permission to read the status file \(path); run this as the server's user or with sudo"
+    }
+
+    /// Why there is no status to show.
+    static func missingStatusMessage(_ path: String) -> String {
+        if ServerStatus.isUnreadable(at: path) { return unreadableMessage(path) }
+        return "no status file at \(path); is the server running with this config?"
+    }
+
     // MARK: check
 
     /// What `check` found.
@@ -327,6 +340,10 @@ enum ControlCommand: String {
             print("acme: certificate for \(settings.acmeNames.joined(separator: ", ")) from \(directory)"
                   + (acme.directory == "letsencrypt" ? " (Let's Encrypt production: try \"letsencrypt-staging\" first)" : ""))
         }
+        if running == nil, let statusPath, ServerStatus.isUnreadable(at: statusPath) {
+            print("cannot tell whether a server runs with this config: \(Self.unreadableMessage(statusPath))")
+            return CheckResult(exitStatus: 0, statusPath: statusPath)
+        }
         guard let running else {
             print("no running server for this config (status file \(statusPath ?? "off"))")
             return CheckResult(exitStatus: 0, statusPath: statusPath)
@@ -362,7 +379,11 @@ enum ControlCommand: String {
             return result.exitStatus
         }
         guard let running = result.running, let statusPath = result.statusPath else {
-            printError("\(name): no running server to reload")
+            if let statusPath = result.statusPath, ServerStatus.isUnreadable(at: statusPath) {
+                printError("\(name): \(Self.unreadableMessage(statusPath))")
+            } else {
+                printError("\(name): no running server to reload")
+            }
             return 1
         }
         guard kill(running.pid, SIGHUP) == 0 else {
@@ -409,7 +430,7 @@ enum ControlCommand: String {
             return 1
         }
         guard let data = FileManager.default.contents(atPath: statusPath), let status = ServerStatus.read(from: statusPath) else {
-            printError("\(name): no status file at \(statusPath)")
+            printError("\(name): \(Self.missingStatusMessage(statusPath))")
             return 1
         }
         if json {
@@ -462,7 +483,7 @@ enum ControlCommand: String {
             return .failure(ExitStatus(code: 1))
         }
         guard let status = ServerStatus.read(from: statusPath) else {
-            printError("\(name): no status file at \(statusPath); is the server running with this config?")
+            printError("\(name): \(Self.missingStatusMessage(statusPath))")
             return .failure(ExitStatus(code: 1))
         }
         return .success((status, statusPath))
