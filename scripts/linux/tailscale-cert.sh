@@ -7,7 +7,8 @@
 #
 # renew   runs `tailscale cert` for NAME (Tailscale fetches a new certificate only when the
 #         cached one nears expiry), and when the result differs from DIR/cert.pem, installs
-#         DIR/cert.pem (644) and DIR/key.pem (640, OWNER:GROUP), then runs RELOAD-COMMAND (SIGHUP
+#         DIR/cert.pem (644) and DIR/key.pem (640, OWNER:GROUP) in DIR (root:GROUP, 750, so
+#         OWNER can't redirect what root writes there, #0273), then runs RELOAD-COMMAND (SIGHUP
 #         reloads Photon's TLS files without a restart).
 # install copies this script to /usr/local/sbin/photon-tailscale-cert and adds a systemd
 #         service and a daily timer that run `renew` with the same arguments, then runs it once.
@@ -28,10 +29,12 @@ renew)
     if [ -f "$DIR/cert.pem" ] && cmp -s "$work/cert.pem" "$DIR/cert.pem" && cmp -s "$work/key.pem" "$DIR/key.pem"; then
         exit 0
     fi
-    mkdir -p "$DIR"; chown "$OWNER" "$DIR"; chmod 750 "$DIR"
-    install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m 640 "$work/key.pem" "$DIR/key.pem.new"
-    install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m 644 "$work/cert.pem" "$DIR/cert.pem.new"
-    mv "$DIR/key.pem.new" "$DIR/key.pem"; mv "$DIR/cert.pem.new" "$DIR/cert.pem"
+    [ ! -L "$DIR" ] || { echo "$DIR is a link; name the folder itself" >&2; exit 1; }
+    mkdir -p "$DIR"; chown -h "root:${OWNER##*:}" "$DIR"; chmod 750 "$DIR"
+    rm -f "$DIR/key.pem.new" "$DIR/cert.pem.new"
+    install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m 640 -T "$work/key.pem" "$DIR/key.pem.new"
+    install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m 644 -T "$work/cert.pem" "$DIR/cert.pem.new"
+    mv -T "$DIR/key.pem.new" "$DIR/key.pem"; mv -T "$DIR/cert.pem.new" "$DIR/cert.pem"
     echo "installed a certificate for $NAME in $DIR ($(openssl x509 -in "$DIR/cert.pem" -noout -enddate 2>/dev/null || echo new))"
     sh -c "$RELOAD" || echo "reload command failed: $RELOAD" >&2
     ;;
