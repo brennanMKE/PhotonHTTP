@@ -271,7 +271,7 @@ public final class UpstreamHTTP1Client: UpstreamClient {
         }
     }
 
-    /// A pooled connection failed before any response byte arrived.
+    /// A pooled connection failed before any response byte arrived. See also ``RequestBodyFailure``.
     struct StaleConnection: Error {}
 
     private func exchange(_ request: UpstreamRequest, body: HTTPRequestBody, address: UpstreamAddress,
@@ -297,7 +297,11 @@ public final class UpstreamHTTP1Client: UpstreamClient {
             // to an upload) and closed. Its response, if any, is read below (#0260).
             var bodyRefused = false
             if framing != .none {
-                for try await chunk in body {
+                var chunks = body.makeAsyncIterator()
+                while true {
+                    let next: ByteBuffer?
+                    do { next = try await chunks.next() } catch { throw RequestBodyFailure(underlying: error) }
+                    guard let chunk = next else { break }
                     if chunk.readableBytes == 0 { continue }
                     if framing == .chunked {
                         // Framed in the connection's reused buffer: one copy, one send.
@@ -343,11 +347,10 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                 }
                 received = true
             }
-            if bodyRefused {
-                // The rest of the body was never sent, so nothing may follow on this connection.
-                guard responseHead.status.code != 101 else { throw UpstreamError.closedEarly }
-                responseHead.closeAfter = true
-            }
+            // Upgrades have connections of their own (`UpstreamTunnel`): nobody asked for one here.
+            guard responseHead.status.code != 101 else { throw UpstreamError.malformedResponse("unexpected 101") }
+            // The rest of the body was never sent, so nothing may follow on this connection.
+            if bodyRefused { responseHead.closeAfter = true }
             return await makeResponse(responseHead, connection: connection, address: address,
                                       idle: timeouts.idle, deadline: deadline, policy: policy)
         } catch {
@@ -396,6 +399,11 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                                                            next: { try await reader.next() },
                                                            discard: { await reader.finish(reuse: false) }))
     }
+}
+
+/// Reading the request body from the client failed (#0280); the upstream did nothing wrong.
+struct RequestBodyFailure: Error {
+    let underlying: any Error
 }
 
 /// Streams one response body off a connection, then releases the connection.

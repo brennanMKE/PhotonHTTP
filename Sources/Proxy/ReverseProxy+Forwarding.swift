@@ -29,7 +29,11 @@ extension ReverseProxy {
                 let response = try await client.send(upstreamRequest, body: request.body, to: target, options: options)
                 mount.balancer.recordSuccess(index)
                 return mapResponse(response, mount: mount, target: target, clientHost: clientHost,
-                                   secure: context.connection.isSecure)
+                                   secure: context.connection.isSecure, isHead: request.method == .head)
+            } catch let error as RequestBodyFailure {
+                // The client's body was malformed, too large or cut off: its protocol answers
+                // (`400`, `413`), and the upstream is not to blame (#0280).
+                throw error.underlying
             } catch let error as UpstreamError {
                 // The client went away: nothing to answer, and not the upstream's fault.
                 if Task.isCancelled { throw CancellationError() }

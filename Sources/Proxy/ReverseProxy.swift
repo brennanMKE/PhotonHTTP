@@ -138,8 +138,10 @@ public struct ReverseProxy: HTTPMiddleware {
     // MARK: Response
 
     func mapResponse(_ upstream: UpstreamResponse, mount: CompiledMount, target: UpstreamTarget,
-                     clientHost: String?, secure: Bool) -> HTTPResponse {
+                     clientHost: String?, secure: Bool, isHead: Bool = false) -> HTTPResponse {
         var headers = ReverseProxyHeaders.stripHopByHop(upstream.headers)
+        // #0281: with `Transfer-Encoding` the upstream's `Content-Length` means nothing.
+        if upstream.body.knownLength == nil { headers.removeAll(.contentLength) }
         if mount.config.rewriteLocation {
             headers = ReverseProxyLocation.rewrite(headers, mount: mount.config, target: target,
                                                    clientHost: clientHost, secure: secure)
@@ -149,7 +151,10 @@ public struct ReverseProxy: HTTPMiddleware {
         }
         let body = upstream.body
         let responseBody: HTTPResponseBody
-        if body.knownLength == 0 {
+        if body.knownLength == 0, isHead || upstream.status == .notModified {
+            // The connection is already released; `Content-Length` describes the `GET` (#0281).
+            responseBody = .empty
+        } else if body.knownLength == 0 {
             responseBody = .stream(length: 0) { _ in await body.discard() }
         } else {
             responseBody = .stream(length: body.knownLength) { writer in

@@ -35,6 +35,16 @@ import Testing
             guard let count = try? await connection.receive(into: &buffer, maxLength: 16384), count > 0 else { return }
             let head = buffer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }
             let target = String(head.split(separator: " ")[1])
+            let raw: String? = switch target {
+            case "/head": "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n"
+            case "/both": "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            case "/101": "HTTP/1.1 101 Switching Protocols\r\n\r\n"
+            default: nil
+            }
+            if let raw {
+                try? await connection.send(ByteBuffer(bytes: Array(raw.utf8)), endOfStream: false)
+                return await connection.close(.normal)
+            }
             // `/reject` answers without reading the rest of the body.
             let (status, body) = target == "/reject" ? ("401 Unauthorized", "rejected") : ("200 OK", "saw \(target)")
             let response = "HTTP/1.1 \(status)\r\ncontent-length: \(body.utf8.count)\r\nconnection: close\r\n\r\n\(body)"
@@ -55,6 +65,37 @@ import Testing
             ["-sSk", "--path-as-is", "--max-time", "20", "-w", "\n%{http_code}"] + arguments, timeout: .seconds(40))
         let lines = output.stdout.split(separator: "\n", omittingEmptySubsequences: false)
         return (Int(lines.last ?? "") ?? 0, lines.dropLast().joined(separator: "\n"))
+    }
+
+    /// #0279 to #0281. The binary is a debug build, where a framing mistake stops the server.
+    @Test(.timeLimit(.minutes(2))) func oddRequestsAndResponses() async throws {
+        let app = try await App(), second = try await App()
+        let fixture = try ParityTests.Fixture(config: """
+            {"http2": {"cleartext": true}, "proxy": [{"path": "/", "upstreams": ["http://127.0.0.1:\(app.port)", "http://127.0.0.1:\(second.port)"]}]}
+            """)
+        let (server, base) = try await ParityTests.serve(fixture)
+        defer { server.kill() }
+        for h2 in [[], ["--http2-prior-knowledge"]] {
+            // #0281
+            #expect(try await curl(h2 + ["-I", base + "/head"]).body.lowercased().contains("content-length: 4"))
+            #expect(try await curl(h2 + [base + "/both"]).body == "hello")
+            #expect(try await curl(h2 + [base + "/101"]).status == 502)
+        }
+        // #0279: an empty path is `/`, which the proxy serves, not the static root.
+        #expect(try await curl(["--request-target", "http://x", base]).body == "saw /")
+        // #0280: the client's broken bodies are its own fault (400), not the upstreams'.
+        let port = try #require(UInt16(base.split(separator: ":").last ?? ""))
+        for _ in 0..<8 {
+            let connection = try await BSDSocketTransport.connect(host: "127.0.0.1", port: port)
+            let request = "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n"
+            try await connection.send(ByteBuffer(bytes: Array(request.utf8)), endOfStream: false)
+            var answer = ByteBuffer(capacity: 1024)
+            _ = try await connection.receive(into: &answer, maxLength: 1024)
+            #expect(answer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }.hasPrefix("HTTP/1.1 400"))
+            await connection.close(.normal)
+        }
+        await app.stop()
+        await second.stop()
     }
 
     @Test(.timeLimit(.minutes(2))) func encodedSlashesAndEarlyRejection() async throws {
