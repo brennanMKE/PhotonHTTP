@@ -239,6 +239,7 @@ enum ServerMain {
             let loaded = try loadSettings(options, environment: environment)
             let settings = loaded.settings
             try settings.validate()
+            OpenFileLimit.raise()
             // #0140: the HTTPS and HTTP/3 listeners take the identity from this store on every
             // handshake, so SIGHUP can swap in a renewed certificate without a restart.
             // #0152: with `tls.acme` the store is the certificate manager's.
