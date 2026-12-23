@@ -147,6 +147,32 @@ import Testing
         }
     }
 
+    /// #0267: apps behind the proxy may drop `;parameters` or read `\` as `/`.
+    @Test(.timeLimit(.minutes(1))) func parametersAndBackslashes() async throws {
+        for covered in ["/admin;x", "/admin;x/y", "/admin;", "/api;v=1/private/k", "/admin%5Cx", "/admin%5cx", "/admin\\x", "/%5Cadmin", "/.;x/admin"] {
+            #expect(try await auth.run(AuthRequest(covered)).status == .unauthorized, "\(covered)")
+        }
+        for refused in ["/x/..;/admin", "/x/..;a=b/admin", "/x%5C..%5Cadmin", "/x/%2e%2e;/admin"] {
+            #expect(try await auth.run(AuthRequest(refused)).status == .forbidden, "\(refused)")
+        }
+        for open in ["/x;admin", "/administrator;x", "/x/y;/admin", "/x;/../admin".replacing("..", with: "...")] {
+            #expect(try await auth.run(AuthRequest(open)).status == .ok, "\(open)")
+        }
+    }
+
+    /// #0267: names a case-insensitive file system treats as the protected one.
+    @Test(.timeLimit(.minutes(1))) func unicodeLookalikesAreCovered() async throws {
+        let auth = try Authenticator(paths: ["/secret", "/desk", "/office", "/strasse", "/caf\u{E9}/x", "/%C3%BCber"], basic: users)
+        for covered in ["/%C5%BFecret/f", "/%c5%bfECRET", "/\u{17F}ecret/f", "/des%E2%84%AA/f", "/of%EF%AC%81ce/f", "/o%EF%AC%83ce",
+                        "/stra%C3%9Fe/f", "/stra%E1%BA%9Ee/f", "/cafe%CC%81/x", "/CAF%C3%89/x/y", "/caf%C3%A9//./X", "/%2F%C5%BFecret",
+                        "/%C5%BFecret;a/f", "/%C5%BFecret%5Cf", "/s%E2%80%8Becret/f", "/U%CC%88ber/f"] {
+            #expect(try await auth.run(AuthRequest(covered)).status == .unauthorized, "\(covered)")
+        }
+        for open in ["/%C5%BFecrets", "/x/%C5%BFecret", "/caf%C3%A9", "/cafe/x", "/%FF%FE", "/%E3%81%82"] {
+            #expect(try await auth.run(AuthRequest(open)).status == .ok, "\(open)")
+        }
+    }
+
     /// #0247: a `..` segment is refused with 403, credentials or not, rather than challenged
     /// (a browser would show a login dialog for a path the files answer with 403 anyway).
     @Test(.timeLimit(.minutes(1))) func dotDotSegmentsAreForbidden() async throws {

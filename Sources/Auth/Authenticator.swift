@@ -95,7 +95,7 @@ public struct AuthPolicy: Sendable {
         var segments: [[[UInt8]]] = []
         for path in paths {
             guard path.hasPrefix("/") else { throw AuthConfigurationError("auth path \"\(path)\" must start with '/'") }
-            segments.append(path.utf8.split(separator: UInt8(ascii: "/")).map { Array($0).map(ASCII.lowercased) })
+            segments.append(path.utf8.split(separator: UInt8(ascii: "/")).map { Array($0.prefix { $0 != UInt8(ascii: ";") }).map(ASCII.lowercased) })
         }
         guard !realm.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else {
             throw AuthConfigurationError("auth realm must not contain control characters")
@@ -127,9 +127,14 @@ public struct AuthPolicy: Sendable {
 /// A path is covered by a prefix when its segments, percent-decoded and compared
 /// case-insensitively (a case-insensitive file system serves `/ADMIN` as `/admin`), start with
 /// the prefix's segments; empty and `.` segments are skipped, and any `..` segment puts the
-/// request in scope. An encoded slash (`%2F`) ends a segment like `/` (#0257): an app behind
-/// the reverse proxy may decode it. It errs on the side of protecting. Matching walks flat arrays and
-/// does not allocate.
+/// request in scope. It errs on the side of protecting, because what serves the path may read it
+/// differently:
+/// - An encoded slash (`%2F`, #0257) and a backslash (`\\`, `%5C`, #0267) end a segment like `/`.
+/// - A segment ends for comparison at `;` (#0267): Java servers drop `;parameters`.
+/// - A path with non-ASCII bytes is also compared with Unicode case folding and normalization
+///   (``FoldedPath``, #0267): the default Mac file system opens `/secret` for `/\u{17F}ecret`.
+///
+/// Matching an ASCII path walks flat arrays and does not allocate.
 final class ScopeTable: Sendable {
     struct Segment {
         var start: Int32
@@ -145,6 +150,8 @@ final class ScopeTable: Sendable {
     let bytes: [UInt8]
     let segments: [Segment]
     let prefixes: [Prefix]
+    /// ``FoldedPath/segments(of:)`` of every prefix, in the order of `prefixes`.
+    let foldedPrefixes: [[String]]
 
     init(_ policies: [AuthPolicy]) {
         var bytes: [UInt8] = []
@@ -162,6 +169,9 @@ final class ScopeTable: Sendable {
         self.bytes = bytes
         self.segments = segments
         self.prefixes = prefixes
+        self.foldedPrefixes = policies.flatMap(\.paths).map { path in
+            Array(path.utf8).withUnsafeBufferPointer { FoldedPath.segments(of: Span(_unsafeElements: $0)) }
+        }
     }
 
     /// Returned by ``policy(for:)`` for a path with a `..` segment (#0247).
@@ -171,22 +181,43 @@ final class ScopeTable: Sendable {
     /// or ``dotDot`` when the path has a `..` segment and there is any prefix.
     func policy(for path: Span<UInt8>) -> Int {
         if !prefixes.isEmpty && Self.hasDotDotSegment(path) { return Self.dotDot }
+        // The first policy decides, so a folded match of an earlier prefix wins.
+        let folded = !prefixes.isEmpty && Self.hasNonASCII(path) ? foldedMatch(path) : prefixes.count
         return bytes.withUnsafeBufferPointer { bytes in
             segments.withUnsafeBufferPointer { segments in
-                for prefix in prefixes where Self.matches(path, prefix, segments, bytes) { return Int(prefix.policy) }
+                for (i, prefix) in prefixes.enumerated() where i == folded || Self.matches(path, prefix, segments, bytes) {
+                    return Int(prefix.policy)
+                }
                 return -1
             }
         }
     }
 
-    /// The length of the segment separator at `i`: 1 for `/`, 3 for `%2F`, 0 for anything else.
+    /// The first prefix covering `path` under ``FoldedPath``, or `prefixes.count`.
+    func foldedMatch(_ path: Span<UInt8>) -> Int {
+        let segments = FoldedPath.segments(of: path)
+        return foldedPrefixes.firstIndex { segments.starts(with: $0) } ?? prefixes.count
+    }
+
+    /// True when `path` has a byte outside ASCII, raw or percent-encoded.
+    static func hasNonASCII(_ path: Span<UInt8>) -> Bool {
+        for i in path.indices {
+            if path[i] >= 0x80 { return true }
+            if path[i] == UInt8(ascii: "%"), i &+ 1 < path.count, let high = ASCII.hexDigitValue(path[i &+ 1]), high >= 8 { return true }
+        }
+        return false
+    }
+
+    /// The length of the segment separator at `i`: 1 for `/` and `\`, 3 for `%2F` and `%5C`,
+    /// 0 for anything else.
     @inline(__always)
     static func separatorLength(_ path: Span<UInt8>, _ i: Int) -> Int {
         let byte = path[i]
-        if byte == UInt8(ascii: "/") { return 1 }
-        if byte == UInt8(ascii: "%"), i &+ 2 < path.count, path[i &+ 1] == UInt8(ascii: "2"),
-           ASCII.lowercased(path[i &+ 2]) == UInt8(ascii: "f") { return 3 }
-        return 0
+        if byte == UInt8(ascii: "/") || byte == UInt8(ascii: "\\") { return 1 }
+        guard byte == UInt8(ascii: "%"), i &+ 2 < path.count else { return 0 }
+        let low = ASCII.lowercased(path[i &+ 2])
+        return path[i &+ 1] == UInt8(ascii: "2") && low == UInt8(ascii: "f")
+            || path[i &+ 1] == UInt8(ascii: "5") && low == UInt8(ascii: "c") ? 3 : 0
     }
 
     /// True when a segment of `path`, percent-decoded, is `..`.
@@ -198,9 +229,12 @@ final class ScopeTable: Sendable {
             var dots = 0
             var length = 0
             var separator = 1
+            var parameters = false
             while j < n {
                 separator = separatorLength(path, j)
                 if separator > 0 { break }
+                if path[j] == UInt8(ascii: ";") { parameters = true }
+                if parameters { j &+= 1; continue }
                 var byte = path[j]
                 if byte == UInt8(ascii: "%"), j &+ 2 < n,
                    let high = ASCII.hexDigitValue(path[j &+ 1]), let low = ASCII.hexDigitValue(path[j &+ 2]) {
@@ -246,7 +280,7 @@ final class ScopeTable: Sendable {
             var equal = true
             var dots = 0
             var k = i
-            while k < j {
+            while k < j && path[k] != UInt8(ascii: ";") {
                 var byte = path[k]
                 if byte == UInt8(ascii: "%"), k &+ 2 < j,
                    let high = ASCII.hexDigitValue(path[k &+ 1]), let low = ASCII.hexDigitValue(path[k &+ 2]) {
@@ -267,6 +301,53 @@ final class ScopeTable: Sendable {
             i = j
         }
         return !mismatch && matched == count
+    }
+}
+
+/// Path segments as a case-insensitive, normalization-insensitive file system compares them
+/// (#0267). Used only for paths with non-ASCII bytes; allocates.
+enum FoldedPath {
+    /// The decoded, folded segments of a percent-encoded `path`, without empty and `.` ones.
+    /// `String` compares by canonical equivalence, so composed and decomposed forms are equal.
+    static func segments(of path: Span<UInt8>) -> [String] {
+        var result: [String] = []
+        var segment: [UInt8] = []
+        var parameters = false
+        func finish() {
+            let folded = fold(String(decoding: segment, as: UTF8.self))
+            if !folded.isEmpty && folded != "." { result.append(folded) }
+            segment.removeAll(keepingCapacity: true)
+            parameters = false
+        }
+        var i = 0
+        while i < path.count {
+            let separator = ScopeTable.separatorLength(path, i)
+            if separator > 0 {
+                finish()
+                i += separator
+                continue
+            }
+            if path[i] == UInt8(ascii: ";") { parameters = true }
+            if path[i] == UInt8(ascii: "%"), i + 2 < path.count,
+               let high = ASCII.hexDigitValue(path[i + 1]), let low = ASCII.hexDigitValue(path[i + 2]) {
+                if !parameters { segment.append(high << 4 | low) }
+                i += 3
+            } else {
+                if !parameters { segment.append(path[i]) }
+                i += 1
+            }
+        }
+        finish()
+        return result
+    }
+
+    /// Full case folding from the standard library's mappings: lowercase first so that U+1E9E
+    /// becomes `ß`, then uppercase so that `ß`, `ſ` and ligatures expand. Characters a file
+    /// system may ignore (zero-width ones, on HFS+) are dropped.
+    static func fold(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: text.unicodeScalars.lazy.filter { !$0.properties.isDefaultIgnorableCodePoint })
+        return String(kept).lowercased().uppercased().lowercased()
     }
 }
 
