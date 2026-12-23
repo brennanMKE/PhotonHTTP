@@ -1,3 +1,4 @@
+import Foundation
 public import Compression
 
 /// The server's settings, as read from `http-config.json` (#0086, legacy #0023).
@@ -148,6 +149,9 @@ public struct ServerSettings: Sendable, Equatable {
     /// 2 s. In the file: `"reload": {"watch": true, "interval": 2}`, or `"reload": false` to
     /// reload on `SIGHUP` only.
     public var reload = ReloadSettings()
+
+    /// The absolute path of the file these settings were loaded from, if any (#0272).
+    public internal(set) var configFile: String?
 
     /// The status file the server writes for `photon check`, `reload` and `status`
     /// (#0143), relative to ``baseDirectory``. Default `run/status.json`; written only when
@@ -394,6 +398,29 @@ public struct ServerSettings: Sendable, Equatable {
         }
         var seen = Set<String>()
         return paths.filter { seen.insert($0).inserted }
+    }
+
+    /// Files and folders the server itself uses that must never be served, even when they are
+    /// under a root and whatever ``blockList`` says (#0272): the config file, the status file and
+    /// the renewal request next to it, credential files, TLS files, the ACME state folder and
+    /// the access log.
+    public var privatePaths: [String] {
+        var paths: [String] = []
+        if let configFile {
+            paths.append(configFile)
+            if let status = statusFilePath(configPath: configFile) {
+                paths.append(status)
+                paths.append(URL(fileURLWithPath: status).deletingLastPathComponent().appending(path: "cert-renew").path)
+            }
+        }
+        if let identity = resolvedIdentityPath { paths.append(identity) }
+        if let key = resolvedKeyPath { paths.append(key) }
+        if let acme = tls?.acme { paths.append(Self.resolve(acme.stateDirectory, against: baseDirectory)) }
+        for area in auth {
+            if let file = area.basicFile { paths.append(Self.resolve(file, against: baseDirectory)) }
+        }
+        if let log = resolvedAccessLogPath { paths.append(log) }
+        return paths
     }
 
     /// ``root`` resolved against ``baseDirectory``.

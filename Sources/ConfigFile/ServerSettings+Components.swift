@@ -38,6 +38,7 @@ extension ServerSettings {
         var configuration = StaticFilesConfiguration()
         configuration.indexFiles = index
         configuration.blockedNames = blockList
+        configuration.blockedPaths = privatePaths
         configuration.blockDotfiles = blockDotfiles
         configuration.defaultMIMEType = defaultMimeType
         configuration.mimeTypes = mimeTypes

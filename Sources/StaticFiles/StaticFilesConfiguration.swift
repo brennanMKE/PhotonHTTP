@@ -20,6 +20,11 @@ public struct StaticFilesConfiguration: Sendable {
     /// case-insensitively (macOS volumes usually are) (#0013).
     public var blockedNames: [String] = ["http-config.json", ".git", ".DS_Store"]
 
+    /// Absolute paths of files and folders that answer `403` however they are reached, checked
+    /// against the resolved path (#0272): a server's own config, credentials and state. A path
+    /// that does not exist yet is covered once it does.
+    public var blockedPaths: [String] = []
+
     /// Refuse every component that starts with `.` (`403`), except `.well-known` (RFC 8615).
     public var blockDotfiles = true
 

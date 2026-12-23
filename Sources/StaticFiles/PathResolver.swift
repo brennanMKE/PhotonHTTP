@@ -57,12 +57,37 @@ struct PathResolver: Sendable {
     let blockList: BlockList
     let symlinkPolicy: StaticFilesConfiguration.SymlinkPolicy
     let indexFiles: [[UInt8]]
+    /// `blockedPaths`, canonical.
+    let blockedPaths: [[UInt8]]
 
     init(root: [UInt8], configuration: StaticFilesConfiguration) {
         self.root = root
         blockList = BlockList(names: configuration.blockedNames, blockDotfiles: configuration.blockDotfiles)
         symlinkPolicy = configuration.symlinkPolicy
         indexFiles = configuration.indexFiles.map { Array($0.utf8) }
+        blockedPaths = configuration.blockedPaths.map(Self.canonical)
+    }
+
+    /// `path` with its longest existing part canonicalized.
+    static func canonical(_ path: String) -> [UInt8] {
+        var existing = Array(path.utf8)[...]
+        var missing: [UInt8] = []
+        while !existing.isEmpty {
+            if let real = realPath(Array(existing)) { return (real == [UInt8(ascii: "/")] ? [] : real) + missing }
+            guard let slash = existing.lastIndex(of: UInt8(ascii: "/")) else { break }
+            missing = existing[slash...] + missing
+            existing = existing[..<slash]
+        }
+        return Array(path.utf8)
+    }
+
+    /// True when the canonical path `real` is a blocked path or inside one. ASCII case is
+    /// ignored, for a path that did not exist (so was not canonicalized) at startup.
+    func isBlockedPath(_ real: [UInt8]) -> Bool {
+        blockedPaths.contains { blocked in
+            real.count >= blocked.count && (real.count == blocked.count || real[blocked.count] == UInt8(ascii: "/"))
+                && zip(real, blocked).allSatisfy { ASCII.lowercased($0) == ASCII.lowercased($1) }
+        }
     }
 
     func resolve(path raw: Span<UInt8>, query: Span<UInt8>) -> Resolution {
@@ -122,6 +147,7 @@ struct PathResolver: Sendable {
     func check(_ lexical: [UInt8]) -> Checked {
         if symlinkPolicy == .deny, let refusal = firstSymlink(in: lexical) { return .refused(refusal) }
         guard let real = Self.realPath(lexical) else { return .refused(errno == EACCES ? .forbidden : .notFound) }
+        if isBlockedPath(real) { return .refused(.forbidden) }
         if let relative = relativeToRoot(real) {
             let allowed = relative.withUnsafeBufferPointer { blockList.allows(path: $0.span) }
             guard allowed else { return .refused(.forbidden) }

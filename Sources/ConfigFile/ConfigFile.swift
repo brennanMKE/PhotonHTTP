@@ -62,6 +62,7 @@ public struct ConfigFile: Sendable {
         }
         var base = defaults
         base.baseDirectory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        base.configFile = URL(fileURLWithPath: path).path
         var file = try parse(data, source: path, defaults: base)
         file.contentSHA256 = ServerStatus.sha256(data)
         return file
