@@ -365,7 +365,7 @@ let http1 = HTTP1(configuration: configuration)</code></pre>
 <ul>
 <li>Durations are seconds; fractions are allowed; <code>0</code> or <code>null</code> turns a limit off; a missing key
 keeps its default. Unknown keys under <code>timeouts</code> print a warning and are ignored.</li>
-<li><code>maxBodySize</code> also sets HTTP/2's body limit unless <code>http2.maxRequestBodySize</code> is set.</li>
+<li><code>maxBodySize</code> also sets HTTP/3's body limit, and HTTP/2's unless <code>http2.maxRequestBodySize</code> is set.</li>
 <li>These keys need a restart: <code>SIGHUP</code> reloads the handler chain but reports changes to
 <code>timeouts</code>, <code>maxBodySize</code>, <code>maxConnections</code> and <code>http2</code> as ignored.</li>
 <li>The full reference, including legacy aliases, is in

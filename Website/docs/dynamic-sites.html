@@ -344,6 +344,8 @@ idempotent requests.</li>
 set <code>trustedProxies</code> only for a load balancer you run in front.</li>
 <li><strong>Cookies and redirects.</strong> With <code>stripPrefix</code>, keep <code>rewriteLocation</code> on and turn on
 <code>rewriteCookiePath</code> if the app sets <code>Path=/</code>.</li>
+<li><strong>Encoded slashes.</strong> <code>%2F</code> in a path reaches the app as <code>%2F</code> and is not a separator for the
+mount path. <code>auth</code> does treat it as one, so <code>/private%2Fx</code> needs the credentials of <code>/private</code>.</li>
 <li><strong>Body limits.</strong> <code>maxBodySize</code> (and <code>http2.maxRequestBodySize</code>) bound uploads before the app
 sees them.</li>
 <li><strong>Auth at the edge.</strong> <code>auth</code> areas on admin and private API prefixes; HTTPS for anything

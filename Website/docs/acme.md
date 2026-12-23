@@ -134,6 +134,7 @@ always reach the challenge.
 `"redirectHTTP": true` answers every cleartext request with `308 Permanent Redirect` to
 `https://HOST/PATH?QUERY` on port 443. Give a number (`"redirectHTTP": 8443`) when HTTPS is
 reached on another port. Requests to `/.well-known/acme-challenge/` are never redirected.
+The same key directly under `tls` (`tls.redirectHTTP`) works with any certificate, ACME or not.
 Requests arriving over TLS or QUIC pass through. Without `redirectHTTP` (the default), the
 cleartext port serves the site too.
 
@@ -179,6 +180,8 @@ Like the other [control commands](https://photon-http.sstools.co/docs/running-on
 server through its status file (`statusFile`, default `run/status.json`) and signal its pid.
 There is no control socket.
 
+- With the Linux packages the server runs as the `photon` user, and only that user can read its
+  status file: use `sudo photon cert status --config /etc/photon/http-config.json`.
 - `photon cert status` prints the names, the served certificate's names, issuer, serial,
   validity, next renewal and why then, the CA's renewal window, last success, the last error
   with the number of failed attempts, directory and profile, state folder, and the last

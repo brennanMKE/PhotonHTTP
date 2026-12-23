@@ -150,7 +150,7 @@ server-sent events.
 | `port` | integer 0–65535 | `8080` | Cleartext TCP port; `0` picks one |
 | `transport` | `"bsd"` \| `"nw"` | `"bsd"` | Cleartext transport: POSIX sockets + kqueue, or Network.framework |
 | `maxConnections` | integer ≥ 1 | `1024` | Connections served at once across all listeners; more wait in the listen backlog |
-| `maxBodySize` | integer bytes | `10485760` | Largest request body (`413` above). Legacy alias `maxRequestSize` |
+| `maxBodySize` | integer bytes | `10485760` | Largest request body (`413` above), on every protocol. Legacy alias `maxRequestSize` |
 | `timeouts` | object | see below | HTTP/1.1 time limits in seconds |
 | `timeouts.header` | seconds | `10` | Request head must complete (`408`) |
 | `timeouts.idle` | seconds | `5` | Idle keep-alive connection closed; also an idle HTTP/2 connection (`GOAWAY`). Legacy `keepAliveTimeout` |
@@ -204,6 +204,7 @@ server-sent events.
 | `tls.password` | string | – | Its password; or |
 | `tls.passwordEnv` | string | – | Name of an environment variable holding the password (exactly one of the two) |
 | `tls.port` | integer | `8443` | TCP port; must differ from `port`; `0` picks one |
+| `tls.redirectHTTP` | bool or port | `false` | Answer cleartext requests with `308` to HTTPS: `true` = port 443, or the port clients use. Works with any certificate, and reloads |
 | `tls.enabled` | bool | `true` | `false` turns it off |
 | `tls.acme` | object | – | Instead of `identity`: the server gets and renews a Let's Encrypt certificate itself. Keys `email`, `domains`, `directory`, `agreeToTerms`, `stateDirectory`, `profile`, `redirectHTTP`, `startup`, `externalAccountBinding`, `caCertificates`: [reference](https://photon-http.sstools.co/docs/acme.md#reference) |
 | `http2` | bool or object | on | HTTP/2. On by default (offered on HTTPS via ALPN); `false` or `"enabled": false` serves HTTP/1.1 only |
@@ -338,7 +339,8 @@ first certificate and stores it in `~/letsencrypt/config/renewal/example.com.con
 later `certbot renew` runs it again.
 
 macOS has no certbot timer. A LaunchAgent runs `certbot renew` twice a day (it renews only
-certificates within 30 days of expiry, so most runs do nothing). Save as
+certificates within 30 days of expiry, so most runs do nothing). Create the folder if it does
+not exist (a new account has none) with `mkdir -p ~/Library/LaunchAgents`, then save this as
 `~/Library/LaunchAgents/com.example.certbot-renew.plist`:
 
 ```xml
@@ -497,7 +499,11 @@ as a normal user. Binding a *specific* address below 1024 can still fail with `E
 
 ## Running as a LaunchAgent
 
-A user LaunchAgent starts the server at login and restarts it if it exits. Save as
+A user LaunchAgent starts the server at login and restarts it if it exits. With the Homebrew
+formula, `brew services start photon` sets one up for you ([Install](https://photon-http.sstools.co/docs/install.md#homebrew)).
+
+To write your own, create the folder if it does not exist (a new account has none) with
+`mkdir -p ~/Library/LaunchAgents`, then save this as
 `~/Library/LaunchAgents/com.example.photonhttp.plist` (adjust paths):
 
 ```xml

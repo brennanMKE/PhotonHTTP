@@ -429,7 +429,7 @@ HTTP/1.1 is always on. Its keys in `http-config.json`, with their defaults:
 
 - Durations are seconds; fractions are allowed; `0` or `null` turns a limit off; a missing key
   keeps its default. Unknown keys under `timeouts` print a warning and are ignored.
-- `maxBodySize` also sets HTTP/2's body limit unless `http2.maxRequestBodySize` is set.
+- `maxBodySize` also sets HTTP/3's body limit, and HTTP/2's unless `http2.maxRequestBodySize` is set.
 - These keys need a restart: `SIGHUP` reloads the handler chain but reports changes to
   `timeouts`, `maxBodySize`, `maxConnections` and `http2` as ignored.
 - The full reference, including legacy aliases, is in

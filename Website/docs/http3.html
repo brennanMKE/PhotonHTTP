@@ -175,11 +175,10 @@ Tests and local checks therefore bind loopback and port 0.</p>
 <li>The QUIC listener offers ALPN <code>h3</code> and uses the default <code>QUICConfiguration</code>.</li>
 <li><code>AltSvc</code> is the outermost element of the chain (the <a href="overview.html#the-chain-the-executable-builds">chain table</a>),
 added only when <code>http3</code> is on, and rendered once the UDP port is bound.</li>
-<li><code>H3Configuration</code> keeps its defaults (tables below) except the two QPACK keys and
-<code>timeouts.closeLinger</code>, which is set to <code>drainTimeout</code> (at least 1 s; 30 s when
+<li><code>H3Configuration</code> keeps its defaults (tables below) except the two QPACK keys,
+<code>maxRequestBodySize</code>, which is the general <code>maxBodySize</code>, and <code>timeouts.closeLinger</code>, which is set to <code>drainTimeout</code> (at least 1 s; 30 s when
 <code>drainTimeout</code> is <code>null</code>).</li>
-<li>The general <code>maxBodySize</code> and <code>timeouts</code> keys are <strong>not</strong> applied to HTTP/3. HTTP/3 keeps
-its own 10 MiB body limit and its own timeouts, whatever those keys say.</li>
+<li>The general <code>timeouts</code> keys are <strong>not</strong> applied to HTTP/3, which keeps its own.</li>
 <li><code>maxConnections</code> is shared by every listener, so QUIC connections count against it too.</li>
 </ul>
 <h2 id="how-clients-find-it-alt-svc"><a class="anchor" href="#how-clients-find-it-alt-svc" aria-hidden="true">#</a>How clients find it: Alt-Svc</h2>
@@ -437,9 +436,9 @@ itself holds.</li>
 <li><strong>No server push, no response trailers, no HTTP datagrams</strong> (the server reads a client's
 <code>SETTINGS_H3_DATAGRAM</code> but does not advertise or use it), <strong>no encoder-side QPACK
 insertion.</strong></li>
-<li><strong>The executable exposes few HTTP/3 settings.</strong> Only the QPACK values, the port and
-<code>altSvcMaxAge</code> are in <code>http-config.json</code>; <code>maxBodySize</code> and <code>timeouts</code> do not apply to
-HTTP/3 there. A custom server sets any <code>H3Configuration</code> value.</li>
+<li><strong>The executable exposes few HTTP/3 settings.</strong> Only the QPACK values, the port,
+<code>altSvcMaxAge</code> and the general <code>maxBodySize</code> are in <code>http-config.json</code>; <code>timeouts</code> does not
+apply to HTTP/3 there. A custom server sets any <code>H3Configuration</code> value.</li>
 <li><strong>Browser interop is not yet recorded.</strong> Issue #0105 (browsers, <code>URLSession</code>, load numbers
 under several connections) is open. The spike showed <code>URLSession</code> with
 <code>assumesHTTP3Capable</code> negotiating <code>h3</code> against a minimal HTTP/3 server; this server has

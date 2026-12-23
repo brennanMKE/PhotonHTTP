@@ -202,7 +202,8 @@ WantedBy=default.target</code></pre>
 <pre><code class="language-bash">systemctl --user daemon-reload &amp;&amp; systemctl --user enable --now photon
 loginctl enable-linger "$USER"     # keep it running when you are logged out</code></pre>
 <p>The status file defaults to <code>run/status.json</code> next to the config, as on macOS. <code>photon status</code>,
-<code>reload</code> and <code>restart</code> find the server through it.</p>
+<code>reload</code> and <code>restart</code> find the server through it. Only the server's user can read it, so with
+the packages' <code>photon</code> service run them with <code>sudo</code>.</p>
 <h2 id="implementation-notes"><a class="anchor" href="#implementation-notes" aria-hidden="true">#</a>Implementation notes</h2>
 <ul>
 <li><strong>Event loop:</strong> <code>BSDEventLoop</code> uses epoll on Linux and kqueue on Apple platforms, chosen at

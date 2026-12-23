@@ -189,6 +189,7 @@ always reach the challenge.</p>
 <p><code>"redirectHTTP": true</code> answers every cleartext request with <code>308 Permanent Redirect</code> to
 <code>https://HOST/PATH?QUERY</code> on port 443. Give a number (<code>"redirectHTTP": 8443</code>) when HTTPS is
 reached on another port. Requests to <code>/.well-known/acme-challenge/</code> are never redirected.
+The same key directly under <code>tls</code> (<code>tls.redirectHTTP</code>) works with any certificate, ACME or not.
 Requests arriving over TLS or QUIC pass through. Without <code>redirectHTTP</code> (the default), the
 cleartext port serves the site too.</p>
 <p>To also tell browsers to stay on HTTPS, add HSTS (<a href="tls.html#hsts">TLS → HSTS</a>) once the real
@@ -223,6 +224,8 @@ photon cert renew  [--force] [--config FILE] [--timeout SECONDS]</code></pre>
 server through its status file (<code>statusFile</code>, default <code>run/status.json</code>) and signal its pid.
 There is no control socket.</p>
 <ul>
+<li>With the Linux packages the server runs as the <code>photon</code> user, and only that user can read its
+status file: use <code>sudo photon cert status --config /etc/photon/http-config.json</code>.</li>
 <li><code>photon cert status</code> prints the names, the served certificate's names, issuer, serial,
 validity, next renewal and why then, the CA's renewal window, last success, the last error
 with the number of failed attempts, directory and profile, state folder, and the last

@@ -196,7 +196,8 @@ loginctl enable-linger "$USER"     # keep it running when you are logged out
 ```
 
 The status file defaults to `run/status.json` next to the config, as on macOS. `photon status`,
-`reload` and `restart` find the server through it.
+`reload` and `restart` find the server through it. Only the server's user can read it, so with
+the packages' `photon` service run them with `sudo`.
 
 ## Implementation notes
 

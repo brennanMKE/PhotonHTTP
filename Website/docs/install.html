@@ -96,6 +96,10 @@ password. It never edits your shell files. Pass options after <code>bash -s --</
 <pre><code class="language-bash">brew install brennanMKE/tap/photon</code></pre>
 <p>The formula installs the release binary on macOS (Apple Silicon and Intel) and Linux. Update
 with <code>brew upgrade photon</code>.</p>
+<p><code>brew services start photon</code> runs it in the background and at login. It serves
+<code>$(brew --prefix)/var/www/photon</code> on <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a>, set in
+<code>$(brew --prefix)/etc/photon/http-config.json</code>; an upgrade keeps your edits. The log is
+<code>$(brew --prefix)/var/log/photon.log</code>.</p>
 <h2 id="debian-ubuntu-and-fedora-packages"><a class="anchor" href="#debian-ubuntu-and-fedora-packages" aria-hidden="true">#</a>Debian, Ubuntu and Fedora packages</h2>
 <p>Download the package for your architecture from the
 <a href="https://github.com/brennanMKE/PhotonHTTP/releases/latest" rel="noopener">release page</a>, then:</p>
@@ -107,7 +111,8 @@ sudo dnf install ./photon-0.1.0-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.0-1
 <pre><code class="language-bash">sudo systemctl enable --now photon
 curl -I http://localhost/</code></pre>
 <p>After editing the config, check it, then reload or restart:</p>
-<pre><code class="language-bash">photon check --config /etc/photon/http-config.json
+<pre><code class="language-bash">photon check --config /etc/photon/http-config.json          # with sudo, also compares with the running server
+sudo photon status --config /etc/photon/http-config.json    # what runs now
 sudo systemctl reload photon        # SIGHUP: config and TLS files
 sudo photon restart --config /etc/photon/http-config.json   # keys that need a restart, without dropping connections</code></pre>
 <p>An upgrade restarts a running service. Removing the package stops and disables it, and leaves
