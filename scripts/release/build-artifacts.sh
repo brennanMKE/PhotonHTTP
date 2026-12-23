@@ -10,7 +10,7 @@
 #   scripts/release/build-artifacts.sh VERSION [--skip-linux-build]
 #
 # Run from a clean checkout of the tag. Each tarball holds photon-VERSION-PLATFORM/{photon,
-# LICENSE,README.md}. The macOS binary is ad-hoc signed (no keychain); scripts/release/notarize.sh
+# LICENSE,README.md}. The macOS binary is ad-hoc signed (no keychain); it is not
 # notarizes it with a Developer ID when the owner runs it. The Linux binaries come from
 # scripts/linux/build-ubuntu.sh (--skip-linux-build reuses ones already built). Needs nfpm
 # (brew install nfpm) for the packages.
