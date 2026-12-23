@@ -35,6 +35,21 @@ import Testing
             guard let count = try? await connection.receive(into: &buffer, maxLength: 16384), count > 0 else { return }
             let head = buffer.withUnsafeReadableBytes { String(decoding: $0, as: UTF8.self) }
             let target = String(head.split(separator: " ")[1])
+            // `/read` answers after the whole body, so nothing races with Photon's own answer.
+            if target == "/read" {
+                let end = head.range(of: "\r\n\r\n")!.upperBound
+                let length = head[..<end].lowercased().split(separator: "\r\n").first { $0.hasPrefix("content-length:") }
+                    .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+                var rest = length - (buffer.readableBytes - head[..<end].utf8.count)
+                var chunk = ByteBuffer(capacity: 65536)
+                while rest > 0 {
+                    chunk.clear()
+                    guard let count = try? await connection.receive(into: &chunk, maxLength: 65536), count > 0 else {
+                        return await connection.close(.abort)
+                    }
+                    rest -= count
+                }
+            }
             let raw: String? = switch target {
             case "/head": "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n"
             case "/both": "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
@@ -143,8 +158,8 @@ import Testing
         let base = "https://127.0.0.1:\(try #require(ports.https))"
         // #0259: over the old fixed 10 MiB and under the setting, then over the setting.
         for (flag, h3) in [("--http1.1", false), ("--http2", false), ("--http3-only", true)] {
-            #expect(try await curl([flag, "-H", "Expect:", "-T", small.path, base + "/reject"], h3: h3).status == 401, "\(flag)")
-            #expect(try await curl([flag, "-H", "Expect:", "-T", large.path, base + "/reject"], h3: h3).status == 413, "\(flag)")
+            #expect(try await curl([flag, "-H", "Expect:", "-T", small.path, base + "/read"], h3: h3).status == 200, "\(flag)")
+            #expect(try await curl([flag, "-H", "Expect:", "-T", large.path, base + "/read"], h3: h3).status == 413, "\(flag)")
         }
         // #0262: cleartext is redirected, with a certificate that isn't from ACME.
         let output = try await ChildProcess.run(URL(fileURLWithPath: "/usr/bin/curl"),
