@@ -127,11 +127,10 @@ What else the executable sets (`makeListeners` in
 - The QUIC listener offers ALPN `h3` and uses the default `QUICConfiguration`.
 - `AltSvc` is the outermost element of the chain (the [chain table](overview.md#the-chain-the-executable-builds)),
   added only when `http3` is on, and rendered once the UDP port is bound.
-- `H3Configuration` keeps its defaults (tables below) except the two QPACK keys and
-  `timeouts.closeLinger`, which is set to `drainTimeout` (at least 1 s; 30 s when
+- `H3Configuration` keeps its defaults (tables below) except the two QPACK keys,
+  `maxRequestBodySize`, which is the general `maxBodySize`, and `timeouts.closeLinger`, which is set to `drainTimeout` (at least 1 s; 30 s when
   `drainTimeout` is `null`).
-- The general `maxBodySize` and `timeouts` keys are **not** applied to HTTP/3. HTTP/3 keeps
-  its own 10 MiB body limit and its own timeouts, whatever those keys say.
+- The general `timeouts` keys are **not** applied to HTTP/3, which keeps its own.
 - `maxConnections` is shared by every listener, so QUIC connections count against it too.
 
 ## How clients find it: Alt-Svc
@@ -519,9 +518,9 @@ starts sending it, the known issue stops being recorded and the test says so.
 - **No server push, no response trailers, no HTTP datagrams** (the server reads a client's
   `SETTINGS_H3_DATAGRAM` but does not advertise or use it), **no encoder-side QPACK
   insertion.**
-- **The executable exposes few HTTP/3 settings.** Only the QPACK values, the port and
-  `altSvcMaxAge` are in `http-config.json`; `maxBodySize` and `timeouts` do not apply to
-  HTTP/3 there. A custom server sets any `H3Configuration` value.
+- **The executable exposes few HTTP/3 settings.** Only the QPACK values, the port,
+  `altSvcMaxAge` and the general `maxBodySize` are in `http-config.json`; `timeouts` does not
+  apply to HTTP/3 there. A custom server sets any `H3Configuration` value.
 - **Browser interop is not yet recorded.** Issue #0105 (browsers, `URLSession`, load numbers
   under several connections) is open. The spike showed `URLSession` with
   `assumesHTTP3Capable` negotiating `h3` against a minimal HTTP/3 server; this server has

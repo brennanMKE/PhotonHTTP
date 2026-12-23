@@ -488,6 +488,7 @@ enum ServerMain {
             // discards response bytes Network.framework still buffers for a slow reader.
             var configuration = H3Configuration()
             configuration.timeouts.closeLinger = max(.seconds(1), settings.drainTimeout ?? .seconds(30))
+            configuration.maxRequestBodySize = settings.maxBodySize   // #0259
             configuration.qpackMaxTableCapacity = http3.qpackMaxTableCapacity
             configuration.qpackBlockedStreams = http3.qpackBlockedStreams
             let h3 = HTTP3(configuration: configuration)
