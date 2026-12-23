@@ -89,7 +89,7 @@ for macOS and Linux, so you don't need a Swift toolchain. Pick one of these:</p>
 against the release's <code>SHA256SUMS</code>, and installs it to <code>/usr/local/bin/photon</code>. Only the final
 copy uses <code>sudo</code>, and only when <code>/usr/local/bin</code> is not writable; it says so and asks for your
 password. It never edits your shell files. Pass options after <code>bash -s --</code>:</p>
-<pre><code class="language-bash">curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/.local --version 0.1.0</code></pre>
+<pre><code class="language-bash">curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/.local --version 0.1.1</code></pre>
 <div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--prefix DIR</code></td><td>Install to <code>DIR/bin</code> instead of <code>/usr/local/bin</code>; a writable <code>DIR</code> (e.g. <code>~/.local</code>) needs no <code>sudo</code>. If <code>DIR/bin</code> is not on your <code>PATH</code>, the installer prints the <code>export</code> line to add</td></tr><tr><td><code>--version VER</code></td><td>The release to install (default: the latest). With <code>--source</code>, the git tag or branch to build (default <code>main</code>)</td></tr><tr><td><code>--source</code></td><td>Build from source with your Swift toolchain instead of downloading (macOS)</td></tr></tbody></table></div>
 <p>Run it again to update. Uninstall with <code>sudo rm /usr/local/bin/photon</code>.</p>
 <h2 id="homebrew"><a class="anchor" href="#homebrew" aria-hidden="true">#</a>Homebrew</h2>
@@ -103,8 +103,8 @@ with <code>brew upgrade photon</code>.</p>
 <h2 id="debian-ubuntu-and-fedora-packages"><a class="anchor" href="#debian-ubuntu-and-fedora-packages" aria-hidden="true">#</a>Debian, Ubuntu and Fedora packages</h2>
 <p>Download the package for your architecture from the
 <a href="https://github.com/brennanMKE/PhotonHTTP/releases/latest" rel="noopener">release page</a>, then:</p>
-<pre><code class="language-bash">sudo apt install ./photon_0.1.0_amd64.deb      # Debian, Ubuntu (arm64: photon_0.1.0_arm64.deb)
-sudo dnf install ./photon-0.1.0-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.0-1.aarch64.rpm)</code></pre>
+<pre><code class="language-bash">sudo apt install ./photon_0.1.1_amd64.deb      # Debian, Ubuntu (arm64: photon_0.1.1_arm64.deb)
+sudo dnf install ./photon-0.1.1-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.1-1.aarch64.rpm)</code></pre>
 <p>The package installs:</p>
 <div class="table-wrap"><table><thead><tr><th>Path</th><th>What</th></tr></thead><tbody><tr><td><code>/usr/bin/photon</code></td><td>The server and its control commands</td></tr><tr><td><code>/usr/lib/systemd/system/photon.service</code></td><td>A systemd service running as the <code>photon</code> user, with only the right to bind ports below 1024</td></tr><tr><td><code>/etc/photon/http-config.json</code></td><td>The config: <code>/srv/photon</code> on port 80, IPv4 and IPv6. An upgrade keeps your edits</td></tr><tr><td><code>/srv/photon/index.html</code></td><td>A welcome page, created only if <code>/srv/photon</code> does not exist</td></tr></tbody></table></div>
 <p>The service is not started on install. Start it, and enable it at boot, with:</p>
@@ -123,11 +123,11 @@ depend on. For older distributions, <a href="linux.html#two-ways-to-build">build
 <h2 id="release-tarballs"><a class="anchor" href="#release-tarballs" aria-hidden="true">#</a>Release tarballs</h2>
 <p>Each release has <code>photon-VERSION-PLATFORM.tar.gz</code> for <code>macos-universal</code>, <code>linux-x86_64</code> and
 <code>linux-aarch64</code>, and a <code>SHA256SUMS</code> file:</p>
-<pre><code class="language-bash">curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/photon-0.1.0-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/SHA256SUMS
+<pre><code class="language-bash">curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.1/photon-0.1.1-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.1/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS     # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf photon-0.1.0-linux-x86_64.tar.gz
-sudo install -m 755 photon-0.1.0-linux-x86_64/photon /usr/local/bin/photon</code></pre>
+tar -xzf photon-0.1.1-linux-x86_64.tar.gz
+sudo install -m 755 photon-0.1.1-linux-x86_64/photon /usr/local/bin/photon</code></pre>
 <p>The macOS binary runs on Apple Silicon and Intel. Downloaded with a browser, macOS may refuse
 to open it until you remove the quarantine flag:
 <code>xattr -d com.apple.quarantine photon</code> (<code>curl</code>, the installer and Homebrew don't set it).</p>

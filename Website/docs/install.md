@@ -25,7 +25,7 @@ copy uses `sudo`, and only when `/usr/local/bin` is not writable; it says so and
 password. It never edits your shell files. Pass options after `bash -s --`:
 
 ```bash
-curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/.local --version 0.1.0
+curl -fsSL https://photon-http.sstools.co/install.sh | bash -s -- --prefix ~/.local --version 0.1.1
 ```
 
 | Option | Meaning |
@@ -56,8 +56,8 @@ Download the package for your architecture from the
 [release page](https://github.com/brennanMKE/PhotonHTTP/releases/latest), then:
 
 ```bash
-sudo apt install ./photon_0.1.0_amd64.deb      # Debian, Ubuntu (arm64: photon_0.1.0_arm64.deb)
-sudo dnf install ./photon-0.1.0-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.0-1.aarch64.rpm)
+sudo apt install ./photon_0.1.1_amd64.deb      # Debian, Ubuntu (arm64: photon_0.1.1_arm64.deb)
+sudo dnf install ./photon-0.1.1-1.x86_64.rpm   # Fedora (aarch64: photon-0.1.1-1.aarch64.rpm)
 ```
 
 The package installs:
@@ -98,11 +98,11 @@ Each release has `photon-VERSION-PLATFORM.tar.gz` for `macos-universal`, `linux-
 `linux-aarch64`, and a `SHA256SUMS` file:
 
 ```bash
-curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/photon-0.1.0-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.0/SHA256SUMS
+curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.1/photon-0.1.1-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/brennanMKE/PhotonHTTP/releases/download/0.1.1/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS     # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf photon-0.1.0-linux-x86_64.tar.gz
-sudo install -m 755 photon-0.1.0-linux-x86_64/photon /usr/local/bin/photon
+tar -xzf photon-0.1.1-linux-x86_64.tar.gz
+sudo install -m 755 photon-0.1.1-linux-x86_64/photon /usr/local/bin/photon
 ```
 
 The macOS binary runs on Apple Silicon and Intel. Downloaded with a browser, macOS may refuse
