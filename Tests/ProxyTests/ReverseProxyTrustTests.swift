@@ -29,6 +29,38 @@ private func trusting(_ ranges: [String], _ forwarded: ProxyMount.ForwardedHeade
     }
 }
 
+/// #0258: an encoded slash stays encoded and is not a separator.
+@Suite struct ReverseProxyEncodedSlashTests {
+    @Test(arguments: [("/a%2Fb", "/a%2Fb"), ("/a%2fb%20c", "/a%2Fb%20c"), ("/a%252Fb", "/a%252Fb"),
+                      ("/x/../a%2F", "/a%2F"), ("/%2F", "/%2F"), ("/a%2Fb..c/%2Fd", "/a%2Fb..c/%2Fd"), ("/%61/b", "/a/b")])
+    func reachesTheUpstreamEncoded(path: String, target: String) async throws {
+        let client = FakeUpstreamClient()
+        let proxy = ReverseProxy(mounts: [ProxyMount(path: "/", upstreams: [upstream])], client: client)
+        _ = try await send(proxy, path)
+        #expect(try #require(client.last).target == target)
+    }
+
+    @Test func isNotASeparatorForMounts() async throws {
+        let client = FakeUpstreamClient()
+        var mount = ProxyMount(path: "/api", upstreams: [upstream])
+        mount.stripPrefix = true
+        let proxy = ReverseProxy(mounts: [mount], client: client)
+        _ = try await send(proxy, "/api%2Fx")
+        #expect(client.last == nil)
+        _ = try await send(proxy, "/api/x%2Fy")
+        #expect(try #require(client.last).target == "/x%2Fy")
+    }
+
+    @Test func hiddenDotSegmentsAreNotForwarded() async throws {
+        for path in ["/x%2F..%2Fprivate", "/..%2Fa", "/a/..%2f", "/x%2F%2e%2E", "/x%2F.%2Fy", "/a%00b"] {
+            let client = FakeUpstreamClient()
+            let proxy = ReverseProxy(mounts: [ProxyMount(path: "/", upstreams: [upstream])], client: client)
+            _ = try await send(proxy, path)
+            #expect(client.last == nil, "\(path)")
+        }
+    }
+}
+
 @Suite struct ReverseProxyTrustedProxyTests {
     let incoming: [(String, String)] = [
         ("Host", "example.com"), ("X-Forwarded-For", "1.1.1.1"), ("X-Forwarded-For", "2.2.2.2"),

@@ -353,6 +353,8 @@ client does not change when the model moves in-process.
   set `trustedProxies` only for a load balancer you run in front.
 - **Cookies and redirects.** With `stripPrefix`, keep `rewriteLocation` on and turn on
   `rewriteCookiePath` if the app sets `Path=/`.
+- **Encoded slashes.** `%2F` in a path reaches the app as `%2F` and is not a separator for the
+  mount path. `auth` does treat it as one, so `/private%2Fx` needs the credentials of `/private`.
 - **Body limits.** `maxBodySize` (and `http2.maxRequestBodySize`) bound uploads before the app
   sees them.
 - **Auth at the edge.** `auth` areas on admin and private API prefixes; HTTPS for anything

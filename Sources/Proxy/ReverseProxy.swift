@@ -248,21 +248,28 @@ enum ReverseProxyPath {
         return host.count
     }
 
-    /// Percent-decodes `path` and resolves dot segments. Returns nil for a path
-    /// that is malformed, not absolute, contains NUL, or climbs above the root.
+    /// Stands for an encoded slash (`%2F`) in a normalized path (#0258). NUL can't collide with
+    /// path data: ``normalize(_:)`` refuses a path that contains one.
+    static let encodedSlash: UInt8 = 0
+
+    /// Percent-decodes `path` and resolves dot segments. An encoded slash is not a separator:
+    /// it becomes ``encodedSlash``, which ``encode(_:)`` writes as `%2F` again. Returns nil for
+    /// a path that is malformed, not absolute, contains NUL, climbs above the root, or has a dot
+    /// segment next to an encoded slash (an upstream that decodes it would leave the mount).
     static func normalize(_ path: String) -> String? {
         guard path.hasPrefix("/") else { return nil }
         var bytes: [UInt8] = []
         bytes.reserveCapacity(path.utf8.count)
         var iterator = Array(path.utf8)[...]
         while let byte = iterator.popFirst() {
+            if byte == 0 { return nil }
             if byte == UInt8(ascii: "%") {
                 guard iterator.count >= 2,
                       let high = hexValue(iterator.removeFirst()),
                       let low = hexValue(iterator.removeFirst()) else { return nil }
                 let decoded = high << 4 | low
                 if decoded == 0 { return nil }
-                bytes.append(decoded)
+                bytes.append(decoded == UInt8(ascii: "/") ? encodedSlash : decoded)
             } else {
                 bytes.append(byte)
             }
@@ -279,6 +286,10 @@ enum ReverseProxyPath {
                 segments.removeLast()
                 if i == parts.count - 1 { segments.append("") }
             default:
+                if part.utf8.contains(encodedSlash),
+                   part.utf8.split(separator: encodedSlash).contains(where: { $0.elementsEqual(".".utf8) || $0.elementsEqual("..".utf8) }) {
+                    return nil
+                }
                 segments.append(part)
             }
         }
@@ -294,7 +305,7 @@ enum ReverseProxyPath {
         }
     }
 
-    /// Re-encodes a decoded path for an origin-form request target.
+    /// Re-encodes a path from ``normalize(_:)`` for an origin-form request target.
     static func encode(_ path: String) -> String {
         let hex = Array("0123456789ABCDEF".utf8)
         var out: [UInt8] = []
@@ -302,6 +313,8 @@ enum ReverseProxyPath {
         for byte in path.utf8 {
             if isAllowed(byte) {
                 out.append(byte)
+            } else if byte == encodedSlash {
+                out.append(contentsOf: "%2F".utf8)
             } else {
                 out.append(UInt8(ascii: "%"))
                 out.append(hex[Int(byte >> 4)])
