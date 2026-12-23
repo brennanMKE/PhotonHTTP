@@ -57,6 +57,7 @@ enum ServerMain {
 
                photon check | reload | status | restart [--config FILE] ...
                photon cert status | renew [--force] [--config FILE]
+               photon --version
 
         check a config, reload or restart the running server, show its status, show or renew
         its ACME certificate (see `photon check --help`).
@@ -210,6 +211,11 @@ enum ServerMain {
     }
 
     static func run(_ arguments: [String], environment: [String: String]) async -> Int32 {
+        // #0250: what package managers and support questions ask first.
+        if arguments == ["--version"] || arguments == ["-V"] || arguments == ["version"] {
+            print("photon \(PhotonVersion.current)")
+            return 0
+        }
         // #0143: `check`, `reload`, `status` (and `restart`, #0144) talk to a running server.
         if let first = arguments.first, let command = ControlCommand(rawValue: first) {
             return await command.run(Array(arguments.dropFirst()), environment: environment)

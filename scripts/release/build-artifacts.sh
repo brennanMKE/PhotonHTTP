@@ -19,8 +19,8 @@ cd "$(dirname "$0")/../.."
 VERSION="${1:?usage: $0 VERSION [--skip-linux-build]}"
 SKIP_LINUX="${2:-}"
 
-grep -q "static let current = \"$VERSION\"" Sources/photon/Version.swift \
-    || { echo "Sources/photon/Version.swift does not say $VERSION" >&2; exit 1; }
+grep -q "static let current = \"$VERSION\"" Sources/Photon/Version.swift \
+    || { echo "Sources/Photon/Version.swift does not say $VERSION" >&2; exit 1; }
 command -v nfpm >/dev/null || { echo "nfpm not found (brew install nfpm)" >&2; exit 1; }
 
 OUT="dist/$VERSION"
