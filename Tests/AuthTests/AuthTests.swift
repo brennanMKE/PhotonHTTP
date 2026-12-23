@@ -134,6 +134,19 @@ import Testing
         }
     }
 
+    /// #0257: an app behind the proxy may decode `%2F`, so it separates segments here too.
+    @Test(.timeLimit(.minutes(1))) func encodedSlashSeparatesSegments() async throws {
+        for covered in ["/admin%2Fx", "/admin%2fx", "/%2Fadmin", "/%2f%2Fadmin/x", "/.%2Fadmin", "/api%2Fprivate", "/api%2F/private%2Fk", "/admin%2F"] {
+            #expect(try await auth.run(AuthRequest(covered)).status == .unauthorized, "\(covered)")
+        }
+        for refused in ["/x%2F..%2Fadmin", "/x/..%2fadmin", "/x%2F%2e%2E/admin", "/..%2F"] {
+            #expect(try await auth.run(AuthRequest(refused)).status == .forbidden, "\(refused)")
+        }
+        for open in ["/x%2Fadmin", "/administrator%2Fx", "/api%2Fpublic", "/admin%252Fx", "/admin%2", "/a%2F..b"] {
+            #expect(try await auth.run(AuthRequest(open)).status == .ok, "\(open)")
+        }
+    }
+
     /// #0247: a `..` segment is refused with 403, credentials or not, rather than challenged
     /// (a browser would show a login dialog for a path the files answer with 403 anyway).
     @Test(.timeLimit(.minutes(1))) func dotDotSegmentsAreForbidden() async throws {

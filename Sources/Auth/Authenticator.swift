@@ -127,7 +127,8 @@ public struct AuthPolicy: Sendable {
 /// A path is covered by a prefix when its segments, percent-decoded and compared
 /// case-insensitively (a case-insensitive file system serves `/ADMIN` as `/admin`), start with
 /// the prefix's segments; empty and `.` segments are skipped, and any `..` segment puts the
-/// request in scope. It errs on the side of protecting. Matching walks flat arrays and
+/// request in scope. An encoded slash (`%2F`) ends a segment like `/` (#0257): an app behind
+/// the reverse proxy may decode it. It errs on the side of protecting. Matching walks flat arrays and
 /// does not allocate.
 final class ScopeTable: Sendable {
     struct Segment {
@@ -178,6 +179,16 @@ final class ScopeTable: Sendable {
         }
     }
 
+    /// The length of the segment separator at `i`: 1 for `/`, 3 for `%2F`, 0 for anything else.
+    @inline(__always)
+    static func separatorLength(_ path: Span<UInt8>, _ i: Int) -> Int {
+        let byte = path[i]
+        if byte == UInt8(ascii: "/") { return 1 }
+        if byte == UInt8(ascii: "%"), i &+ 2 < path.count, path[i &+ 1] == UInt8(ascii: "2"),
+           ASCII.lowercased(path[i &+ 2]) == UInt8(ascii: "f") { return 3 }
+        return 0
+    }
+
     /// True when a segment of `path`, percent-decoded, is `..`.
     static func hasDotDotSegment(_ path: Span<UInt8>) -> Bool {
         var i = 0
@@ -186,7 +197,10 @@ final class ScopeTable: Sendable {
             var j = i
             var dots = 0
             var length = 0
-            while j < n && path[j] != UInt8(ascii: "/") {
+            var separator = 1
+            while j < n {
+                separator = separatorLength(path, j)
+                if separator > 0 { break }
                 var byte = path[j]
                 if byte == UInt8(ascii: "%"), j &+ 2 < n,
                    let high = ASCII.hexDigitValue(path[j &+ 1]), let low = ASCII.hexDigitValue(path[j &+ 2]) {
@@ -199,7 +213,7 @@ final class ScopeTable: Sendable {
                 length &+= 1
             }
             if length == 2 && dots == 2 { return true }
-            i = j &+ 1
+            i = j &+ separator
         }
         return false
     }
@@ -213,10 +227,14 @@ final class ScopeTable: Sendable {
         var i = 0
         let n = path.count
         while i < n {
-            while i < n && path[i] == UInt8(ascii: "/") { i &+= 1 }
+            while i < n {
+                let separator = separatorLength(path, i)
+                if separator == 0 { break }
+                i &+= separator
+            }
             if i >= n { break }
             var j = i
-            while j < n && path[j] != UInt8(ascii: "/") { j &+= 1 }
+            while j < n && separatorLength(path, j) == 0 { j &+= 1 }
             // Decode the segment [i, j) on the fly, comparing with the next prefix segment.
             var targetStart = 0, targetLength = 0
             if !mismatch && matched < count {
