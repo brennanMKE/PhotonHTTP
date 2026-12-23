@@ -350,7 +350,7 @@ struct HTTP1ResponseReader {
                     cursor = end + 2
                 }
             }
-            guard bytes.count >= index + size + 2 else { return nil }
+            guard size <= bytes.count - index - 2 else { return nil }
             body += bytes[index..<(index + size)]
             index += size + 2
         }
