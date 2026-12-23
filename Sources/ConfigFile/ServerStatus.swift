@@ -4,6 +4,7 @@ import CommonCrypto
 import Auth
 #endif
 public import Foundation
+import HTTPCore
 
 /// The running server's status file (#0143): written by the server at startup, after every
 /// reload and restart (#0144) and at exit, read by `photon check`, `reload` and `status`. There is no
@@ -110,15 +111,56 @@ public struct ServerStatus: Codable, Sendable, Equatable {
         let url = URL(fileURLWithPath: path)
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temporary = directory.appending(path: ".\(url.lastPathComponent).\(getpid()).tmp")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temporary.path])
+        try Self.replaceFile(at: path, with: data, mode: 0o600)
+    }
+
+    /// Replaces the file at `path` atomically. The bytes go to a new file that has `mode` from
+    /// the start (#0271) and is renamed into place, so a link at `path` is replaced, never
+    /// followed: the folder may belong to another user (#0270).
+    public static func replaceFile(at path: String, with data: Data, mode: mode_t) throws {
+        func fail(_ code: Int32) -> POSIXError { POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        let url = URL(fileURLWithPath: path)
+        let temporary = url.deletingLastPathComponent()
+            .appending(path: ".\(url.lastPathComponent).\(UInt64.random(in: 0 ... .max)).tmp").path
+        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        guard fd >= 0 else { throw fail(errno) }
+        var code: Int32 = fchmod(fd, mode) == 0 ? 0 : errno
+        var rest = data[...]
+        while code == 0, !rest.isEmpty {
+            let written = rest.withUnsafeBytes { Libc.write(fd, $0.baseAddress, $0.count) }
+            if written > 0 { rest = rest.dropFirst(written) } else if errno != EINTR { code = errno }
         }
-        guard rename(temporary.path, path) == 0 else {
-            let code = errno
-            unlink(temporary.path)
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        close(fd)
+        if code == 0, rename(temporary, path) != 0 { code = errno }
+        guard code == 0 else {
+            unlink(temporary)
+            throw fail(code)
         }
+    }
+
+    /// Whether the process ``pid`` belongs to the user who owns the status file at `path`
+    /// (#0270). The file says which process to signal; when root runs `photon reload`, a user
+    /// who can write the file must not choose a process of someone else's.
+    public func ownsProcess(statusPath path: String) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return geteuid() != 0 }
+        guard let owner = Self.owner(ofProcess: pid) else { return geteuid() != 0 }
+        return owner == info.st_uid
+    }
+
+    /// The effective user of process `pid`, or `nil` when it can't be found.
+    static func owner(ofProcess pid: Int32) -> uid_t? {
+        #if canImport(Darwin)
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info.kp_eproc.e_ucred.cr_uid
+        #else
+        var info = stat()
+        guard stat("/proc/\(pid)", &info) == 0 else { return nil }
+        return info.st_uid
+        #endif
     }
 
     /// Reads the file at `path`; `nil` when it does not exist or does not decode.

@@ -67,12 +67,18 @@ extension ServerSettings {
         case .standardError: destination = .standardError
         case .file:
             let path = resolvedAccessLogPath!
-            let fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, mode_t(0o644))
-            guard fd >= 0 else {
-                let reason = String(cString: strerror(errno))
+            // #0270: checked without creating it. `photon check` runs this too, perhaps as root,
+            // and must not leave a file behind (or create one through a link).
+            let fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NONBLOCK)
+            var failure = fd >= 0 ? 0 : errno
+            if fd >= 0 { close(fd) }
+            if failure == ENOENT {
+                failure = access(URL(fileURLWithPath: path).deletingLastPathComponent().path, W_OK) == 0 ? 0 : errno
+            }
+            guard failure == 0 else {
+                let reason = String(cString: strerror(failure))
                 throw ConfigFileError(key: "accessLog.path", "\"accessLog.path\": cannot open \(path): \(reason)")
             }
-            close(fd)
             destination = .file(path: path)
         }
         let log: AccessLog

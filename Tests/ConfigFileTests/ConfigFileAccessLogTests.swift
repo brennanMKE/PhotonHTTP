@@ -102,7 +102,8 @@ import Testing
         #expect(MiddlewareChainInspector.serverComponents(in: on).count == 1)
         #expect(MiddlewareChainInspector.connectionObservers(in: on).count == 1)
         #expect(MiddlewareChainInspector.needsRequestStartTime(on))
-        #expect(FileManager.default.fileExists(atPath: directory.path + "/logs/access.log"))
+        // #0270: the server opens the log when it runs; building the chain (`photon check`) does not.
+        #expect(!FileManager.default.fileExists(atPath: directory.path + "/logs/access.log"))
     }
 
     @Test(.timeLimit(.minutes(1)))

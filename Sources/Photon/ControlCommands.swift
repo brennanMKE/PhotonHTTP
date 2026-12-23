@@ -274,6 +274,11 @@ enum ControlCommand: String {
 
     // MARK: the status file
 
+    /// #0270: the status file names a process of another user.
+    static func foreignProcessMessage(_ pid: Int32, _ path: String) -> String {
+        "not signalling pid \(pid): it does not belong to the owner of the status file \(path)"
+    }
+
     /// #0264: the file is the server's user's, mode 0600.
     static func unreadableMessage(_ path: String) -> String {
         "no permission to read the status file \(path); run this as the server's user or with sudo"
@@ -384,6 +389,10 @@ enum ControlCommand: String {
             } else {
                 printError("\(name): no running server to reload")
             }
+            return 1
+        }
+        guard running.ownsProcess(statusPath: statusPath) else {
+            printError("\(name): \(Self.foreignProcessMessage(running.pid, statusPath))")
             return 1
         }
         guard kill(running.pid, SIGHUP) == 0 else {
@@ -545,9 +554,13 @@ enum ControlCommand: String {
             printError("\(name): the server does not manage a certificate (no \"tls.acme\" in the configuration it runs)")
             return 1
         }
+        guard running.ownsProcess(statusPath: found.path) else {
+            printError("\(name): \(Self.foreignProcessMessage(running.pid, found.path))")
+            return 1
+        }
         let requestPath = StatusRecorder.renewalRequestPath(statusPath: found.path)
         do {
-            try Data((force ? "force\n" : "due\n").utf8).write(to: URL(fileURLWithPath: requestPath))
+            try ServerStatus.replaceFile(at: requestPath, with: Data((force ? "force\n" : "due\n").utf8), mode: 0o644)
         } catch {
             printError("\(name): cannot write \(requestPath): \(error)")
             return 1
@@ -594,6 +607,10 @@ enum ControlCommand: String {
         }
         guard let running = result.running, let statusPath = result.statusPath else {
             printError("\(name): no running server to restart")
+            return 1
+        }
+        guard running.ownsProcess(statusPath: statusPath) else {
+            printError("\(name): \(Self.foreignProcessMessage(running.pid, statusPath))")
             return 1
         }
         guard kill(running.pid, SIGUSR2) == 0 else {
