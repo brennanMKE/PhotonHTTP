@@ -556,7 +556,7 @@ public struct Authenticator: HTTPMiddleware {
         case .admitted(let principal):
             var context = context
             context[PrincipalKey.self] = principal
-            return try await next.handle(request, context: context)
+            return CredentialedResponse.privatelyCached(try await next.handle(request, context: context))
         case .refused(let response):
             return response
         }
@@ -580,7 +580,7 @@ public struct Authenticated<Handler: HTTPHandler>: HTTPHandler {
         case .admitted(let principal):
             var context = context
             context[PrincipalKey.self] = principal
-            return try await handler.handle(request, context: context)
+            return CredentialedResponse.privatelyCached(try await handler.handle(request, context: context))
         case .refused(let response):
             return response
         }

@@ -147,6 +147,33 @@ import Testing
         }
     }
 
+    /// #0269: what needed credentials is not stored by shared caches.
+    @Test(.timeLimit(.minutes(1))) func admittedResponsesAreCachedPrivately() async throws {
+        struct Cached: HTTPHandler {
+            let values: [String]
+            func handle(_ request: HTTPRequest, context: RequestContext) async throws -> HTTPResponse {
+                var headers = HTTPFields()
+                for value in values { headers.append(.cacheControl, string: value) }
+                return HTTPResponse(status: .ok, headers: headers)
+            }
+        }
+        let cases: [([String], String?)] = [
+            (["public, max-age=3600"], "private, max-age=3600"), (["Public,S-MaxAge=5", "max-age=1, must-revalidate"], "private, max-age=1, must-revalidate"),
+            (["no-store"], "no-store"), (["private, max-age=5"], "private, max-age=5"), (["max-age=5"], "private, max-age=5"), ([], nil),
+        ]
+        let login = basicHeader("alice", "wonderland")
+        for (values, expected) in cases {
+            let request = AuthRequest("/admin", authorization: login)
+            let response = try await auth.handle(request.request, context: peerContext(), next: Cached(values: values))
+            #expect(response.headers.firstValueString(for: .cacheControl) == expected, "\(values)")
+            let routed = try await auth.protect(Cached(values: values)).handle(request.request, context: peerContext())
+            #expect(routed.headers.firstValueString(for: .cacheControl) == expected, "\(values)")
+        }
+        let open = AuthRequest("/open")
+        let response = try await auth.handle(open.request, context: peerContext(), next: Cached(values: ["public, max-age=1"]))
+        #expect(response.headers.firstValueString(for: .cacheControl) == "public, max-age=1")
+    }
+
     /// #0267: apps behind the proxy may drop `;parameters` or read `\` as `/`.
     @Test(.timeLimit(.minutes(1))) func parametersAndBackslashes() async throws {
         for covered in ["/admin;x", "/admin;x/y", "/admin;", "/api;v=1/private/k", "/admin%5Cx", "/admin%5cx", "/admin\\x", "/%5Cadmin", "/.;x/admin"] {
