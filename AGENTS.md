@@ -55,6 +55,14 @@ scripts/guarded.sh -t 900 -- swift test   # must show tests executing and a pass
 
 Every change merged to `main` must pass both. Milestone-end comprehensive runs also include the integration tests and `swift run -c release sws-bench` (results recorded in `docs/benchmarks/`).
 
+## Releases
+
+**Follow `docs/RELEASING.md`, step by step and in order, for every release.** It covers the version, tests, GitHub release, Linux packages, Homebrew tap, website, and what to do when something goes wrong.
+
+- Publishing needs the owner's approval for that version. Everything from step 5 on (push, tag, release, tap, website) is public.
+- Bump only the patch number unless the owner says otherwise. Never move, reuse or delete a published tag.
+- When a step is wrong or missing, fix the runbook in the same release.
+
 ## Code rules
 
 The performance principles behind these rules are in `docs/PERFORMANCE.md`; review request-path changes against its checklist.
