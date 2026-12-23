@@ -123,10 +123,10 @@ this order:
 |---|---|---|---|
 | 1 | `AltSvc` | `http3` | Adds `Alt-Svc` to HTTPS responses |
 | 2 | `AccessLog` | `accessLog` | Outermost, so it records final statuses: error pages, auth rejections, proxied responses |
-| 3 | `MetricsEndpoint` | `accessLog.metrics` | Answers `GET /metrics` before anything else runs |
-| 4 | `Compression` | `compression` | Outside error pages, so generated pages are compressed too |
-| 5 | `ErrorPages` | `errorPages` | Fills bodiless `4xx`/`5xx` from everything inside it (auth `401`, proxy `502`/`504`, files `404`) |
-| 6 | `Authenticator` | `auth` | Before the proxy, so protected paths are checked before anything is forwarded |
+| 3 | `Compression` | `compression` | Outside error pages, so generated pages are compressed too |
+| 4 | `ErrorPages` | `errorPages` | Fills bodiless `4xx`/`5xx` from everything inside it (auth `401`, proxy `502`/`504`, files `404`) |
+| 5 | `Authenticator` | `auth` | Before the proxy, so protected paths are checked before anything is forwarded |
+| 6 | `MetricsEndpoint` | `accessLog.metrics` | Answers `GET /metrics`; after auth, so `auth` can protect it |
 | 7 | `ReverseProxy` | `proxy` | Matches mounts; everything else falls through |
 | 8 | `StaticFiles` or `VirtualHosts` | `root` / `hosts` | The terminal handler. With `hosts`, each site has its own `StaticFiles` and its own `hosts[].proxy` mounts |
 

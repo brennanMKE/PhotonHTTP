@@ -171,7 +171,7 @@ server-sent events.
 | `index` | string or array | `["index.html"]` | Index files tried in order for a directory. Legacy alias `defaultIndex` |
 | `mimeTypes` | object | `{}` | Extra or overriding types: `{"md": "text/markdown; charset=utf-8"}`. The legacy array form `[{"contentType": …, "pathExtensions": […]}]` is accepted |
 | `defaultMimeType` | string | `"application/octet-stream"` | For unknown extensions |
-| `blockList` | array of strings | `["http-config.json", ".git", ".DS_Store"]` | Path components answered `403` anywhere in the path, case-insensitively |
+| `blockList` | array of strings | `["http-config.json", ".git", ".DS_Store"]` | Path components answered `403` anywhere in the path, case-insensitively. The files the server itself uses (its config and status files, `auth` credential files, TLS files, the ACME folder, the access log) always answer `403`, whatever this says |
 | `blockDotfiles` | bool | `true` | `403` for any component starting with `.`, except `.well-known` |
 | `serverHeader` | bool or string | `true` | The `server` response header: `true` sends `server: Photon` (the name only), `false` sends none, a string such as `"Photon/0.0.7"` is sent as is. A response that already has `server` (a handler's or a proxied upstream's) keeps it |
 | `caching` | bool or object | `{"enabled": true, "maxAge": 3600}` | `Cache-Control: public, max-age=N` on files and `304`s; `false` or `"enabled": false` sends none |
@@ -591,7 +591,8 @@ The access log is outermost in the chain, so it records the final status of ever
 (error pages, auth rejections, proxied responses). Lines are buffered per connection and
 written by a background task; if the writer falls behind, lines are dropped (counted), never
 delayed. A graceful stop writes everything buffered. `metrics` is served to anyone who can
-reach the server; protect it with `auth` if that matters.
+reach the server; to protect it, list its path in `auth`. With an HTTPS redirect, scrape it
+over HTTPS.
 
 **Rotation.** The server does not rotate files itself. Move the file aside, then send SIGHUP:
 the log is reopened by its path, so the next lines go to a new file and the moved one is
