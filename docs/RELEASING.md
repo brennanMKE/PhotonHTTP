@@ -122,7 +122,7 @@ yourself, by running them:
 
 ```bash
 (cd dist/$V && shasum -a 256 -c SHA256SUMS)
-for t in "yoyo aarch64" "lumen x86_64"; do set -- ${=t}      # zsh; in bash: set -- $t
+for t in "yoyo aarch64" "deploy@lumen.sstools.co x86_64"; do set -- ${=t}      # zsh; in bash: set -- $t
   tar -xzOf dist/$V/photon-$V-linux-$2.tar.gz photon-$V-linux-$2/photon |
     ssh $1 'f=$(mktemp) && cat > $f && chmod +x $f && $f --version; rm -f $f'
 done                                                          # photon $V, twice
@@ -181,8 +181,9 @@ The formula is generated from `SHA256SUMS`; don't edit it by hand. It works for 
 TAP=$(brew --repository brennanMKE/tap)      # not there? brew tap brennanMKE/tap
 git -C $TAP pull --ff-only
 scripts/release/homebrew-formula.sh $V > $TAP/Formula/photon.rb
+chmod a+r $TAP/Formula/photon.rb             # a 077 umask makes it 600
 git -C $TAP diff                             # version, 3 URLs, 3 checksums
-brew style brennanMKE/tap/photon
+brew style brennanMKE/tap/photon             # 3 known notes: description length, url and sha256 order
 brew install brennanMKE/tap/photon || brew upgrade brennanMKE/tap/photon
 brew test brennanMKE/tap/photon
 photon --version
@@ -225,7 +226,10 @@ git describe --tags main                                                        
 ## 10. Update our servers and tell people
 
 - **lumen** (the website itself, x86_64): install the new binary as `/opt/photon/photon`, keep the
-  old one as `photon.prev-$PREV`, restart the service, then load both sites. Never build there.
+  old one as `photon.prev-OLD`, restart the service, then load both sites. Never build there.
+  Before the swap, run `sudo -u photon /opt/photon/photon.new check --config
+  /etc/photon/http-config.json`. Move the new file into place with `mv`: the running binary can't
+  be overwritten. If a site doesn't answer `200`, put the old one back and restart.
 - **yoyo and haley** belong to the Homelab agent. Message it before any binary swap.
   `/opt`-style installs lose the port-443 capability when the binary is replaced
   (`scripts/linux/deploy.sh`); the `.deb` on haley doesn't.
