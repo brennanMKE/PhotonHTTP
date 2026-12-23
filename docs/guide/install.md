@@ -45,6 +45,11 @@ brew install brennanMKE/tap/photon
 The formula installs the release binary on macOS (Apple Silicon and Intel) and Linux. Update
 with `brew upgrade photon`.
 
+`brew services start photon` runs it in the background and at login. It serves
+`$(brew --prefix)/var/www/photon` on <http://127.0.0.1:8080/>, set in
+`$(brew --prefix)/etc/photon/http-config.json`; an upgrade keeps your edits. The log is
+`$(brew --prefix)/var/log/photon.log`.
+
 ## Debian, Ubuntu and Fedora packages
 
 Download the package for your architecture from the
@@ -74,7 +79,8 @@ curl -I http://localhost/
 After editing the config, check it, then reload or restart:
 
 ```bash
-photon check --config /etc/photon/http-config.json
+photon check --config /etc/photon/http-config.json          # with sudo, also compares with the running server
+sudo photon status --config /etc/photon/http-config.json    # what runs now
 sudo systemctl reload photon        # SIGHUP: config and TLS files
 sudo photon restart --config /etc/photon/http-config.json   # keys that need a restart, without dropping connections
 ```

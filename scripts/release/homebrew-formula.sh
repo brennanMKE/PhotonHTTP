@@ -41,6 +41,36 @@ class Photon < Formula
   def install
     bin.install "photon"
     doc.install "README.md"
+    # The config \`brew services\` runs (#0263). Homebrew keeps an edited one on upgrade.
+    (buildpath/"http-config.json").write <<~JSON
+      {
+        "host": "127.0.0.1",
+        "port": 8080,
+        "root": "#{var}/www/photon",
+        "statusFile": "#{var}/run/photon/status.json"
+      }
+    JSON
+    (etc/"photon").install "http-config.json"
+    (var/"log").mkpath
+    site = var/"www/photon"
+    unless site.exist?
+      site.mkpath
+      (site/"index.html").write "<!DOCTYPE html>\n<title>photon</title>\n<h1>photon is running</h1>\n"
+    end
+  end
+
+  service do
+    run [opt_bin/"photon", "--config", etc/"photon/http-config.json"]
+    keep_alive successful_exit: false
+    log_path var/"log/photon.log"
+    error_log_path var/"log/photon.log"
+  end
+
+  def caveats
+    <<~EOS
+      \`brew services start photon\` serves #{var}/www/photon on http://127.0.0.1:8080
+      with the config #{etc}/photon/http-config.json
+    EOS
   end
 
   test do
