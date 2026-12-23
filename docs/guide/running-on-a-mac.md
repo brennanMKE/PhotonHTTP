@@ -591,7 +591,8 @@ The access log is outermost in the chain, so it records the final status of ever
 (error pages, auth rejections, proxied responses). Lines are buffered per connection and
 written by a background task; if the writer falls behind, lines are dropped (counted), never
 delayed. A graceful stop writes everything buffered. `metrics` is served to anyone who can
-reach the server; protect it with `auth` if that matters.
+reach the server; to protect it, list its path in `auth`. With an HTTPS redirect, scrape it
+over HTTPS.
 
 **Rotation.** The server does not rotate files itself. Move the file aside, then send SIGHUP:
 the log is reopened by its path, so the next lines go to a new file and the moved one is

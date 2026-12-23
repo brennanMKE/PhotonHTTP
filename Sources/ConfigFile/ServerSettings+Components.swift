@@ -67,8 +67,8 @@ extension ServerSettings {
         try makeHandler(environment: environment, front: PassthroughMiddleware())
     }
 
-    /// ``makeHandler(environment:)`` with `front` running after the access log and metrics
-    /// endpoint and before everything else: compression, error pages, `Authenticator`, the
+    /// ``makeHandler(environment:)`` with `front` running after the access log and before
+    /// everything else: compression, error pages, `Authenticator`, the metrics endpoint, the
     /// reverse proxy and the files or `VirtualHosts` (#0150). The ACME HTTP-01 challenge
     /// responder (and the HTTP→HTTPS redirect after it) go here, so no site, login or proxy
     /// mount can block or rewrite a challenge. `PassthroughMiddleware()` (what
@@ -136,12 +136,13 @@ extension ServerSettings {
             if let serverHeader { serverHeader }
             // #0125: outermost, so it records final statuses (error pages, auth, proxy).
             if let accessLog { accessLog }
-            if let metricsEndpoint { metricsEndpoint }
             // #0150: ACME challenges (and the HTTPS redirect) before anything that could answer them.
             front
             if let compressor { compressor }
             if let pages { pages }
             if let authenticator { authenticator }
+            // #0268: after auth, so `auth` can cover the metrics path.
+            if let metricsEndpoint { metricsEndpoint }
             // #0124: after auth, before the static files terminal.
             if let reverseProxy { reverseProxy }
             if let lifecycle { lifecycle }
