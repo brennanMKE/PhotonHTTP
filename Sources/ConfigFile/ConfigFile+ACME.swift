@@ -181,11 +181,28 @@ extension ServerSettings {
     /// manager presents tokens to. Without `redirectHTTP` the redirect step passes through.
     public func acmeFront(challenges: HTTP01ChallengeStore) -> ComposedMiddleware<ACMEChallengeMiddleware, OptionalMiddleware<HTTPSRedirect>> {
         ComposedMiddleware(outer: ACMEChallengeMiddleware(store: challenges),
-                           inner: OptionalMiddleware(tls?.acme?.redirectHTTP.map { HTTPSRedirect(port: $0) }))
+                           inner: httpsRedirect)
+    }
+
+    /// The redirect of cleartext requests to HTTPS (`tls.redirectHTTP`, #0262, or
+    /// `tls.acme.redirectHTTP`); passes everything through when neither is set. ACME HTTP-01
+    /// challenge paths are never redirected.
+    public var httpsRedirect: OptionalMiddleware<HTTPSRedirect> {
+        OptionalMiddleware((tls?.redirectHTTP ?? tls?.acme?.redirectHTTP).map { HTTPSRedirect(port: $0) })
     }
 }
 
 extension Parser {
+    /// `tls.redirectHTTP` and `tls.acme.redirectHTTP`: `true` is port 443, `false` no redirect.
+    mutating func redirectHTTP(_ element: Any, _ path: String) throws(ConfigFileError) -> UInt16? {
+        if Parser.isBool(element) { return try bool(element, path) ? 443 : nil }
+        let expectation = "must be true (redirect to port 443), false, or the HTTPS port to redirect to (1 to 65535)"
+        guard !(element is String) else { throw fail(path, expectation) }
+        let port = try number(element, path, expectation: expectation)
+        guard let value = Int(exactly: port), (1...65535).contains(value) else { throw fail(path, expectation) }
+        return UInt16(value)
+    }
+
     /// `"acme": {"email": "…", "domains": […], "directory": "letsencrypt", "agreeToTerms": true,
     /// "stateDirectory": "acme", "profile": "…", "redirectHTTP": true, "startup": "placeholder",
     /// "externalAccountBinding": {"keyID": "…", "hmacKey": "…" | "hmacKeyEnv": "VAR"},
@@ -240,15 +257,7 @@ extension Parser {
                 guard !text.isEmpty, !text.contains(where: \.isWhitespace) else { throw fail(path, "must be a profile name such as \"shortlived\"") }
                 acme.profile = text
             case "redirectHTTP":
-                if Parser.isBool(element) {
-                    acme.redirectHTTP = try bool(element, path) ? 443 : nil
-                } else {
-                    let expectation = "must be true (redirect to port 443), false, or the HTTPS port to redirect to (1 to 65535)"
-                    guard !(element is String) else { throw fail(path, expectation) }
-                    let port = try number(element, path, expectation: expectation)
-                    guard let value = Int(exactly: port), (1...65535).contains(value) else { throw fail(path, expectation) }
-                    acme.redirectHTTP = UInt16(value)
-                }
+                acme.redirectHTTP = try redirectHTTP(element, path)
             case "startup":
                 let text = try string(element, path)
                 guard let startup = ServerSettings.ACMESettings.Startup(rawValue: text) else {

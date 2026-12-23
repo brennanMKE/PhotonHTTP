@@ -192,6 +192,10 @@ public struct ServerSettings: Sendable, Equatable {
         /// A certificate from an ACME CA instead of ``identity`` (#0152); ``identity`` and
         /// ``password`` are unused (empty) when set.
         public var acme: ACMESettings?
+        /// Redirect cleartext requests to HTTPS on this port, whatever the certificate's source
+        /// (#0262); `nil` (the default) serves the site on the cleartext port too. `true` in the
+        /// file is 443. Wins over ``ACMESettings/redirectHTTP``.
+        public var redirectHTTP: UInt16?
 
         public init(identity: String, password: Password, port: UInt16 = 8443) {
             self.identity = identity

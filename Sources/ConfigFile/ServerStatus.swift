@@ -129,6 +129,12 @@ public struct ServerStatus: Codable, Sendable, Equatable {
         return try? decoder.decode(ServerStatus.self, from: data)
     }
 
+    /// True when there is (or may be) a file at `path` that this user may not read (#0264): the
+    /// server's user owns it, mode 0600.
+    public static func isUnreadable(at path: String) -> Bool {
+        access(path, R_OK) != 0 && (errno == EACCES || errno == EPERM)
+    }
+
     /// True when the file says running and process `pid` exists.
     public var isRunning: Bool {
         guard state == .running, pid > 0 else { return false }
@@ -168,6 +174,7 @@ extension ServerSettings {
             } else {
                 values.append(("tls.identity", "\(resolvedIdentityPath ?? "") \(tls.password)"))
             }
+            if let redirect = tls.redirectHTTP { values.append(("tls.redirectHTTP", "\(redirect)")) }
         }
         values += [
             ("http3", String(describing: http3)),
@@ -204,10 +211,10 @@ extension ServerSettings {
     }
 
     /// The keys of ``comparisonValues``, in order (`tls.port` and `tls.identity` or `tls.acme`
-    /// only with TLS).
+    /// only with TLS; `tls.redirectHTTP` only when set).
     public static let comparisonKeys = [
-        "host", "port", "transport", "tls", "tls.port", "tls.identity", "tls.acme", "http3", "http2", "maxConnections",
-        "drainTimeout", "timeouts", "maxBodySize", "root", "index", "mimeTypes", "defaultMimeType", "blockList",
+        "host", "port", "transport", "tls", "tls.port", "tls.identity", "tls.acme", "tls.redirectHTTP", "http3", "http2",
+        "maxConnections", "drainTimeout", "timeouts", "maxBodySize", "root", "index", "mimeTypes", "defaultMimeType", "blockList",
         "blockDotfiles", "caching", "compression", "errorPages", "hosts", "auth", "proxy", "accessLog", "reload",
         "statusFile",
     ]
@@ -239,7 +246,7 @@ extension ServerSettings {
         var restart = keys.filter(restartOnlyKeys.contains)
         if restart.contains("tls") {
             restart.removeAll { $0 == "tls.port" }
-            keys.removeAll { $0 == "tls.port" || $0 == "tls.identity" || $0 == "tls.acme" }
+            keys.removeAll { $0 == "tls.port" || $0 == "tls.identity" || $0 == "tls.acme" || $0 == "tls.redirectHTTP" }
         }
         return (keys, restart)
     }

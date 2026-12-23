@@ -308,6 +308,7 @@ struct Parser {
         var password: ServerSettings.TLSSettings.Password?
         var keyFile: String?
         var acme: ServerSettings.ACMESettings?
+        var redirect: UInt16?
         var port: UInt16 = 8443
         for name in object.keys.sorted() {
             let path = "\(key).\(name)"
@@ -334,21 +335,30 @@ struct Parser {
                 port = UInt16(try integer(element, path, in: 0...65535))
             case "acme":
                 acme = try self.acme(element, path)
+            case "redirectHTTP":
+                redirect = try redirectHTTP(element, path)
             default:
                 warn("unknown key \"\(path)\" ignored")
             }
         }
         guard enabled else { return nil }
-        if let acme { return ServerSettings.TLSSettings(acme: acme, port: port) }
+        if let acme {
+            var settings = ServerSettings.TLSSettings(acme: acme, port: port)
+            settings.redirectHTTP = redirect
+            return settings
+        }
         guard let identity else { throw fail("\(key).identity", "must be set to a PKCS#12 file (or use \"\(key).acme\" for a certificate from Let's Encrypt)") }
         if let keyFile {
             // PEM certificate chain + key (#0159): a password only for an encrypted key.
             var settings = ServerSettings.TLSSettings(identity: identity, password: password ?? .literal(""), port: port)
             settings.key = keyFile
+            settings.redirectHTTP = redirect
             return settings
         }
         guard let password else { throw fail("\(key).password", "or \"\(key).passwordEnv\" must be set") }
-        return ServerSettings.TLSSettings(identity: identity, password: password, port: port)
+        var settings = ServerSettings.TLSSettings(identity: identity, password: password, port: port)
+        settings.redirectHTTP = redirect
+        return settings
     }
 
     /// `"http3": {"enabled": true, "port": 8443, "altSvcMaxAge": 86400, "qpackMaxTableCapacity": 0,

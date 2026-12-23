@@ -208,6 +208,31 @@ import Testing
         #expect(ServerSettings().acmeFront(challenges: store).inner.wrapped == nil)
     }
 
+    /// #0262: the redirect with a certificate from anywhere.
+    @Test func redirectWithoutACME() throws {
+        func tls(_ extra: String) throws -> ServerSettings {
+            try parse(#"{"tls": {"identity": "a.p12", "password": "x"\#(extra)}}"#).settings
+        }
+        let plain = try tls("")
+        #expect(plain.httpsRedirect.wrapped == nil)
+        #expect(try tls(#", "redirectHTTP": false"#).httpsRedirect.wrapped == nil)
+        #expect(try tls(#", "redirectHTTP": true"#).httpsRedirect.wrapped?.port == 443)
+        let custom = try tls(#", "redirectHTTP": 8443"#)
+        #expect(custom.httpsRedirect.wrapped?.port == 8443)
+        #expect(try parse(#"{"tls": {"identity": "c.pem", "key": "k.pem", "redirectHTTP": true}}"#).settings.httpsRedirect.wrapped?.port == 443)
+        for bad in ["0", "70000", "\"443\""] {
+            #expect(throws: ConfigFileError.self) { try tls(", \"redirectHTTP\": \(bad)") }
+        }
+        // It reloads without a restart.
+        #expect(custom.restartOnlyChanges(comparedTo: plain).isEmpty)
+        let changes = ServerSettings.changes(from: plain.settingDigests, to: custom.settingDigests)
+        #expect(changes.changed == ["tls.redirectHTTP"])
+        #expect(changes.restartRequired.isEmpty)
+        // Next to `acme`, either place works.
+        let acme = try parse(#"{"tls": {"redirectHTTP": 8443, "acme": {"agreeToTerms": true, "domains": ["a.example"]}}}"#).settings
+        #expect(acme.acmeFront(challenges: HTTP01ChallengeStore()).inner.wrapped?.port == 8443)
+    }
+
     @Test func statusFileRecordsTheCertificate() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var status = ServerStatus(pid: 1, started: now, config: "/c.json", configSHA256: nil, arguments: [], settings: [:])

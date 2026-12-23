@@ -279,9 +279,9 @@ enum ServerMain {
                     next.acmeFront(challenges: acme.challenges)
                 }
             }
-            // Without `tls.acme` the chain is the one `makeHandler(environment:)` builds.
-            return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { _ in
-                PassthroughMiddleware()
+            // Without `tls.acme`: only the HTTPS redirect, when `tls.redirectHTTP` asks for it (#0262).
+            return try await serve(launch, settings: settings, listeners: listeners, protocols: protocols) { next in
+                next.httpsRedirect
             }
         } catch {
             printError("\(name): \(error)")
