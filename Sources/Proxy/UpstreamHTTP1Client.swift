@@ -293,6 +293,9 @@ public final class UpstreamHTTP1Client: UpstreamClient {
             Self.writeHead(request, framing: framing, into: &head)
             try await connection.transport.send(head, endOfStream: false)
             connection.headBuffer = head
+            // The upstream stopped reading the body: it may have answered already (a 401 or 413
+            // to an upload) and closed. Its response, if any, is read below (#0260).
+            var bodyRefused = false
             if framing != .none {
                 for try await chunk in body {
                     if chunk.readableBytes == 0 { continue }
@@ -305,14 +308,15 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                         framed.append("\r\n")
                         framed.append(chunk)
                         framed.append("\r\n")
-                        try await connection.transport.send(framed, endOfStream: false)
+                        bodyRefused = try await !Self.sendBody(framed, on: connection)
                         connection.headBuffer = framed
                     } else {
-                        try await connection.transport.send(chunk, endOfStream: false)
+                        bodyRefused = try await !Self.sendBody(chunk, on: connection)
                     }
+                    if bodyRefused { break }
                 }
-                if framing == .chunked {
-                    try await connection.transport.send(ByteBuffer("0\r\n\r\n"), endOfStream: false)
+                if framing == .chunked, !bodyRefused {
+                    bodyRefused = try await !Self.sendBody(ByteBuffer("0\r\n\r\n"), on: connection)
                 }
             }
             // Read the final head within the response timeout (measured from the end of the
@@ -339,6 +343,11 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                 }
                 received = true
             }
+            if bodyRefused {
+                // The rest of the body was never sent, so nothing may follow on this connection.
+                guard responseHead.status.code != 101 else { throw UpstreamError.closedEarly }
+                responseHead.closeAfter = true
+            }
             return await makeResponse(responseHead, connection: connection, address: address,
                                       idle: timeouts.idle, deadline: deadline, policy: policy)
         } catch {
@@ -353,6 +362,17 @@ public final class UpstreamHTTP1Client: UpstreamClient {
                 throw UpstreamError.closedEarly
             }
             throw error
+        }
+    }
+
+    /// Sends a piece of the request body. False when the upstream no longer takes it (it closed
+    /// or reset the connection).
+    private static func sendBody(_ bytes: ByteBuffer, on connection: UpstreamConnection) async throws -> Bool {
+        do {
+            try await connection.transport.send(bytes, endOfStream: false)
+            return true
+        } catch is TransportError {
+            return false
         }
     }
 

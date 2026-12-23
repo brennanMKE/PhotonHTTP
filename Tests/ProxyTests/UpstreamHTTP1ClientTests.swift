@@ -234,4 +234,35 @@ func collect(_ body: UpstreamResponseBody) async throws -> String {
         await client.shutdown()
         await upstream.stop()
     }
+
+    /// #0260: an upstream that answers without reading the body and closes. The send fails, and
+    /// the answer waiting in the socket is still the response.
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) func earlyRejectionIsTheResponse(knownLength: Bool) async throws {
+        let listener = try BSDSocketListener()
+        let port = try await listener.start()
+        let server = Task {
+            for try await conn in listener.connections {
+                var pending: [UInt8] = []
+                _ = await TinyUpstream.read(conn, into: &pending)
+                try? await conn.send(ByteBuffer(bytes: Array("HTTP/1.1 401 Unauthorized\r\ncontent-length: 3\r\n\r\nno\n".utf8)), endOfStream: false)
+                await conn.close(.normal)
+            }
+        }
+        let client = UpstreamHTTP1Client()
+        let target = UpstreamTarget(address: .tcp(host: "127.0.0.1", port: port))
+        let chunk = String(repeating: "x", count: 256 * 1024), count = 64
+        for id in 0..<5 {
+            let body = HTTPRequestBody(source: FixedBodySource(Array(repeating: chunk, count: count)), request: UInt64(id),
+                                       length: knownLength ? chunk.utf8.count * count : nil)
+            let r = try await client.send(UpstreamRequest(method: .post, target: "/", host: "127.0.0.1", headers: HTTPFields()),
+                                          body: body, to: target)
+            #expect(r.status.code == 401)
+            #expect(try await collect(r.body) == "no\n")
+            #expect(client.idleCount(for: target.address) == 0, "never reused: the request was not finished")
+            #expect(client.openCount(for: target.address) == 0)
+        }
+        await client.shutdown()
+        await listener.close()
+        server.cancel()
+    }
 }
