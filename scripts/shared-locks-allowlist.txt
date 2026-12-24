@@ -31,6 +31,10 @@ Sources/AccessLog/AccessLogMetrics.swift|MetricShard.slots  per connection: each
 Sources/Auth/FailureLimiter.swift|FailureLimiter.buckets  off request path: per request one relaxed load (retryAfter) of a word written only by a failed attempt's compare-and-swap; no lock (#0207).
 Sources/Auth/CredentialStore.swift|CredentialStore.VerifiedCache.words  blocking-pool miss path: requests only load (seqlock read, no write to the line); stores only after a PBKDF2 miss (#0194).
 
+# --- OpenIDConnect (sign-in with an identity provider, M22; not on the request path)
+Sources/OpenIDConnect/Provider.swift|ProviderClient.state  off request path: the provider's settings and keys, read only while someone is signing in (start and callback, each waiting for the provider anyway); requests with a session never touch it.
+Sources/OpenIDConnect/ProviderTransport.swift|URLSessionProviderTransport.Receiver.state  off request path: one per outgoing request to the provider; that request's URLSession callbacks only.
+
 # --- Compression: EncoderPool keeps one unlocked row per ThreadIndex (#0207); no lock left.
 
 # --- ConfigFile

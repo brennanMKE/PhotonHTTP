@@ -34,7 +34,7 @@ FINDINGS=scripts/shared-locks-findings.txt
 # and sws-bench (tests and benchmarks), and the C shims.
 TARGETS="HTTPCore HTTP1 HTTP2 HTTP3 HTTPServer NetworkTransport StaticFiles ConfigFile
 AccessLog Auth Compression Proxy WebSockets Router VirtualHosts HPACK QPACK HeaderCompression
-HTTPClient ACME Photon"
+HTTPClient ACME OpenIDConnect Photon"
 
 LOCK_TYPES='Mutex|Atomic|SharedMutex|pthread_mutex_t|os_unfair_lock|OSAllocatedUnfairLock|NSLock|NSRecursiveLock|NSCondition'
 
