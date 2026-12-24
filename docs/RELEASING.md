@@ -53,6 +53,8 @@ grep -lE '^\| \*\*Status\*\* \| (open|in-progress)' issues/02*.md   # older open
 - Every source file the build needs is tracked: `git status` lists no `??` under `Sources/`,
   `scripts/` or `packaging/`. In 0.1.0 `Sources/Photon/Version.swift` was left out, so the tag
   can't build the published binaries (#0266).
+- The website matches the guides: `scripts/build-website.sh` changes nothing. Otherwise commit
+  `Website/` first (`Website: regenerate the docs`), so step 2 changes only version numbers.
 - No open issue should block the release. Look at security issues first.
 
 **If the release fixes a security problem,** the pushed commits show how to exploit it. Do steps

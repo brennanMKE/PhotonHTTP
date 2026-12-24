@@ -345,8 +345,11 @@ matter: <code>SecPKCS12Import</code> does not reliably accept OpenSSL 3's defaul
   -out certs/example.p12 -passout env:SWS_P12_PASSWORD \
   -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 chmod 600 certs/example.p12</code></pre>
-<p><code>-in</code> must be the full chain (leaf first, then intermediates). Use Homebrew's
-<code>/opt/homebrew/bin/openssl</code> if <code>/usr/bin/openssl</code> (LibreSSL) rejects an option.</p>
+<p><code>-in</code> must be the full chain (leaf first, then intermediates). Use OpenSSL 3
+(<code>brew install openssl</code>, then <code>/opt/homebrew/bin/openssl</code>), not macOS's <code>/usr/bin/openssl</code>
+(LibreSSL): about 1 in 256 EC keys it exports cannot be loaded by macOS. The script uses
+Homebrew's OpenSSL when it is installed, and otherwise stops with exit status 7, leaving the
+old file in place, if the new one has such a key.</p>
 <h4 id="what-the-server-does-with-a-renewed-file"><a class="anchor" href="#what-the-server-does-with-a-renewed-file" aria-hidden="true">#</a>What the server does with a renewed file</h4>
 <p>A new <code>.p12</code> written over the old path (made in a temporary file, then <code>mv</code>ed into place, so
 the server never reads half a file) is picked up by a reload: <strong>SIGHUP</strong>, <code>photon reload</code>, or

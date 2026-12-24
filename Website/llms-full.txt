@@ -872,8 +872,11 @@ openssl pkcs12 -export \
 chmod 600 certs/example.p12
 ```
 
-`-in` must be the full chain (leaf first, then intermediates). Use Homebrew's
-`/opt/homebrew/bin/openssl` if `/usr/bin/openssl` (LibreSSL) rejects an option.
+`-in` must be the full chain (leaf first, then intermediates). Use OpenSSL 3
+(`brew install openssl`, then `/opt/homebrew/bin/openssl`), not macOS's `/usr/bin/openssl`
+(LibreSSL): about 1 in 256 EC keys it exports cannot be loaded by macOS. The script uses
+Homebrew's OpenSSL when it is installed, and otherwise stops with exit status 7, leaving the
+old file in place, if the new one has such a key.
 
 #### What the server does with a renewed file
 
@@ -2400,6 +2403,10 @@ chmod 600 certs/example.p12
 - `-in` must be the full chain, leaf first. If the intermediates are in a separate file, add
   `-certfile chain.pem`. The server sends the bundle's intermediates after the leaf; a
   self-signed root in the bundle is left out, since clients already have the roots they trust.
+- On a Mac, use OpenSSL 3 (`brew install openssl`, then `/opt/homebrew/bin/openssl`), not
+  `/usr/bin/openssl` (LibreSSL). LibreSSL shortens an EC private key that starts with a zero
+  byte, about 1 in 256, and macOS then finds no key in the file. Exporting again with OpenSSL 3
+  fixes it.
 - The legacy algorithms are the safe choice: every macOS release imports them. OpenSSL 3's
   default AES-256/PBKDF2 encryption imports on macOS 27 (docs/spikes/acme-spike.md) but is
   untested on older releases, where an unsupported bundle fails with an import error (see
@@ -2526,7 +2533,7 @@ come from `TLSIdentityError`'s description and the config parser:
 | `cannot load TLS identity PATH: wrong password (OSStatus -25293); …` | `importFailed(-25293)` (or `-25264`, MAC check failed) | Fix `password` / the `passwordEnv` variable's value |
 | `cannot load TLS identity PATH: not a PKCS#12 file Security.framework can read (OSStatus N); …` | `SecPKCS12Import` rejected the file: not PKCS#12 (a PEM file, say) or an encryption it does not accept | Re-export with `-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1` |
 | `cannot load TLS identity PATH: PKCS#12 import failed (OSStatus N); …` | Another `SecPKCS12Import` failure | Re-export the file as above |
-| `cannot load TLS identity PATH: the file holds no certificate with its private key; …` | `noIdentity`: the bundle has certificates but no private key | Export with `-inkey` |
+| `cannot load TLS identity PATH: the file holds no certificate with its private key; …` | `noIdentity`: the bundle has certificates but no private key, or an EC key shortened by macOS's `/usr/bin/openssl` | Export with `-inkey`, using OpenSSL 3 (see [Converting PEM to PKCS#12](#converting-pem-to-pkcs12)) |
 | `cannot load TLS identity PATH: the certificate's key type (…) is not supported; …` | `unsupportedKeyType`: not RSA or EC (Ed25519, DSA) | Issue an RSA or EC P-256/P-384 certificate |
 | `cannot load TLS identity PATH: Network.framework cannot use the certificate and key as a TLS identity; …` | `notUsableForTLS`: `sec_identity_create` failed | Check that the key belongs to the certificate |
 | `"tls.passwordEnv": environment variable NAME is not set` | The variable is missing from the server's environment | Set it (under launchd: `EnvironmentVariables`) |
