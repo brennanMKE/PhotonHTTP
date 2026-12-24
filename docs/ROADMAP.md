@@ -270,6 +270,12 @@ Photon runs on Linux next to macOS. The home-lab target is `yoyo`, a Raspberry P
 
 - **M19** Phase 1, HTTP/1.1: 19.1 portable build, Glibc/Musl shims, crypto and logging fallbacks, Network.framework compiled out (#0154); 19.2 `epoll` backend for the BSD socket transport (#0155); 19.3 `photon` and `sws-bench serve` on Linux, Unix-socket control channel (#0156); 19.4 cross-compile, deploy and remote-test scripts for yoyo (#0157); 19.5 proof of concept on yoyo: tests, curl, load vs nginx, soak (#0158). Phase 2, HTTP/2: 19.6 TLS over system OpenSSL with ALPN (#0159); 19.7 h2c and h2 validated on yoyo with h2spec and h2load (#0160). Phase 3, HTTP/3: 19.8 spike: choose a Linux QUIC library, ngtcp2 + OpenSSL 3.5 the lead candidate (#0161, go/no-go); 19.9 QUIC `MultiplexedTransport` over UDP/epoll (#0162); 19.10 HTTP/3 validated on yoyo (#0163). Exit: `photon` on yoyo serves HTTP/1.1, HTTP/2 and HTTP/3 with the test suite passing there; a NO-GO on 19.8 ships Linux with HTTP/1.1 and HTTP/2 only.
 
+### Track G: Sign-in (after M6)
+
+People sign in to any app built on Photon through an OpenID Connect provider. Passkeys come from the provider. Plan: `docs/SIGN-IN.md`.
+
+- **M22** `OpenIDConnect` library: #0284 ES256 and RS256 signature checks on macOS and Linux; #0285 ID token checks; #0286 provider settings, keys and token request; #0287 sessions in a signed cookie, nothing stored on the server; #0288 the sign-in middleware; #0289 a fresh sign-in to approve one action; #0290 real providers and the guide. Exit: someone signs in through Portiko with a passkey on macOS and Linux, and hostile input is refused.
+
 ## 9. Legacy issue mapping (0001–0068)
 
 | Issue | Disposition | New home |
