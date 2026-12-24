@@ -371,6 +371,7 @@ Legacy issues 0001–0068 that ROADMAP §9 merges into newer issues stay `open` 
 | **M20** | **No shared locks on the request path (blocks all other work)** | #0173, #0187–#0195, #0205, #0206, #0207, #0208, #0209, #0211, #0212, #0213, #0214, #0215, #0216, #0217, #0218, #0219, #0220, #0221, #0222, #0223 | — | No lock or atomic shared between connections is taken per request or per connection on h1/h2/h3, and no blocking call runs on a loop or cooperative-pool thread (`scripts/check-shared-locks.sh` passes); keep-alive and close at c=16/64 on the Mac and yoyo, profiled, with no lock frames on top; throughput at or above the pre-#0169 numbers |
 | M21 | Close the gap with nginx (planned) | #0196–#0204 | M20 | Photon within 10% of nginx in every `scripts/bench-servers.sh` h1 and h3 case on the Mac and the Pi, or the gap explained by a profile |
 | M22 | Sign in with OpenID Connect | #0284–#0290 | M6 | Someone signs in through Portiko with a passkey on macOS and Linux; hostile tokens, forged requests and mixed-up providers are refused; no shared lock and no cost for apps that don't use it |
+| M23 | Optional middleware (planned) | #0291–#0296 | M6; #0292 after #0284 and #0286 | Each is off unless configured in `http-config.json` or added by an app, costs nothing when off, reloads, and takes no shared lock |
 | — | Per-milestone benchmarks | #0063 | #0070 | Each milestone records a `sws-bench` run; a regression over 10% blocks it |
 | — | Won't fix | #0066 (server push), #0068 (h2c Upgrade) | — | Status `wontfix` by owner decision (ROADMAP §2) |
 

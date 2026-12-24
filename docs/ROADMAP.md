@@ -276,6 +276,10 @@ People sign in to any app built on Photon through an OpenID Connect provider. Pa
 
 - **M22** `OpenIDConnect` library: #0284 ES256 and RS256 signature checks on macOS and Linux; #0285 ID token checks; #0286 provider settings, keys and token request; #0287 sessions in a signed cookie, nothing stored on the server; #0288 the sign-in middleware; #0289 a fresh sign-in to approve one action; #0290 real providers and the guide. Exit: someone signs in through Portiko with a passkey on macOS and Linux, and hostile input is refused.
 
+### Track H: Optional middleware (after M6)
+
+- **M23** (planned) #0291 security headers; #0292 access tokens signed by an identity provider; #0293 rate limits; #0294 request IDs; #0295 CORS; #0296 allowed addresses. Each has a key in `http-config.json` and a public type, and is off by default. Suggested order: #0291 and #0292 first. Exit: each works over HTTP/1.1, HTTP/2 and HTTP/3, reloads, and changes no benchmark when it is off.
+
 ## 9. Legacy issue mapping (0001–0068)
 
 | Issue | Disposition | New home |
