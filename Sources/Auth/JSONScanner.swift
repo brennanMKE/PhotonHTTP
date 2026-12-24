@@ -1,7 +1,7 @@
-/// A minimal JSON reader for JWT headers and claim sets (RFC 8259): walks one object's members
+/// A minimal JSON reader for JWT headers, claim sets and key sets (RFC 8259): walks one object's members
 /// over bytes in place, without allocating. Nested values are validated and skipped.
-struct JSONScanner {
-    enum Kind: Equatable {
+package struct JSONScanner {
+    package enum Kind: Equatable {
         case string
         case number
         case boolean
@@ -11,21 +11,21 @@ struct JSONScanner {
     }
 
     /// A value: its kind and byte range (strings exclude the quotes and are still escaped).
-    struct Value {
-        var kind: Kind
-        var start: Int
-        var end: Int
+    package struct Value {
+        package var kind: Kind
+        package var start: Int
+        package var end: Int
         /// True when a string contains a backslash escape.
-        var escaped: Bool
+        package var escaped: Bool
     }
 
-    static let maximumDepth = 16
+    package static let maximumDepth = 16
 
     let bytes: UnsafeBufferPointer<UInt8>
     var position: Int
     let end: Int
 
-    init(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int = 0, to end: Int? = nil) {
+    package init(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int = 0, to end: Int? = nil) {
         self.bytes = bytes
         self.position = start
         self.end = end ?? bytes.count
@@ -36,7 +36,7 @@ struct JSONScanner {
     /// Calls `member(key, value)` for each member of the object at the scanner's position.
     /// Returns false on malformed input, or when `member` returns false; on success the whole
     /// input must have been one object (trailing whitespace allowed).
-    mutating func forEachMember(_ member: (Value, Value) -> Bool) -> Bool {
+    package mutating func forEachMember(_ member: (Value, Value) -> Bool) -> Bool {
         skipWhitespace()
         guard take(UInt8(ascii: "{")) else { return false }
         skipWhitespace()
@@ -57,7 +57,7 @@ struct JSONScanner {
     }
 
     /// Calls `element` for each element of the array spanning `value`.
-    static func forEachElement(of value: Value, in bytes: UnsafeBufferPointer<UInt8>, _ element: (Value) -> Bool) -> Bool {
+    package static func forEachElement(of value: Value, in bytes: UnsafeBufferPointer<UInt8>, _ element: (Value) -> Bool) -> Bool {
         var scanner = JSONScanner(bytes, from: value.start &+ 1, to: value.end &- 1)
         scanner.skipWhitespace()
         if scanner.position == scanner.end { return true }
@@ -259,7 +259,7 @@ struct JSONScanner {
     }
 
     /// True when the string `value` decodes to exactly `expected`. Does not allocate.
-    static func string(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>, equals expected: [UInt8]) -> Bool {
+    package static func string(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>, equals expected: [UInt8]) -> Bool {
         guard value.kind == .string else { return false }
         if !value.escaped {
             guard value.end &- value.start == expected.count else { return false }
@@ -276,7 +276,7 @@ struct JSONScanner {
     }
 
     /// True when the string `value` decodes to `literal`.
-    static func string(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>, equals literal: StaticString) -> Bool {
+    package static func string(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>, equals literal: StaticString) -> Bool {
         guard value.kind == .string else { return false }
         let count = literal.utf8CodeUnitCount, start = literal.utf8Start
         var k = 0
@@ -289,7 +289,7 @@ struct JSONScanner {
     }
 
     /// The decoded string `value` (allocates).
-    static func decodedString(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>) -> String? {
+    package static func decodedString(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>) -> String? {
         if !value.escaped {
             // Straight from the bytes: no intermediate array (and no allocation for short strings).
             return String(validating: UnsafeBufferPointer(rebasing: bytes[value.start..<value.end]), as: UTF8.self)
@@ -302,7 +302,7 @@ struct JSONScanner {
 
     /// A NumericDate (RFC 7519 §2): seconds, possibly fractional or with an exponent; the
     /// integer part, or `nil` when not a number or out of range.
-    static func seconds(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>) -> Int64? {
+    package static func seconds(_ value: Value, in bytes: UnsafeBufferPointer<UInt8>) -> Int64? {
         guard value.kind == .number else { return nil }
         var i = value.start
         var negative = false

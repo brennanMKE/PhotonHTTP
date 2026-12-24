@@ -1,7 +1,7 @@
 /// Base64 (RFC 4648 §4) and base64url (§5) without Foundation, decoding into caller memory.
-enum Base64 {
+package enum Base64 {
     /// The alphabet: standard (`+/`) or URL-safe (`-_`).
-    enum Alphabet {
+    package enum Alphabet {
         case standard
         case url
     }
@@ -22,13 +22,13 @@ enum Base64 {
 
     /// Most bytes `length` encoded characters decode to.
     @inline(__always)
-    static func maximumDecodedLength(_ length: Int) -> Int { (length / 4) * 3 + 3 }
+    package static func maximumDecodedLength(_ length: Int) -> Int { (length / 4) * 3 + 3 }
 
     /// Decodes `input[start..<end]` into `output`, returning the decoded length, or `nil` for
     /// a character outside the alphabet, a bad length, nonzero trailing bits, or too little
     /// room. Padding (`=`) is accepted only at the end and only for `.standard` (base64url in
     /// JWTs is unpadded, RFC 7515 §2).
-    static func decode(_ input: Span<UInt8>, from start: Int, to end: Int, alphabet: Alphabet,
+    package static func decode(_ input: Span<UInt8>, from start: Int, to end: Int, alphabet: Alphabet,
                        into output: UnsafeMutableRawBufferPointer) -> Int? {
         var stop = end
         if alphabet == .standard {
@@ -64,7 +64,7 @@ enum Base64 {
     }
 
     /// Encodes `bytes` (allocates; for tools and tests).
-    static func encode(_ bytes: [UInt8], alphabet: Alphabet, padded: Bool) -> String {
+    package static func encode(_ bytes: [UInt8], alphabet: Alphabet, padded: Bool) -> String {
         let characters = Array((alphabet == .standard
             ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
             : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_").utf8)
@@ -89,7 +89,7 @@ enum Base64 {
     }
 
     /// Decodes a whole string (allocates; for configuration).
-    static func decode(_ text: String, alphabet: Alphabet) -> [UInt8]? {
+    package static func decode(_ text: String, alphabet: Alphabet) -> [UInt8]? {
         let bytes = Array(text.utf8)
         var output = [UInt8](repeating: 0, count: maximumDecodedLength(bytes.count))
         let count = bytes.withUnsafeBufferPointer { input in
