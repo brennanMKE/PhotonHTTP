@@ -184,7 +184,7 @@ public enum TLSIdentityError: Error, Sendable, Hashable, CustomStringConvertible
                 return "PKCS#12 import failed (OSStatus \(status)); check the file and its password"
             }
         case .noIdentity:
-            return "the file holds no certificate with its private key; export both with openssl pkcs12 -export -inkey KEY.pem -in CERT.pem"
+            return "the file holds no certificate with its private key; export both with openssl pkcs12 -export -inkey KEY.pem -in CERT.pem, using OpenSSL 3 (macOS's /usr/bin/openssl writes some EC keys in a form macOS cannot load)"
         case .unsupportedKeyType(let type):
             return "the certificate's key type (\(type)) is not supported; use an RSA or EC (P-256, P-384) key"
         case .notUsableForTLS:

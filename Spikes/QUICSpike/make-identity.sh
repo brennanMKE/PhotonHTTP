@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 OUT=identity
 PASS="${QUIC_SPIKE_P12_PASSWORD:-spike}"
+# Use OpenSSL 3: about 1 in 256 bundles from LibreSSL (/usr/bin/openssl) does not load (#0283).
 OPENSSL="${OPENSSL:-openssl}"
 mkdir -p "$OUT"
 "$OPENSSL" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \

@@ -37,7 +37,7 @@
 #   4 password variable not set or empty
 #   5 openssl not found
 #   6 PKCS#12 conversion failed (key does not match the certificate, bad PEM)
-#   7 the new bundle does not load or holds the wrong certificate
+#   7 the new bundle does not load, holds the wrong certificate, or has a key macOS cannot load
 #   8 writing the bundle into place failed (temporary file, chmod, mv)
 #   9 photon reload failed (the new file is in place; the server keeps the old certificate)
 #
@@ -160,6 +160,16 @@ leaf_out=$("$OPENSSL" pkcs12 -in "$TMP" -passin "env:$PASSWORD_ENV" -nokeys -clc
   fail 7 "the new bundle does not load or does not hold the certificate of $CERT; $OUT is unchanged"
 "$OPENSSL" pkcs12 -in "$TMP" -passin "env:$PASSWORD_ENV" -noout 2>/dev/null ||
   fail 7 "the new bundle does not verify (MAC or key decryption failed); $OUT is unchanged"
+# LibreSSL (/usr/bin/openssl) drops the leading zero bytes of an EC private key, about 1 key in
+# 256, and SecPKCS12Import then finds no identity in the bundle (#0283). Full lengths: P-256 32
+# bytes, P-384 48, P-521 66. Prints nothing for an RSA key. The key only passes through pipes.
+key_bytes=$("$OPENSSL" pkcs12 -in "$TMP" -passin "env:$PASSWORD_ENV" -nocerts -nodes 2>/dev/null |
+  "$OPENSSL" ec -outform der 2>/dev/null | "$OPENSSL" asn1parse -inform der 2>/dev/null |
+  sed -n 's/.* l= *\([0-9][0-9]*\) prim: OCTET STRING.*/\1/p' | head -n 1) || key_bytes=""
+case "$key_bytes" in
+  ""|32|48|66) ;;
+  *) fail 7 "$OPENSSL shortened the private key, so macOS cannot load the new bundle; $OUT is unchanged. Install OpenSSL 3 (brew install openssl) or set OPENSSL=…, then run this again" ;;
+esac
 
 # 6. Into place: chmod first, then an atomic rename over the old file.
 chmod 600 "$TMP" || fail 8 "chmod 600 $TMP failed"

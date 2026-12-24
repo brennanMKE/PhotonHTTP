@@ -451,8 +451,11 @@ openssl pkcs12 -export \
 chmod 600 certs/example.p12
 ```
 
-`-in` must be the full chain (leaf first, then intermediates). Use Homebrew's
-`/opt/homebrew/bin/openssl` if `/usr/bin/openssl` (LibreSSL) rejects an option.
+`-in` must be the full chain (leaf first, then intermediates). Use OpenSSL 3
+(`brew install openssl`, then `/opt/homebrew/bin/openssl`), not macOS's `/usr/bin/openssl`
+(LibreSSL): about 1 in 256 EC keys it exports cannot be loaded by macOS. The script uses
+Homebrew's OpenSSL when it is installed, and otherwise stops with exit status 7, leaving the
+old file in place, if the new one has such a key.
 
 #### What the server does with a renewed file
 

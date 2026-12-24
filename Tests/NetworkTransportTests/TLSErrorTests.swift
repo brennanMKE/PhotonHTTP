@@ -49,6 +49,7 @@ import Testing
             (.importFailed(status: errSecUnknownFormat), "PBE-SHA1-3DES"),
             (.importFailed(status: -1), "PKCS#12 import failed (OSStatus -1)"),
             (.noIdentity, "private key"),
+            (.noIdentity, "OpenSSL 3"),
             (.unsupportedKeyType("unknown"), "RSA or EC"),
             (.notUsableForTLS, "private key belongs to the certificate"),
         ]

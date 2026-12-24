@@ -70,6 +70,59 @@ import Testing
         #expect(missing.status == 3, "\(missing.stderr)")
     }
 
+    /// A P-256 private key (SEC1 DER, no public key) whose first byte is `first`.
+    func ecKey(first: UInt8) -> Data {
+        Data([0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20, first] + (1...31).map { UInt8($0) }
+            + [0xA0, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+    }
+
+    /// #0283: macOS's own openssl shortens a key that starts with a zero byte, and Security
+    /// then finds no identity. The hook must refuse that bundle and keep the working one.
+    @Test(.timeLimit(.minutes(1)))
+    func keyShortenedByLibreSSLDoesNotReplaceAWorkingBundle() async throws {
+        let temp = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let libreSSL = "/usr/bin/openssl"
+        let out = temp.appending(path: "site.p12")
+
+        func install(first: UInt8, openssl: String) async throws -> ChildProcess.Output {
+            let der = temp.appending(path: "key.der").path
+            let key = temp.appending(path: "key.pem").path
+            let cert = temp.appending(path: "cert.pem").path
+            try ecKey(first: first).write(to: URL(fileURLWithPath: der))
+            for arguments in [["ec", "-inform", "der", "-in", der, "-out", key],
+                              ["req", "-x509", "-new", "-key", key, "-subj", "/CN=localhost", "-days", "2", "-out", cert]] {
+                let made = try await ChildProcess.run(URL(fileURLWithPath: libreSSL), arguments, timeout: .seconds(20))
+                try #require(made.status == 0, "\(made.stderr)")
+            }
+            return try await hook(["--cert", cert, "--key", key, "--out", out.path],
+                                  environment: ["SWS_P12_PASSWORD": Self.password, "OPENSSL": openssl])
+        }
+
+        let good = try await install(first: 1, openssl: libreSSL)
+        #expect(good.status == 0, "\(good.stderr)")
+        _ = try TLSIdentity(pkcs12Path: out.path, password: Self.password)
+        let before = try Data(contentsOf: out)
+
+        let short = try await install(first: 0, openssl: libreSSL)
+        if short.status == 0 {
+            // A later macOS openssl may keep the zero byte: then the bundle has to load.
+            _ = try TLSIdentity(pkcs12Path: out.path, password: Self.password)
+        } else {
+            #expect(short.status == 7, "\(short.stderr)")
+            #expect(short.stderr.contains("shortened the private key"), "\(short.stderr)")
+            #expect(try Data(contentsOf: out) == before)
+        }
+
+        // OpenSSL 3 exports the same key at full length.
+        let homebrew = "/opt/homebrew/bin/openssl"
+        if FileManager.default.isExecutableFile(atPath: homebrew) {
+            let repaired = try await install(first: 0, openssl: homebrew)
+            #expect(repaired.status == 0, "\(repaired.stderr)")
+            _ = try TLSIdentity(pkcs12Path: out.path, password: Self.password)
+        }
+    }
+
     /// As a certbot deploy hook: `RENEWED_LINEAGE` names the PEMs, `--config` names the output
     /// (`tls.identity`), the password variable (`tls.passwordEnv`) and the server, which has the
     /// watcher off, so the hook runs `photon reload` and the server rereads the identity.

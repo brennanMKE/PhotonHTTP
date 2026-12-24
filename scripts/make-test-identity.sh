@@ -53,13 +53,23 @@ mkdir -p "$OUT"
 TMP=$(mktemp -d "$OUT/.tmp.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
-"$OPENSSL" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 825 \
-  -subj "/CN=localhost" \
-  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1" \
-  -addext "basicConstraints=critical,CA:FALSE" \
-  -addext "extendedKeyUsage=serverAuth" \
-  -addext "keyUsage=critical,digitalSignature" 2>/dev/null
+# LibreSSL writes about 1 key in 256 too short for SecPKCS12Import (#0283): make another one.
+full_length_key() {
+  "$OPENSSL" ec -in "$TMP/key.pem" -outform der 2>/dev/null |
+    "$OPENSSL" asn1parse -inform der 2>/dev/null | grep -q 'l= *32 prim: OCTET STRING'
+}
+tries=0
+until [ "$tries" -gt 0 ] && full_length_key; do
+  tries=$((tries + 1))
+  [ "$tries" -le 10 ] || { echo "$0: $OPENSSL made no usable P-256 key in 10 tries" >&2; exit 1; }
+  "$OPENSSL" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 825 \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "extendedKeyUsage=serverAuth" \
+    -addext "keyUsage=critical,digitalSignature" 2>/dev/null
+done
 # SecPKCS12Import does not reliably accept the OpenSSL 3+ default PKCS#12 encryption
 # (AES-256-CBC + PBKDF2), so request the legacy-compatible algorithms explicitly.
 "$OPENSSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
