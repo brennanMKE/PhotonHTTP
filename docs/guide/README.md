@@ -19,6 +19,7 @@ for static and dynamic websites, and how each protocol (HTTP/1.1, HTTP/3, WebSoc
 | [WebSockets](websockets.md) | In-process endpoints, the message API, handshake over HTTP/1.1, HTTP/2 and HTTP/3, permessage-deflate, limits and close codes, proxying |
 | [Let's Encrypt certificates](acme.md) | The built-in ACME client (`tls.acme`): requirements, port 80, staging, rate limits, the state folder, startup, redirect, renewal, `photon cert`, troubleshooting, and when to use certbot |
 | [TLS](tls.md) | Identities in memory (no keychain), ALPN and protocol selection, versions and options, getting certificates, testing safely, troubleshooting |
+| [Identity providers and passkeys](identity-providers.md) | How passkeys and OpenID Connect sign-in fit together, what a provider does and doesn't promise, choosing one, setup, common problems |
 | [Static websites](static-sites.md) | StaticFiles, error pages, compression, caching and conditional requests, Range, virtual hosts, authentication |
 | [Dynamic websites](dynamic-sites.md) | In-process Swift with Router and WebSockets; reverse proxy to local apps (Go example, Laya decision server); Apache `mod_proxy` mapping; production checklist |
 | [Benchmarks](benchmarks.md) | Photon against nginx, Apache and Vapor 4 and 5 on HTTP/1.1, HTTP/2 and HTTP/3, Mac and Linux, with sources and dates |
