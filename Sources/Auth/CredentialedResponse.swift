@@ -1,4 +1,4 @@
-import HTTPCore
+package import HTTPCore
 
 /// Keeps shared caches from storing what needed credentials (#0269).
 ///
@@ -6,11 +6,11 @@ import HTTPCore
 /// when `Cache-Control` says so (`public`, `s-maxage`, `must-revalidate`), which `StaticFiles`
 /// does by default with `public, max-age=…`. The files behind a login don't know about it, so
 /// the login takes that permission back.
-enum CredentialedResponse {
+package enum CredentialedResponse {
     /// `response` with `Cache-Control` made `private`: `public` and `s-maxage` are dropped and
     /// the rest is kept. Unchanged without the field (a shared cache then stores nothing) or
     /// when it already says `private` or `no-store`.
-    static func privatelyCached(_ response: HTTPResponse) -> HTTPResponse {
+    package static func privatelyCached(_ response: HTTPResponse) -> HTTPResponse {
         guard response.headers.contains(.cacheControl) else { return response }
         var kept = ["private"]
         for i in 0..<response.headers.count where response.headers[i].name == .cacheControl {

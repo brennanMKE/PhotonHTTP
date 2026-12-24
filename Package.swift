@@ -58,7 +58,7 @@ var libraries: [Library] = [
     Library("Auth", dependencies: ["HTTPCore"], testDependencies: ["Router"]),
     // Sign-in with an OpenID Connect provider (M22, #0284): CryptoKit and Security on macOS,
     // the system OpenSSL on Linux.
-    Library("OpenIDConnect", dependencies: ["HTTPCore", "Auth", "COpenSSL"], testDependencies: ["Auth", "ACME", "HTTPServer", "HTTP1", "NetworkTransport", "HTTPTestSupport"]),
+    Library("OpenIDConnect", dependencies: ["HTTPCore", "Auth", "COpenSSL"], testDependencies: ["Auth", "ACME", "HTTPServer", "HTTP1", "HTTP2", "NetworkTransport", "HTTPTestSupport"]),
     Library("AccessLog", dependencies: ["HTTPCore"], testDependencies: ["HTTP1", "HTTPServer", "HTTPTestSupport"]),
     Library("Router", dependencies: ["HTTPCore"]),
     Library("Proxy", dependencies: ["HTTPCore", "HTTP1", "NetworkTransport", "HTTPClient"], testDependencies: ["HTTPTestSupport", "WebSockets", "HTTPServer"]),

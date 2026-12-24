@@ -32,14 +32,14 @@ public struct Session: Sendable, Hashable {
     static let cookieName = "__Host-photon-session"
 
     /// The `Set-Cookie` value, or `nil` when the identity is too long for a cookie.
-    func cookie(keys: CookieKeys) -> String? {
+    func cookie(_ name: String = cookieName, keys: CookieKeys) -> String? {
         SignedValue.seal([id, identity.issuer, identity.subject, String(signedInAt), String(expiresAt)], for: .session, keys: keys)
-            .map { HostCookie.set(Self.cookieName, $0, maxAge: max(0, expiresAt - signedInAt)) }
+            .map { HostCookie.set(name, $0, maxAge: max(0, expiresAt - signedInAt)) }
     }
 
     /// The session in a request's cookies, if this server made it and it has not expired.
-    init?(headers: HTTPFieldsView, keys: CookieKeys, now: Int64) {
-        guard let value = HostCookie.value(Self.cookieName, in: headers),
+    init?(headers: HTTPFieldsView, cookie name: String = cookieName, keys: CookieKeys, now: Int64) {
+        guard let value = HostCookie.value(name, in: headers),
               let fields = SignedValue.open(value, count: 5, for: .session, keys: keys),
               let signedInAt = Int64(fields[3]), let expiresAt = Int64(fields[4]), now < expiresAt else { return nil }
         self.init(id: fields[0], identity: Identity(issuer: fields[1], subject: fields[2]), signedInAt: signedInAt, expiresAt: expiresAt)
