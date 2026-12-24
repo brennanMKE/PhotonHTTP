@@ -14,7 +14,7 @@ On Ubuntu 24.04+, Debian 13+ and Fedora 39+ (x86_64 or aarch64), install a relea
 script and Homebrew install the binary alone. See [Install](https://photon-http.sstools.co/docs/install.md):
 
 ```bash
-sudo apt install ./photon_0.1.1_amd64.deb && sudo systemctl enable --now photon
+sudo apt install ./photon_0.1.2_amd64.deb && sudo systemctl enable --now photon
 curl -fsSL https://photon-http.sstools.co/install.sh | bash
 ```
 
