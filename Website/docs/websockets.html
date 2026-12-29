@@ -190,17 +190,21 @@ pongs and Close frames while messages wait unread, up to the next data frame (se
 <p><code>WebSocketConfiguration.keepalive</code> (on by default) pings a quiet peer and drops one that has
 gone away:</p>
 <ul>
-<li>When nothing has arrived from the peer for <code>interval</code> (20 s), the session sends an empty
-ping.</li>
+<li>When nothing has arrived from the peer for <code>interval</code> (20 s), the session sends a
+ping, ahead of any messages waiting to be sent.</li>
 <li>If nothing arrives within <code>timeout</code> (10 s) after it (its pong, or any other frame), the peer
 is presumed gone: the session closes the transport without a close handshake (there is no
 one to answer), <code>messages</code> ends, and <code>closeCode</code> reads 1006 (<code>.abnormalClosure</code>).</li>
+<li>After a large send the peer gets longer. It cannot answer before it has taken the bytes ahead
+of the ping, so <code>timeout</code> starts once a peer reading 16 KiB/s would have them, counting at
+most 4 MiB. A slow connection that only reads, such as one taking a long replay, stays open.</li>
 <li>A peer that sends anything, data or its own pings, is never pinged. A peer whose messages
 wait behind a slow handler is not either: it is ahead of you, not gone, and its pong could
 not be read past its unread messages anyway.</li>
 </ul>
 <p>So a vanished peer (a laptop lid closed, a phone that lost coverage, a NAT that forgot the
-mapping) holds its session for at most 30 s, over any protocol. The 20 s interval also keeps
+mapping) holds its session for at most 30 s, over any protocol, or up to 4 min 16 s more if it
+vanished just after megabytes were sent to it. The 20 s interval also keeps
 an HTTP/3 WebSocket below QUIC's 30 s idle timeout, and clients' pongs keep NATs and proxies
 with 60 s idle timeouts from dropping the connection. Browsers and <code>URLSessionWebSocketTask</code>
 answer pings without any code on the client side.</p>
