@@ -23,6 +23,8 @@ import Testing
         var ping: (ahead: Int, payload: ByteBuffer)?
         var pings = 0
         var timedOutAt: Duration?
+        /// When the session started closing, after which the close timeout applies instead.
+        var closingSince: Duration?
         static let tick = Duration.milliseconds(50)
 
         init(rate: Int, buffer: Int, frames: [Int] = [],
@@ -76,8 +78,11 @@ import Testing
                     startSend(frames.removeFirst())
                 }
             }
-            // The keepalive task.
-            if timedOutAt == nil, keepalive.next(at: now, awaitingApplication: false) == .timedOut {
+            // The close timer, or the keepalive task.
+            if let closingSince {
+                let deadline = keepalive.closeDeadline(startedAt: start + closingSince, timeout: .seconds(5))
+                if timedOutAt == nil && deadline <= now { timedOutAt = elapsed }
+            } else if timedOutAt == nil, keepalive.next(at: now, awaitingApplication: false) == .timedOut {
                 timedOutAt = elapsed
             }
         }
@@ -148,6 +153,39 @@ import Testing
         simulation.rate = 0
         simulation.run(for: .seconds(300))
         #expect(try #require(simulation.timedOutAt) - vanished <= .seconds(31))
+    }
+
+    // MARK: closing (#0305)
+
+    /// The session closes with 4 MiB still to be written.
+    @Test(arguments: [125_000, 62_500, 17_000], [128 * 1024, mebibyte, 4 * mebibyte])
+    func closingWaitsForASlowPeer(rate: Int, buffer: Int) {
+        var simulation = Simulation(rate: rate, buffer: buffer, frames: Self.replay)
+        simulation.closingSince = .zero
+        while !simulation.delivered && simulation.timedOutAt == nil { simulation.step() }
+        #expect(simulation.timedOutAt == nil)
+        #expect(simulation.elapsed > .seconds(30))
+        // The peer has everything and does not answer.
+        simulation.run(for: .seconds(300))
+        #expect(simulation.timedOutAt != nil)
+    }
+
+    @Test func closingAQuietPeerTakesTheCloseTimeout() throws {
+        var simulation = Simulation(rate: 0, buffer: Self.mebibyte)
+        simulation.run(for: .seconds(10))
+        simulation.closingSince = simulation.elapsed
+        simulation.run(for: .seconds(60))
+        let dropped = try #require(simulation.timedOutAt)
+        #expect(dropped >= .seconds(15) && dropped <= .milliseconds(15_100))
+    }
+
+    @Test(arguments: [mebibyte, 64 * mebibyte])
+    func closingAVanishedPeerIsBounded(buffer: Int) throws {
+        var simulation = Simulation(rate: 0, buffer: buffer, frames: Self.replay)
+        simulation.closingSince = .zero
+        simulation.run(for: .seconds(600))
+        // At most 4 MiB at 16 KiB/s, plus the timeout.
+        #expect(try #require(simulation.timedOutAt) <= .seconds(256 + 6))
     }
 
     @Test func onlyThePongOfTheLastPingConfirmsBytes() {

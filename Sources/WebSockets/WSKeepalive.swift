@@ -13,6 +13,8 @@ import HTTPCore
 /// - Until the ping is written, each finished send restarts the timeout.
 /// - Once it is written its deadline is fixed: later sends do not extend it, so an
 ///   application that keeps sending does not keep a vanished peer.
+///
+/// Closing uses the same estimate: ``closeDeadline(startedAt:timeout:)``.
 struct WSKeepalive: Sendable {
     typealias Instant = ContinuousClock.Instant
 
@@ -112,6 +114,13 @@ struct WSKeepalive: Sendable {
         // Look again within an interval: an answer starts the next interval, which can end
         // long before this deadline.
         return .wait(until: min(deadline, now + configuration.interval))
+    }
+
+    /// When a session that started closing at `startedAt` gives up on the peer: `timeout` after
+    /// the peer should have everything sent. Finished sends extend it, but nothing new is
+    /// queued once a session closes, so it is bounded (#0305).
+    func closeDeadline(startedAt: Instant, timeout: Duration) -> Instant {
+        max(startedAt, lastSend, drainedBy) + timeout
     }
 
     // MARK: Helpers

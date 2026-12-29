@@ -4109,7 +4109,10 @@ try await socket.close(code: WebSocketCloseCode(rawValue: 4001), reason: "token 
 
 After `close`, `state` is `.closing`, `send` throws `.closed`, data frames from the peer are
 discarded, and `messages` ends when the peer's Close arrives or `closeTimeout` (5 s) passes,
-after which the transport is closed anyway. When the peer closes first, the server echoes its
+after which the transport is closed anyway. Messages sent before `close` still go out, so
+`closeTimeout` starts once a peer reading 16 KiB/s would have them, counting at most 4 MiB
+(256 s): closing right after a large message does not cut off a slow client, and one that
+vanished during it can hold the session that long. When the peer closes first, the server echoes its
 code (without a reason, as RFC 6455 §5.5.1 allows) and closes the connection; read
 `socket.closeCode` and `socket.closeReason` after the loop to see why.
 
@@ -4365,7 +4368,7 @@ on average):
 |---|---|---|
 | `maxFrameSize` | 16 MiB | A received frame with a longer payload fails the connection with 1009, decided from the frame header before the payload is buffered. Must be ≥ 125 |
 | `maxMessageSize` | 16 MiB | A received message longer than this after reassembly (and after inflating, with compression) fails the connection with 1009, also detected from frame headers for uncompressed messages |
-| `closeTimeout` | 5 s | How long to wait for the peer's Close after ours (or for its end of stream after it closed), then the transport is closed anyway |
+| `closeTimeout` | 5 s | How long to wait for the peer's Close after ours (or for its end of stream after it closed), then the transport is closed anyway. Starts later after large sends; see [closing](#closing) |
 | `inboundMessageCapacity` | 1 | Complete messages buffered for the handler before the session stops reading |
 | `outboundFrameCapacity` | 8 | Frames queued for sending before `send` suspends |
 | `receiveSize` | 64 KiB | Largest single read from the transport |

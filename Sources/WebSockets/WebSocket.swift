@@ -23,7 +23,9 @@ public struct WebSocketConfiguration: Sendable, Hashable {
     /// Largest received message after reassembly (1009 beyond).
     public var maxMessageSize: Int
     /// How long to wait for the peer's Close after ours, or for its end of stream after the
-    /// handshake, before the transport is closed anyway.
+    /// handshake, before the transport is closed anyway. It starts once a peer reading
+    /// 16 KiB/s would have taken everything sent, counting at most 4 MiB (256 s), so that a
+    /// slow peer still gets what was sent before the Close (#0305).
     public var closeTimeout: Duration
     /// Received messages buffered for the application before reading stops (backpressure).
     public var inboundMessageCapacity: Int
@@ -136,6 +138,7 @@ public final class WebSocket: Sendable {
         var answeredPings: Set<UInt64> = []
         var nextPingID: UInt64 = 0
         var readerFinished = false
+        var writerFinished = false
         /// A delivered message the inbound queue had no room for; the reader stops before the
         /// next data frame until the application takes it.
         var pending: WebSocketMessage?
@@ -145,8 +148,9 @@ public final class WebSocket: Sendable {
         var inboundAbandoned = false
         /// The reader waits for the application (``WSConnection/Action/awaitApplication``).
         var awaitingApplication = false
-        /// `nil` when keepalive is off.
-        var keepalive: WSKeepalive?
+        /// Also there when keepalive is off, for ``WSKeepalive/closeDeadline(startedAt:timeout:)``;
+        /// it asks for no pings then, because no ``keepaliveLoop(_:)`` runs.
+        var keepalive: WSKeepalive
     }
 
     let inbound: BoundedAsyncQueue<WebSocketMessage>
@@ -154,7 +158,7 @@ public final class WebSocket: Sendable {
     let shared: Mutex<Shared>
     /// Wakes the reader when the application takes the pending message (or abandons reading).
     let applicationTook = BoundedAsyncQueue<Void>(capacity: 1)
-    /// Triggered when a Close frame is queued: starts the close timer.
+    /// Triggered when a Close frame is queued or the peer's stream ended: starts the close timer.
     let closeStarted = ShutdownSignal()
     /// Compresses outgoing data messages; used only by the writer task.
     let deflater: PerMessageDeflate.Deflater?
@@ -176,7 +180,7 @@ public final class WebSocket: Sendable {
         shared = Mutex(Shared(connection: WSConnection(configuration: .init(
             maxFrameSize: configuration.maxFrameSize, maxMessageSize: configuration.maxMessageSize,
             isClient: isClient), inflater: inflater),
-            keepalive: configuration.keepalive.map { WSKeepalive($0, now: .now) }))
+            keepalive: WSKeepalive(configuration.keepalive ?? .init(), now: .now)))
     }
 
     /// Compressed messages received so far.
@@ -442,7 +446,7 @@ public final class WebSocket: Sendable {
             if !draining {
                 processing: while true {
                     let action = shared.withLock { shared in
-                        if received { shared.keepalive?.received(at: .now) }
+                        if received { shared.keepalive.received(at: .now) }
                         shared.connection.holdsDataFrames = shared.pending != nil
                         return shared.connection.process(&buffer)
                     }
@@ -466,7 +470,7 @@ public final class WebSocket: Sendable {
                     case .sendPong(let payload):
                         try? await outbound.send(Outbound(opcode: .pong, payload: payload))
                     case .receivedPong(let payload):
-                        shared.withLock { $0.keepalive?.receivedPong(payload, at: .now) }
+                        shared.withLock { $0.keepalive.receivedPong(payload, at: .now) }
                         answerPings(payload)
                     case .sendClose(let code, let reason, let thenCloseTransport):
                         closeStarted.trigger()
@@ -498,6 +502,8 @@ public final class WebSocket: Sendable {
         }
         shared.withLock { $0.readerFinished = true }
         endApplicationSide()
+        // The writer may be stuck in a send to a peer that takes nothing more.
+        closeStarted.trigger()
     }
 
     /// Ends ``messages``, stops accepting frames once the queued ones are written, and fails
@@ -535,6 +541,7 @@ public final class WebSocket: Sendable {
         var frame = ByteBuffer(capacity: 256)
         var compressed = ByteBuffer()
         var closeSent = false
+        defer { shared.withLock { $0.writerFinished = true } }
         for await item in outbound {
             // Nothing follows a Close (RFC 6455 §5.5.1); late frames are dropped.
             if closeSent { continue }
@@ -588,24 +595,20 @@ public final class WebSocket: Sendable {
     /// Sends the ping keepalive requested, unless something arrived from the peer meanwhile.
     func writeKeepalivePing<T: ByteStreamTransport>(frame: inout ByteBuffer, to transport: T) async throws {
         let size = 2 + (isClient ? 4 : 0) + WSKeepalive.payloadSize
-        guard let payload = shared.withLock({ $0.keepalive?.takePing(frameSize: size, at: .now) }) else { return }
+        guard let payload = shared.withLock({ $0.keepalive.takePing(frameSize: size, at: .now) }) else { return }
         frame.clear()
         WSFrameWriter.appendFrame(opcode: .ping, payload: payload,
                                   maskKey: isClient ? UInt32.random(in: .min ... .max) : nil, into: &frame)
         try await transport.send(frame, endOfStream: false)
-        _ = shared.withLock { $0.keepalive?.didSend(at: .now) }
+        _ = shared.withLock { $0.keepalive.didSend(at: .now) }
     }
 
-    /// The most bytes given to the transport in one send, so that keepalive sees a slow peer
-    /// take a large frame.
+    /// The most bytes given to the transport in one send, so that a slow peer is seen
+    /// taking a large frame.
     static let largestSend = 256 * 1024
 
     /// Sends `bytes` and tells keepalive. Returns whether keepalive wants a ping sent.
     func write<T: ByteStreamTransport>(_ bytes: ByteBuffer, endOfStream: Bool, to transport: T) async throws -> Bool {
-        guard configuration.keepalive != nil else {
-            try await transport.send(bytes, endOfStream: endOfStream)
-            return false
-        }
         guard bytes.readableBytes > Self.largestSend else {
             return try await writePiece(bytes, endOfStream: endOfStream, to: transport)
         }
@@ -625,9 +628,9 @@ public final class WebSocket: Sendable {
     }
 
     func writePiece<T: ByteStreamTransport>(_ bytes: ByteBuffer, endOfStream: Bool, to transport: T) async throws -> Bool {
-        shared.withLock { $0.keepalive?.willSend(bytes.readableBytes, at: .now) }
+        shared.withLock { $0.keepalive.willSend(bytes.readableBytes, at: .now) }
         try await transport.send(bytes, endOfStream: endOfStream)
-        return shared.withLock { $0.keepalive?.didSend(at: .now) ?? false }
+        return shared.withLock { $0.keepalive.didSend(at: .now) }
     }
 
     /// The peer is gone: unblock the reader and drop the rest.
@@ -644,7 +647,7 @@ public final class WebSocket: Sendable {
         while !Task.isCancelled {
             let step = shared.withLock { shared -> WSKeepalive.Step? in
                 guard shared.connection.state == .open, !shared.readerFinished else { return nil }
-                let step = shared.keepalive?.next(at: .now, awaitingApplication: shared.awaitingApplication)
+                let step = shared.keepalive.next(at: .now, awaitingApplication: shared.awaitingApplication)
                 if step == .timedOut { _ = shared.connection.handle(.pongTimedOut) }
                 return step
             }
@@ -665,18 +668,26 @@ public final class WebSocket: Sendable {
         }
     }
 
+    /// Closes the transport when the close handshake, or writing what is still queued, takes
+    /// too long (``WSKeepalive/closeDeadline(startedAt:timeout:)``).
     func closeTimer<T: ByteStreamTransport>(_ transport: T) async {
         await closeStarted.wait()
-        guard !Task.isCancelled else { return }
-        do {
-            try await LoopTimer.sleep(for: configuration.closeTimeout)
-        } catch {
+        let startedAt = ContinuousClock.now
+        while !Task.isCancelled {
+            // Moves while frames ahead of the Close are being written.
+            let deadline = shared.withLock {
+                $0.keepalive.closeDeadline(startedAt: startedAt, timeout: configuration.closeTimeout)
+            }
+            guard deadline <= .now else {
+                do { try await LoopTimer.sleep(until: deadline) } catch { return }
+                continue
+            }
+            let finished = shared.withLock { shared -> Bool in
+                _ = shared.connection.handle(.closeTimedOut)
+                return shared.readerFinished && shared.writerFinished
+            }
+            if !finished { await transport.close(.timeout) }
             return
         }
-        let readerFinished = shared.withLock { shared -> Bool in
-            _ = shared.connection.handle(.closeTimedOut)
-            return shared.readerFinished
-        }
-        if !readerFinished { await transport.close(.timeout) }
     }
 }

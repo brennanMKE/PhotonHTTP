@@ -292,6 +292,75 @@ import Testing
         #expect(code.current == .abnormalClosure)
     }
 
+    // MARK: closing a slow peer
+
+    /// The server closes right after a large frame. The client takes over a second to read it,
+    /// many times the close timeout, and still gets the frame and the Close (#0305).
+    @Test(.timeLimit(.minutes(1)), arguments: [Self.fast, nil])
+    func closeWaitsForASlowReader(keepalive: WebSocketConfiguration.Keepalive?) async throws {
+        let code = Box<WebSocketCloseCode?>(nil)
+        let size = 1024 * 1024
+        let configuration = WebSocketConfiguration(closeTimeout: .milliseconds(150), keepalive: keepalive)
+        try await session(configuration: configuration, handler: { socket in
+            try await socket.send(binary: ByteBuffer(bytes: [UInt8](repeating: 7, count: size)))
+            try await socket.close()
+            for await _ in socket.messages {}
+            code.set(socket.closeCode)
+        }) { (client: InMemoryTransport) async throws in
+            var taken = ByteBuffer()
+            while taken.readableBytes < size {
+                // End of stream here means the slow reader was cut off.
+                try #require(try await client.receive(into: &taken, maxLength: 4096) > 0)
+                try await Task.sleep(for: .milliseconds(4))
+            }
+            var reader = FrameReader(client, prefix: taken)
+            #expect(try await reader.next()?.payload.count == size)
+            var frame = try await reader.next()
+            while frame?.opcode == .ping { frame = try await reader.next() }
+            #expect(frame?.closeCode == 1000)
+            try await send(client, clientFrame(.close, closePayload(1000)))
+            #expect(try await reader.readsEndOfStream())
+            await client.close(.normal)
+        }
+        #expect(code.current == .normalClosure)
+    }
+
+    enum Peer: CaseIterable { case silent, sendsClose, endsItsStream }
+
+    /// The peer takes nothing, so the send under way never finishes; the session still ends,
+    /// also when the peer has closed its own side (#0305).
+    @Test(.timeLimit(.minutes(1)), arguments: Peer.allCases)
+    func closeEndsASendThatNeverFinishes(peer: Peer) async throws {
+        var keepalive = WebSocketConfiguration.Keepalive()
+        keepalive.slowestRate = 4 * 1024 * 1024
+        let configuration = WebSocketConfiguration(closeTimeout: .milliseconds(150), keepalive: keepalive)
+        let (client, server) = InMemoryTransport.makePair()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await WebSocket.run(over: server, configuration: configuration) { socket in
+                    try await socket.send(binary: ByteBuffer(bytes: [UInt8](repeating: 7, count: 1024 * 1024)))
+                    if peer == .silent { try await socket.close() }
+                    for await _ in socket.messages {}
+                }
+            }
+            // The send is under way; take no more after this.
+            var first = ByteBuffer()
+            _ = try? await client.receive(into: &first, maxLength: 1)
+            switch peer {
+            case .silent: break
+            case .sendsClose:
+                try? await client.send(ByteBuffer(bytes: clientFrame(.close, closePayload(1000))), endOfStream: true)
+            case .endsItsStream:
+                try? await client.send(ByteBuffer(), endOfStream: true)
+            }
+            // Bounded here, so that a session that hangs fails instead of running out the clock.
+            let deadline = ContinuousClock.now + .seconds(15)
+            while !server.isClosed && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+            #expect(server.isClosed)
+            await client.close(.abort)
+        }
+    }
+
     @Test func defaults() {
         let keepalive = WebSocketConfiguration().keepalive
         #expect(keepalive == WebSocketConfiguration.Keepalive(interval: .seconds(20), timeout: .seconds(10)))
