@@ -40,6 +40,8 @@ public struct WebSocketConfiguration: Sendable, Hashable {
     /// ``Keepalive/timeout`` after it, the peer is presumed gone and the connection closes
     /// as 1006 (abnormal closure). `nil` turns it off. The default (20 s, 10 s) keeps a quiet
     /// HTTP/3 stream below QUIC's 30 s idle timeout and drops a vanished peer within 30 s.
+    /// After a large send the peer gets longer: it cannot answer before it has taken the bytes
+    /// ahead of the ping, so the timeout starts once a 16 KiB/s peer would have them (#0304).
     public var keepalive: Keepalive?
 
     /// Keepalive timing; see ``WebSocketConfiguration/keepalive``.
@@ -49,6 +51,12 @@ public struct WebSocketConfiguration: Sendable, Hashable {
         public var interval: Duration
         /// How long after the ping something (its pong or any frame) must arrive.
         public var timeout: Duration
+        /// The slowest peer, in bytes per second, that is not presumed gone while it takes
+        /// what was sent.
+        var slowestRate = 16 * 1024
+        /// The most sent bytes assumed to be still on their way. Transports do not report the
+        /// number; 4 MiB is the largest TCP send buffer that macOS and Linux tune to by default.
+        var maxBuffered = 4 * 1024 * 1024
 
         public init(interval: Duration = .seconds(20), timeout: Duration = .seconds(10)) {
             precondition(interval > .zero && timeout > .zero)
@@ -113,6 +121,8 @@ public final class WebSocket: Sendable {
         var payload: ByteBuffer
         /// The last frame: shut down the sending side after it.
         var endOfStream = false
+        /// Not a frame: wakes an idle writer to send the ping ``WSKeepalive`` requested.
+        var wakesForKeepalive = false
     }
 
     struct PingWaiter: Sendable {
@@ -135,8 +145,8 @@ public final class WebSocket: Sendable {
         var inboundAbandoned = false
         /// The reader waits for the application (``WSConnection/Action/awaitApplication``).
         var awaitingApplication = false
-        /// When bytes last arrived from the peer (keepalive).
-        var lastReceive = ContinuousClock.now
+        /// `nil` when keepalive is off.
+        var keepalive: WSKeepalive?
     }
 
     let inbound: BoundedAsyncQueue<WebSocketMessage>
@@ -165,7 +175,8 @@ public final class WebSocket: Sendable {
         outbound = BoundedAsyncQueue(capacity: configuration.outboundFrameCapacity)
         shared = Mutex(Shared(connection: WSConnection(configuration: .init(
             maxFrameSize: configuration.maxFrameSize, maxMessageSize: configuration.maxMessageSize,
-            isClient: isClient), inflater: inflater)))
+            isClient: isClient), inflater: inflater),
+            keepalive: configuration.keepalive.map { WSKeepalive($0, now: .now) }))
     }
 
     /// Compressed messages received so far.
@@ -375,8 +386,8 @@ public final class WebSocket: Sendable {
             group.addTask { await socket.readLoop(transport); return .reader }
             group.addTask { await socket.writeLoop(transport); return .writer }
             group.addTask { await socket.closeTimer(transport); return .timer }
-            if let keepalive = configuration.keepalive {
-                group.addTask { await socket.keepaliveLoop(transport, keepalive); return .keepalive }
+            if configuration.keepalive != nil {
+                group.addTask { await socket.keepaliveLoop(transport); return .keepalive }
             }
             if let shutdown {
                 group.addTask {
@@ -431,7 +442,7 @@ public final class WebSocket: Sendable {
             if !draining {
                 processing: while true {
                     let action = shared.withLock { shared in
-                        if received { shared.lastReceive = .now }
+                        if received { shared.keepalive?.received(at: .now) }
                         shared.connection.holdsDataFrames = shared.pending != nil
                         return shared.connection.process(&buffer)
                     }
@@ -455,6 +466,7 @@ public final class WebSocket: Sendable {
                     case .sendPong(let payload):
                         try? await outbound.send(Outbound(opcode: .pong, payload: payload))
                     case .receivedPong(let payload):
+                        shared.withLock { $0.keepalive?.receivedPong(payload, at: .now) }
                         answerPings(payload)
                     case .sendClose(let code, let reason, let thenCloseTransport):
                         closeStarted.trigger()
@@ -527,54 +539,95 @@ public final class WebSocket: Sendable {
             // Nothing follows a Close (RFC 6455 §5.5.1); late frames are dropped.
             if closeSent { continue }
             closeSent = item.opcode == .close
-            frame.clear()
-            if isClient {
-                // A client masks every frame with a fresh key (RFC 6455 §5.3): copy the payload
-                // through the mask. The client never negotiates permessage-deflate.
-                let key = UInt32.random(in: .min ... .max)
-                WSFrameWriter.appendHeader(opcode: item.opcode, payloadLength: item.payload.readableBytes,
-                                           maskKey: key, into: &frame)
-                WSMasking.appendMasked(item.payload, key: key, offset: 0, into: &frame)
-                do {
-                    try await transport.send(frame, endOfStream: item.endOfStream)
-                } catch {
-                    await abandonWrites(transport)
-                    return
-                }
-                if frame.capacity > 256 * 1024 { frame = ByteBuffer(capacity: 256) }
-                continue
-            }
-            if let deflater, !item.opcode.isControl,
-               let length = deflater.compress(item.payload, into: &compressed) {
-                // permessage-deflate: one frame with RSV1, the deflate data without its tail.
-                WSFrameWriter.appendHeader(reservedBits: 0x40, opcode: item.opcode, payloadLength: length, into: &frame)
-                frame.append(ByteView(offset: compressed.readerIndex, length: length), from: compressed)
-                do {
-                    try await transport.send(frame, endOfStream: item.endOfStream)
-                } catch {
-                    await abandonWrites(transport)
-                    return
-                }
-                // Do not keep a large message's buffers for the rest of the connection.
-                if compressed.capacity > 256 * 1024 { compressed = ByteBuffer() }
-                if frame.capacity > 256 * 1024 { frame = ByteBuffer(capacity: 256) }
-                continue
-            }
-            WSFrameWriter.appendHeader(opcode: item.opcode, payloadLength: item.payload.readableBytes, into: &frame)
             do {
-                if item.payload.readableBytes <= 16 * 1024 {
-                    frame.append(item.payload)
-                    try await transport.send(frame, endOfStream: item.endOfStream)
-                } else {
-                    try await transport.send(frame, endOfStream: false)
-                    try await transport.send(item.payload, endOfStream: item.endOfStream)
+                var pingRequested = item.wakesForKeepalive
+                if !pingRequested {
+                    pingRequested = try await writeFrame(item, frame: &frame, compressed: &compressed, to: transport)
                 }
+                if pingRequested && !closeSent { try await writeKeepalivePing(frame: &frame, to: transport) }
             } catch {
                 await abandonWrites(transport)
                 return
             }
+            // Do not keep a large message's buffers for the rest of the connection.
+            if compressed.capacity > 256 * 1024 { compressed = ByteBuffer() }
             if frame.capacity > 256 * 1024 { frame = ByteBuffer(capacity: 256) }
         }
+    }
+
+    /// Writes one frame, using `frame` and `compressed` as scratch space. Returns whether
+    /// keepalive wants a ping sent.
+    func writeFrame<T: ByteStreamTransport>(_ item: Outbound, frame: inout ByteBuffer, compressed: inout ByteBuffer,
+                                            to transport: T) async throws -> Bool {
+        frame.clear()
+        if isClient {
+            // A client masks every frame with a fresh key (RFC 6455 §5.3): copy the payload
+            // through the mask. The client never negotiates permessage-deflate.
+            let key = UInt32.random(in: .min ... .max)
+            WSFrameWriter.appendHeader(opcode: item.opcode, payloadLength: item.payload.readableBytes,
+                                       maskKey: key, into: &frame)
+            WSMasking.appendMasked(item.payload, key: key, offset: 0, into: &frame)
+            return try await write(frame, endOfStream: item.endOfStream, to: transport)
+        }
+        if let deflater, !item.opcode.isControl,
+           let length = deflater.compress(item.payload, into: &compressed) {
+            // permessage-deflate: one frame with RSV1, the deflate data without its tail.
+            WSFrameWriter.appendHeader(reservedBits: 0x40, opcode: item.opcode, payloadLength: length, into: &frame)
+            frame.append(ByteView(offset: compressed.readerIndex, length: length), from: compressed)
+            return try await write(frame, endOfStream: item.endOfStream, to: transport)
+        }
+        WSFrameWriter.appendHeader(opcode: item.opcode, payloadLength: item.payload.readableBytes, into: &frame)
+        if item.payload.readableBytes <= 16 * 1024 {
+            frame.append(item.payload)
+            return try await write(frame, endOfStream: item.endOfStream, to: transport)
+        }
+        _ = try await write(frame, endOfStream: false, to: transport)
+        return try await write(item.payload, endOfStream: item.endOfStream, to: transport)
+    }
+
+    /// Sends the ping keepalive requested, unless something arrived from the peer meanwhile.
+    func writeKeepalivePing<T: ByteStreamTransport>(frame: inout ByteBuffer, to transport: T) async throws {
+        let size = 2 + (isClient ? 4 : 0) + WSKeepalive.payloadSize
+        guard let payload = shared.withLock({ $0.keepalive?.takePing(frameSize: size, at: .now) }) else { return }
+        frame.clear()
+        WSFrameWriter.appendFrame(opcode: .ping, payload: payload,
+                                  maskKey: isClient ? UInt32.random(in: .min ... .max) : nil, into: &frame)
+        try await transport.send(frame, endOfStream: false)
+        _ = shared.withLock { $0.keepalive?.didSend(at: .now) }
+    }
+
+    /// The most bytes given to the transport in one send, so that keepalive sees a slow peer
+    /// take a large frame.
+    static let largestSend = 256 * 1024
+
+    /// Sends `bytes` and tells keepalive. Returns whether keepalive wants a ping sent.
+    func write<T: ByteStreamTransport>(_ bytes: ByteBuffer, endOfStream: Bool, to transport: T) async throws -> Bool {
+        guard configuration.keepalive != nil else {
+            try await transport.send(bytes, endOfStream: endOfStream)
+            return false
+        }
+        guard bytes.readableBytes > Self.largestSend else {
+            return try await writePiece(bytes, endOfStream: endOfStream, to: transport)
+        }
+        var pingRequested = false
+        var offset = bytes.readerIndex
+        var remaining = bytes.readableBytes
+        var piece = ByteBuffer(capacity: Self.largestSend)
+        while remaining > 0 {
+            let count = min(remaining, Self.largestSend)
+            piece.clear()
+            piece.append(ByteView(offset: offset, length: count), from: bytes)
+            offset += count
+            remaining -= count
+            pingRequested = try await writePiece(piece, endOfStream: endOfStream && remaining == 0, to: transport)
+        }
+        return pingRequested
+    }
+
+    func writePiece<T: ByteStreamTransport>(_ bytes: ByteBuffer, endOfStream: Bool, to transport: T) async throws -> Bool {
+        shared.withLock { $0.keepalive?.willSend(bytes.readableBytes, at: .now) }
+        try await transport.send(bytes, endOfStream: endOfStream)
+        return shared.withLock { $0.keepalive?.didSend(at: .now) ?? false }
     }
 
     /// The peer is gone: unblock the reader and drop the rest.
@@ -584,50 +637,31 @@ public final class WebSocket: Sendable {
         await transport.close(.abort)
     }
 
-    /// Automatic keepalive: pings a peer that has been silent for `keepalive.interval`, and
-    /// closes the connection (1006, no close handshake) when nothing arrives within
-    /// `keepalive.timeout` of the ping. A reader waiting for the application counts as
-    /// activity: the peer is ahead of us, not gone. Ends when the connection leaves `open`.
-    func keepaliveLoop<T: ByteStreamTransport>(_ transport: T, _ keepalive: WebSocketConfiguration.Keepalive) async {
+    /// Automatic keepalive: carries out what ``WSKeepalive`` decides. A peer presumed gone is
+    /// dropped as 1006 with no close handshake; closing the transport also ends a send that
+    /// is stuck. Ends when the connection leaves `open`.
+    func keepaliveLoop<T: ByteStreamTransport>(_ transport: T) async {
         while !Task.isCancelled {
-            let (open, lastReceive, waiting) = shared.withLock { shared in
-                (shared.connection.state == .open && !shared.readerFinished, shared.lastReceive,
-                 shared.awaitingApplication)
+            let step = shared.withLock { shared -> WSKeepalive.Step? in
+                guard shared.connection.state == .open, !shared.readerFinished else { return nil }
+                let step = shared.keepalive?.next(at: .now, awaitingApplication: shared.awaitingApplication)
+                if step == .timedOut { _ = shared.connection.handle(.pongTimedOut) }
+                return step
             }
-            guard open else { return }
-            let now = ContinuousClock.now
-            let due = waiting ? now + keepalive.interval : lastReceive + keepalive.interval
-            if due > now {
-                do { try await LoopTimer.sleep(until: due) } catch { return }
-                continue
-            }
-            let sentAt = ContinuousClock.now
-            let deadline = sentAt + keepalive.timeout
-            await sendKeepalivePing(until: deadline)
-            do { try await LoopTimer.sleep(until: deadline) } catch { return }
-            let timedOut = shared.withLock { shared -> Bool in
-                if shared.lastReceive > sentAt || shared.awaitingApplication { return false }
-                return shared.connection.handle(.pongTimedOut) != .none
-            }
-            if timedOut {
+            switch step {
+            case nil:
+                return
+            case .wait(let until):
+                do { try await LoopTimer.sleep(until: until) } catch { return }
+            case .requestPing:
+                // Wakes an idle writer. When the queue is full the writer is busy, and sends
+                // the ping after its current frame, ahead of the queued ones.
+                _ = outbound.trySend(Outbound(opcode: .ping, payload: ByteBuffer(), wakesForKeepalive: true))
+            case .timedOut:
                 endApplicationSide()
                 await transport.close(.timeout)
                 return
             }
-        }
-    }
-
-    /// Queues an empty ping; waits for room in the outbound queue no later than `deadline`.
-    func sendKeepalivePing(until deadline: ContinuousClock.Instant) async {
-        guard state == .open else { return }
-        let ping = Outbound(opcode: .ping, payload: ByteBuffer())
-        if outbound.trySend(ping) { return }
-        let outbound = outbound
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { try? await outbound.send(ping) }
-            group.addTask { try? await LoopTimer.sleep(until: deadline) }
-            await group.next()
-            group.cancelAll()
         }
     }
 

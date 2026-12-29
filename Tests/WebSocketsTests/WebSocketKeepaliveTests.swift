@@ -156,7 +156,7 @@ import Testing
             var reader = FrameReader(client)
             // The peer is gone: it never answers. One ping, then the transport closes with no
             // close handshake.
-            #expect(try await reader.next() == ServerFrame(opcode: .ping, fin: true, payload: []))
+            #expect(try await reader.next() == ServerFrame(opcode: .ping, fin: true, payload: [0, 0, 0, 1]))
             #expect(try await reader.readsEndOfStream())
             await client.close(.normal)
         }
@@ -230,6 +230,66 @@ import Testing
             await client.close(.normal)
         }
         #expect(state.current == .open)
+    }
+
+    /// Four periods of `fast` pass while the client takes one large frame and sends nothing;
+    /// the ping goes out behind that frame, ahead of the queued ones (#0304).
+    @Test(.timeLimit(.minutes(1)))
+    func keepaliveSparesASlowReaderOfALargeFrame() async throws {
+        let state = Box<WSConnection.State?>(nil)
+        let answered = ShutdownSignal()
+        let size = 1024 * 1024
+        try await session(configuration: WebSocketConfiguration(keepalive: Self.fast), handler: { socket in
+            try await socket.send(binary: ByteBuffer(bytes: [UInt8](repeating: 7, count: size)))
+            for _ in 0..<8 { try await socket.send(text: "queued") }
+            await answered.wait()
+            state.set(socket.state)
+            try await socket.close()
+            for await _ in socket.messages {}
+        }) { (client: InMemoryTransport) async throws in
+            // 1 MiB in 4 KiB reads, 4 ms apart: over a second.
+            var taken = ByteBuffer()
+            while taken.readableBytes < size {
+                // End of stream here means the slow reader was dropped.
+                try #require(try await client.receive(into: &taken, maxLength: 4096) > 0)
+                try await Task.sleep(for: .milliseconds(4))
+            }
+            var reader = FrameReader(client, prefix: taken)
+            let large = try await reader.next()
+            #expect(large?.payload.count == size)
+            #expect(large?.payload.allSatisfy { $0 == 7 } == true)
+            let ping = try await reader.next()
+            #expect(ping?.opcode == .ping)
+            try await send(client, clientFrame(.pong, ping?.payload ?? []))
+            for _ in 0..<8 { #expect(try await reader.next()?.payload == Array("queued".utf8)) }
+            answered.trigger()
+            var frame = try await reader.next()
+            while frame?.opcode == .ping { frame = try await reader.next() }
+            #expect(frame?.closeCode == 1000)
+            try await send(client, clientFrame(.close, closePayload(1000)))
+            #expect(try await reader.readsEndOfStream())
+            await client.close(.normal)
+        }
+        #expect(state.current == .open)
+    }
+
+    /// The peer takes nothing: the send never finishes, and the session still ends.
+    @Test(.timeLimit(.minutes(1)))
+    func keepaliveEndsASendThatNeverFinishes() async throws {
+        var keepalive = Self.fast
+        keepalive.slowestRate = 4 * 1024 * 1024
+        let code = Box<WebSocketCloseCode?>(nil)
+        let ended = ShutdownSignal()
+        try await session(configuration: WebSocketConfiguration(keepalive: keepalive), handler: { socket in
+            try? await socket.send(binary: ByteBuffer(bytes: [UInt8](repeating: 7, count: 1024 * 1024)))
+            for await _ in socket.messages {}
+            code.set(socket.closeCode)
+            ended.trigger()
+        }) { (client: InMemoryTransport) async throws in
+            await ended.wait()
+            await client.close(.normal)
+        }
+        #expect(code.current == .abnormalClosure)
     }
 
     @Test func defaults() {
